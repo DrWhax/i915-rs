@@ -17,6 +17,7 @@ case $what in
     unbind; echo > "$sys/driver_override"
     modprobe -r i915_vdec 2>/dev/null || true
     modprobe i915; echo "$dev" > /sys/bus/pci/drivers_probe
+    udevadm settle 2>/dev/null || sleep 1
     echo "released; driver now: $(basename "$(readlink "$sys/driver" 2>/dev/null)" 2>/dev/null)" ;;
   bind)
     modprobe i915_vdec
@@ -25,6 +26,8 @@ case $what in
     echo "$dev" > /sys/bus/pci/drivers_probe
     [ "$(basename "$(readlink "$sys/driver" 2>/dev/null)" 2>/dev/null)" = i915_vdec ] ||
       { echo "i915_vdec did not bind; see dmesg" >&2; exit 1; }
+    # Let udev finish creating the device node and setting its permissions.
+    udevadm settle 2>/dev/null || sleep 1
     echo "ready: VDEC_DEVICE=$(node)" ;;
   *) echo "unknown option: $what" >&2; exit 1 ;;
 esac
