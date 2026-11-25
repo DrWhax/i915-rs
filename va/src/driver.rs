@@ -9,6 +9,8 @@
 #![allow(non_upper_case_globals)]
 
 use crate::ffi;
+use i915_vdec::av1::frame::FilmGrain;
+use i915_vdec::av1dec::{Av1Decoder, Decoded, StatelessTile};
 use i915_vdec::drm::{Context, Device};
 use i915_vdec::h264::{Pps, ScalingLists, Sps, Structure};
 use i915_vdec::stateless::{self, H264ListEntry, H264Reference, H264Slice, Surface};
@@ -18,10 +20,11 @@ use std::collections::HashMap;
 pub type Status = u32;
 pub type Outcome<T> = Result<T, Status>;
 
-pub const PROFILES: [ffi::VAProfile; 3] = [
+pub const PROFILES: [ffi::VAProfile; 4] = [
     ffi::VAProfile_VAProfileH264ConstrainedBaseline,
     ffi::VAProfile_VAProfileH264Main,
     ffi::VAProfile_VAProfileH264High,
+    ffi::VAProfile_VAProfileAV1Profile0,
 ];
 pub const MAX_SIZE: u32 = 4096;
 /// Bounds on what an application can make us hold.
@@ -98,7 +101,12 @@ pub struct Buffer {
 }
 
 struct Target {
-    surface: Surface,
+    /// Storage for H.264 pictures, made when first needed.
+    h264: Option<Surface>,
+    /// The AV1 frame this surface shows, with the film grain to add when it
+    /// is read (the decoded frame itself stays free of grain: later frames
+    /// predict from it).
+    av1: Option<(Decoded, Option<FilmGrain>)>,
     /// A small number naming this surface to the hardware, which records it
     /// in motion vector buffers: stable for the surface's life and unique
     /// among live surfaces.
@@ -109,6 +117,8 @@ struct Target {
 
 pub struct Image {
     pub buffer: u32,
+    /// NV12, or P010 for 10-bit pictures.
+    pub fourcc: u32,
     pub width: u32,
     pub height: u32,
 }
@@ -121,6 +131,7 @@ struct SliceBatch {
 
 #[derive(Default)]
 struct Picture {
+    profile: ffi::VAProfile,
     target: Option<u32>,
     parameters: Option<Vec<u8>>,
     matrices: Option<Vec<u8>>,
@@ -130,6 +141,8 @@ struct Picture {
 pub struct Driver {
     dev: Device,
     ctx: Context,
+    /// Made when the first AV1 picture arrives.
+    av1: Option<Av1Decoder>,
     next_id: u32,
     configs: HashMap<u32, ffi::VAProfile>,
     contexts: HashMap<u32, Picture>,
@@ -159,6 +172,7 @@ impl Driver {
         Ok(Self {
             dev,
             ctx,
+            av1: None,
             next_id: 1,
             configs: HashMap::new(),
             contexts: HashMap::new(),
@@ -211,14 +225,10 @@ impl Driver {
         if self.full() {
             return Err(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED);
         }
-        let surface = Surface::new(&self.dev, width, height).map_err(|e| {
-            log("surface", &e);
-            ffi::VA_STATUS_ERROR_ALLOCATION_FAILED
-        })?;
         let taken: Vec<u16> = self.surfaces.values().map(|t| t.picture_id).collect();
         let picture_id = (0..0xffffu16).find(|n| !taken.contains(n)).ok_or(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED)?;
         let id = self.id();
-        self.surfaces.insert(id, Target { surface, picture_id, width, height });
+        self.surfaces.insert(id, Target { h264: None, av1: None, picture_id, width, height });
         Ok(id)
     }
 
@@ -231,12 +241,12 @@ impl Driver {
     }
 
     pub fn create_context(&mut self, config: u32) -> Outcome<u32> {
-        self.config(config)?;
+        let profile = self.config(config)?;
         if self.full() {
             return Err(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED);
         }
         let id = self.id();
-        self.contexts.insert(id, Picture::default());
+        self.contexts.insert(id, Picture { profile, ..Picture::default() });
         Ok(id)
     }
 
@@ -293,7 +303,7 @@ impl Driver {
             return Err(ffi::VA_STATUS_ERROR_INVALID_SURFACE);
         }
         let picture = self.contexts.get_mut(&context).ok_or(ffi::VA_STATUS_ERROR_INVALID_CONTEXT)?;
-        *picture = Picture { target: Some(target), ..Picture::default() };
+        *picture = Picture { profile: picture.profile, target: Some(target), ..Picture::default() };
         Ok(())
     }
 
@@ -332,14 +342,19 @@ impl Driver {
 
     /// Decodes the picture collected since `begin_picture`.
     pub fn end_picture(&mut self, context: u32) -> Outcome<()> {
-        let picture = self.contexts.get_mut(&context).ok_or(ffi::VA_STATUS_ERROR_INVALID_CONTEXT)?;
-        let picture = std::mem::take(picture);
+        let slot = self.contexts.get_mut(&context).ok_or(ffi::VA_STATUS_ERROR_INVALID_CONTEXT)?;
+        let picture = std::mem::replace(slot, Picture { profile: slot.profile, ..Picture::default() });
         let target = picture.target.ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
-        let decoded = self.decode_h264(target, &picture);
-        if let Ok(open) = &decoded {
-            self.open_top_field = *open;
-        }
-        decoded.map(|_| ()).map_err(|e| {
+        let decoded = if picture.profile == ffi::VAProfile_VAProfileAV1Profile0 {
+            self.decode_av1(target, &picture)
+        } else {
+            let decoded = self.prepare_h264(target, &picture).and_then(|()| self.decode_h264(target, &picture));
+            if let Ok(open) = &decoded {
+                self.open_top_field = *open;
+            }
+            decoded.map(|_| ())
+        };
+        decoded.map_err(|e| {
             log("picture not decoded", &e);
             match e {
                 i915_vdec::Error::Unsupported(_) => ffi::VA_STATUS_ERROR_UNIMPLEMENTED,
@@ -347,6 +362,96 @@ impl Driver {
                 _ => ffi::VA_STATUS_ERROR_DECODING_ERROR,
             }
         })
+    }
+
+    /// Gives the target and every reference of an H.264 picture its storage.
+    fn prepare_h264(&mut self, target: u32, picture: &Picture) -> i915_vdec::Result<()> {
+        use i915_vdec::Error::Invalid;
+        let parameters = picture.parameters.as_deref().ok_or(Invalid("no picture parameters"))?;
+        let p: ffi::VAPictureParameterBufferH264 = read(parameters).map_err(|_| Invalid("parameter buffer too small"))?;
+        let references = p.ReferenceFrames.iter().filter(|r| r.flags & ffi::VA_PICTURE_H264_INVALID == 0);
+        for id in std::iter::once(target).chain(references.map(|r| r.picture_id)) {
+            if let Some(t) = self.surfaces.get_mut(&id) {
+                if t.h264.is_none() {
+                    t.h264 = Some(Surface::new(&self.dev, t.width, t.height)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes an AV1 frame and attaches it to the surfaces that show it.
+    fn decode_av1(&mut self, target: u32, picture: &Picture) -> i915_vdec::Result<()> {
+        use i915_vdec::Error::Invalid;
+        let bad = |_| Invalid("parameter buffer too small");
+        let parameters = picture.parameters.as_deref().ok_or(Invalid("no picture parameters"))?;
+        let p: ffi::VADecPictureParameterBufferAV1 = read(parameters).map_err(bad)?;
+        let (sequence, header) = crate::av1::headers(&p)?;
+
+        let columns = header.tiles.cols() as u32;
+        let mut tiles = Vec::new();
+        let mut group = 0u32;
+        let mut group_start = None;
+        for batch in &picture.slices {
+            let data = batch.data.as_deref().ok_or(Invalid("tile parameters without data"))?;
+            let size = std::mem::size_of::<ffi::VASliceParameterBufferAV1>();
+            for element in batch.parameters.chunks_exact(size) {
+                let t: ffi::VASliceParameterBufferAV1 = read(element).map_err(bad)?;
+                let bytes = (t.slice_data_offset as usize)
+                    .checked_add(t.slice_data_size as usize)
+                    .and_then(|end| data.get(t.slice_data_offset as usize..end))
+                    .ok_or(Invalid("tile data outside its buffer"))?;
+                let number = t.tile_row as u32 * columns + t.tile_column as u32;
+                let (start, end) = (t.tg_start as u32, t.tg_end as u32);
+                if number < start || number > end {
+                    return Err(Invalid("tile outside its tile group"));
+                }
+                if group_start.is_some_and(|previous| previous != start) {
+                    group += 1;
+                }
+                group_start = Some(start);
+                if tiles.len() >= MAX_SLICES {
+                    return Err(Invalid("too many tiles"));
+                }
+                tiles.push(StatelessTile {
+                    number,
+                    group,
+                    index_in_group: number - start,
+                    last_in_group: number == end,
+                    data: bytes.to_vec(),
+                });
+            }
+        }
+
+        let slot = |i: usize| self.surfaces.get(&p.ref_frame_map[i]).and_then(|t| t.av1.as_ref()).map(|(d, _)| d);
+        let slots: [Option<&Decoded>; 8] = std::array::from_fn(slot);
+        if self.av1.is_none() {
+            self.av1 = Some(Av1Decoder::new(self.dev.clone())?);
+        }
+        let Some(decoder) = self.av1.as_mut() else { return Err(Invalid("no decoder")) };
+        let decoded = decoder.decode_stateless(&sequence, &header, tiles, slots)?;
+
+        // With film grain the application names two surfaces: one to keep
+        // for reference, and one to show, which gets the grain when read.
+        let grain = header.film_grain;
+        let mut attach = |id: u32, grain: Option<FilmGrain>| {
+            if let Some(t) = self.surfaces.get_mut(&id) {
+                t.av1 = Some((decoded.clone(), grain));
+            }
+        };
+        if grain.is_some() && p.current_display_picture != p.current_frame && p.current_display_picture != ffi::VA_INVALID_SURFACE {
+            attach(p.current_frame, None);
+            attach(p.current_display_picture, grain.clone());
+            if target != p.current_frame && target != p.current_display_picture {
+                attach(target, grain);
+            }
+        } else {
+            attach(p.current_frame, grain.clone());
+            if target != p.current_frame {
+                attach(target, grain);
+            }
+        }
+        Ok(())
     }
 
     /// Decodes the picture; returns the top field it leaves open, if any.
@@ -368,7 +473,7 @@ impl Driver {
         }
         let frame_mbs_only = seq.frame_mbs_only_flag() != 0;
         let height_mbs = p.picture_height_in_mbs_minus1 as u32 + 1;
-        if !frame_mbs_only && height_mbs % 2 != 0 {
+        if !frame_mbs_only && !height_mbs.is_multiple_of(2) {
             return Err(Invalid("interlaced picture of odd height"));
         }
         let matrices = match picture.matrices.as_deref() {
@@ -427,7 +532,7 @@ impl Driver {
         pps.redundant_pic_cnt_present = pic.redundant_pic_cnt_present_flag() != 0;
         pps.transform_8x8 = pic.transform_8x8_mode_flag() != 0;
 
-        let surface = |id: u32| self.surfaces.get(&id).map(|t| &t.surface);
+        let surface = |id: u32| self.surfaces.get(&id).and_then(|t| t.h264.as_ref());
         let target = surface(target_id).ok_or(Invalid("unknown target surface"))?;
         let picture_id = |id: u32| self.surfaces.get(&id).map_or(0xfffe, |t| t.picture_id);
 
@@ -529,16 +634,32 @@ impl Driver {
         Ok(open)
     }
 
-    /// Creates an NV12 image of the given size with its buffer.
-    pub fn create_image(&mut self, width: u32, height: u32) -> Outcome<(u32, u32, usize)> {
+    /// Creates an image of the given format and size with its buffer.
+    /// Returns its id, its buffer's id and the buffer's size.
+    pub fn create_image(&mut self, fourcc: u32, width: u32, height: u32) -> Outcome<(u32, u32, usize)> {
         if width == 0 || height == 0 || width > MAX_SIZE || height > MAX_SIZE {
             return Err(ffi::VA_STATUS_ERROR_INVALID_PARAMETER);
         }
-        let size = (width as usize * height as usize) + 2 * (width.div_ceil(2) as usize * height.div_ceil(2) as usize);
+        let sample = match fourcc {
+            ffi::VA_FOURCC_NV12 => 1,
+            ffi::VA_FOURCC_P010 => 2,
+            _ => return Err(ffi::VA_STATUS_ERROR_INVALID_IMAGE_FORMAT),
+        };
+        let (w, h) = (width as usize, height as usize);
+        let size = sample * (w * h + 2 * w.div_ceil(2) * h.div_ceil(2));
         let buffer = self.create_buffer(ffi::VABufferType_VAImageBufferType, size, 1, None)?;
         let id = self.id();
-        self.images.insert(id, Image { buffer, width, height });
+        self.images.insert(id, Image { buffer, fourcc, width, height });
         Ok((id, buffer, size))
+    }
+
+    /// The image format a surface's picture is read as.
+    pub fn surface_fourcc(&self, id: u32) -> Outcome<u32> {
+        let target = self.surfaces.get(&id).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
+        Ok(match &target.av1 {
+            Some((decoded, _)) if decoded.bit_depth() > 8 => ffi::VA_FOURCC_P010,
+            _ => ffi::VA_FOURCC_NV12,
+        })
     }
 
     pub fn destroy_image(&mut self, id: u32) -> Outcome<()> {
@@ -551,17 +672,66 @@ impl Driver {
         self.surfaces.get(&id).map(|t| (t.width, t.height)).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)
     }
 
-    /// Copies the top-left of a surface into an image of at most its size.
+    /// Copies a surface's picture into an image: the top-left part of it if
+    /// the image is smaller, with the rest left black if it is larger.
     pub fn get_image(&mut self, surface: u32, image: u32) -> Outcome<()> {
-        let image = self.images.get(&image).ok_or(ffi::VA_STATUS_ERROR_INVALID_IMAGE)?;
-        let target = self.surfaces.get(&surface).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
-        let pixels = target.surface.read_nv12(image.width, image.height).map_err(|e| {
+        let failed = |e: i915_vdec::Error| {
             log("surface read", &e);
             ffi::VA_STATUS_ERROR_OPERATION_FAILED
-        })?;
-        let pixels = pixels.ok_or(ffi::VA_STATUS_ERROR_INVALID_PARAMETER)?;
+        };
+        let image = self.images.get(&image).ok_or(ffi::VA_STATUS_ERROR_INVALID_IMAGE)?;
+        let (fourcc, width, height) = (image.fourcc, image.width as usize, image.height as usize);
         let buffer = self.buffers.get(&image.buffer).ok_or(ffi::VA_STATUS_ERROR_INVALID_BUFFER)?;
-        buffer.memory.fill(&pixels);
+        let target = self.surfaces.get(&surface).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
+        // The picture as rows of samples: luma, then interleaved chroma.
+        let (pixels, have_width, have_height, sample) = match (&target.av1, &target.h264) {
+            (Some((decoded, grain)), _) => {
+                let decoder = self.av1.as_mut().ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
+                let frame = decoder.read(decoded, grain.as_ref()).map_err(failed)?;
+                let sample = if frame.bit_depth > 8 { 2 } else { 1 };
+                (frame.nv12, frame.width as usize, frame.height as usize, sample)
+            }
+            (None, Some(picture)) => {
+                let (w, h) = (image.width.min(picture.layout.width), image.height.min(picture.layout.height));
+                let pixels = picture.read_nv12(w, h).map_err(failed)?.ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
+                (pixels, w as usize, h as usize, 1)
+            }
+            // Never decoded into: black.
+            (None, None) => (Vec::new(), 0, 0, if fourcc == ffi::VA_FOURCC_P010 { 2 } else { 1 }),
+        };
+        if (sample == 2) != (fourcc == ffi::VA_FOURCC_P010) {
+            return Err(ffi::VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
+        }
+        // Lay the rows out at the image's own width.
+        let mut out = vec![0u8; buffer.memory.len()];
+        let chroma_width = |w: usize| 2 * w.div_ceil(2);
+        let planes = [
+            (0, 0, have_width, width, have_height.min(height)),
+            (have_width * have_height * sample, width * height * sample, chroma_width(have_width), chroma_width(width),
+             have_height.div_ceil(2).min(height.div_ceil(2))),
+        ];
+        for (from, to, from_width, to_width, rows) in planes {
+            let bytes = from_width.min(to_width) * sample;
+            for row in 0..rows {
+                let source = pixels.get(from + row * from_width * sample..).and_then(|s| s.get(..bytes));
+                let dest = out.get_mut(to + row * to_width * sample..).and_then(|d| d.get_mut(..bytes));
+                if let (Some(source), Some(dest)) = (source, dest) {
+                    dest.copy_from_slice(source);
+                }
+            }
+        }
+        // Chroma of the part beyond the picture: neutral, not green.
+        if have_width < width || have_height < height {
+            let luma = width * height * sample;
+            let neutral: &[u8] = if sample == 2 { &[0, 0x80] } else { &[0x80] };
+            for (i, byte) in out[luma..].iter_mut().enumerate() {
+                let (x, y) = (i / sample % chroma_width(width), i / sample / chroma_width(width));
+                if x >= chroma_width(have_width) || y >= have_height.div_ceil(2) {
+                    *byte = neutral[i % sample];
+                }
+            }
+        }
+        buffer.memory.fill(&out);
         Ok(())
     }
 }

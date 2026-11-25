@@ -240,6 +240,56 @@ impl FrameHeader {
     }
 }
 
+/// Which segments are coded losslessly: quantizer index 0 after the
+/// segment's adjustment, and no quantizer offsets (`deltas`: Y DC, U DC, U
+/// AC, V DC, V AC).
+pub fn lossless_segments(base_q_idx: u8, deltas: [i8; 5], segmentation: &Segmentation) -> [bool; MAX_SEGMENTS] {
+    let mut lossless = [false; MAX_SEGMENTS];
+    for (seg, l) in lossless.iter_mut().enumerate() {
+        let mut qindex = base_q_idx as i32;
+        if segmentation.enabled && segmentation.feature_enabled[seg][0] {
+            qindex = (qindex + segmentation.feature_data[seg][0] as i32).clamp(0, 255);
+        }
+        *l = qindex == 0 && deltas == [0; 5];
+    }
+    lossless
+}
+
+/// skip_mode_params(): the two references skip mode would predict from, for
+/// a frame with compound prediction, given the order hints of its seven
+/// references. None if order hints are off or no such pair exists.
+pub fn skip_mode_frames(seq: &SequenceHeader, order_hint: u8, order_hints: &[u8; REFS_PER_FRAME]) -> Option<[u8; 2]> {
+    if !seq.enable_order_hint {
+        return None;
+    }
+    let dist = |a: u8, b: u8| relative_dist(seq, a, b);
+    // (reference index, order hint) of the nearest reference each way.
+    let (mut forward, mut backward) = (None::<(usize, u8)>, None::<(usize, u8)>);
+    for (i, &hint) in order_hints.iter().enumerate() {
+        if dist(hint, order_hint) < 0 {
+            if forward.is_none_or(|(_, h)| dist(hint, h) > 0) {
+                forward = Some((i, hint));
+            }
+        } else if dist(hint, order_hint) > 0 && backward.is_none_or(|(_, h)| dist(hint, h) < 0) {
+            backward = Some((i, hint));
+        }
+    }
+    let (f, forward_hint) = forward?;
+    let second = match backward {
+        Some((b, _)) => Some(b),
+        None => {
+            let mut second: Option<(usize, u8)> = None;
+            for (i, &hint) in order_hints.iter().enumerate() {
+                if dist(hint, forward_hint) < 0 && second.is_none_or(|(_, h)| dist(hint, h) > 0) {
+                    second = Some((i, hint));
+                }
+            }
+            second.map(|(i, _)| i)
+        }
+    };
+    second.map(|s| [f.min(s) as u8, f.max(s) as u8])
+}
+
 /// get_relative_dist(): signed distance between two order hints.
 pub fn relative_dist(seq: &SequenceHeader, a: u8, b: u8) -> i32 {
     if !seq.enable_order_hint {
@@ -938,14 +988,11 @@ pub fn parse_frame_header(
         }
     }
 
-    let mut lossless = [false; MAX_SEGMENTS];
-    for (seg, l) in lossless.iter_mut().enumerate() {
-        let mut qindex = base_q_idx as i32;
-        if segmentation.enabled && segmentation.feature_enabled[seg][0] {
-            qindex = (qindex + segmentation.feature_data[seg][0] as i32).clamp(0, 255);
-        }
-        *l = qindex == 0 && delta_q_y_dc == 0 && delta_q_u_ac == 0 && delta_q_u_dc == 0 && delta_q_v_ac == 0 && delta_q_v_dc == 0;
-    }
+    let lossless = lossless_segments(
+        base_q_idx,
+        [delta_q_y_dc, delta_q_u_dc, delta_q_u_ac, delta_q_v_dc, delta_q_v_ac],
+        &segmentation,
+    );
     let coded_lossless = lossless.iter().all(|&l| l);
     let all_lossless = coded_lossless && frame_width == upscaled_width;
 
@@ -1016,36 +1063,8 @@ pub fn parse_frame_header(
     let reference_select = !intra && r.flag()?;
 
     // skip_mode_params()
-    let mut skip_mode_frames = None;
-    if !intra && reference_select && seq.enable_order_hint {
-        let dist = |a: u8, b: u8| relative_dist(seq, a, b);
-        // (reference index, order hint) of the nearest reference each way.
-        let (mut forward, mut backward) = (None::<(usize, u8)>, None::<(usize, u8)>);
-        for (i, &hint) in order_hints.iter().enumerate() {
-            if dist(hint, order_hint) < 0 {
-                if forward.is_none_or(|(_, h)| dist(hint, h) > 0) {
-                    forward = Some((i, hint));
-                }
-            } else if dist(hint, order_hint) > 0 && backward.is_none_or(|(_, h)| dist(hint, h) < 0) {
-                backward = Some((i, hint));
-            }
-        }
-        if let Some((f, forward_hint)) = forward {
-            let second = match backward {
-                Some((b, _)) => Some(b),
-                None => {
-                    let mut second: Option<(usize, u8)> = None;
-                    for (i, &hint) in order_hints.iter().enumerate() {
-                        if dist(hint, forward_hint) < 0 && second.is_none_or(|(_, h)| dist(hint, h) > 0) {
-                            second = Some((i, hint));
-                        }
-                    }
-                    second.map(|(i, _)| i)
-                }
-            };
-            skip_mode_frames = second.map(|s| [f.min(s) as u8, f.max(s) as u8]);
-        }
-    }
+    let skip_mode_frames =
+        if !intra && reference_select { skip_mode_frames(seq, order_hint, &order_hints) } else { None };
     let skip_mode_present = skip_mode_frames.is_some() && r.flag()?;
 
     let allow_warped_motion = !(intra || error_resilient_mode || !seq.enable_warped_motion) && r.flag()?;

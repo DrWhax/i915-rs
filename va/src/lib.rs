@@ -11,6 +11,7 @@
 #[allow(non_upper_case_globals, non_camel_case_types, non_snake_case, dead_code, clippy::all)]
 mod ffi;
 
+mod av1;
 mod driver;
 
 use driver::{Driver, Outcome, MAX_SIZE, PROFILES};
@@ -123,9 +124,10 @@ unsafe extern "C" fn query_config_entrypoints(
     }
 }
 
-/// The value of a configuration attribute, or "not supported".
-fn attribute(kind: VAConfigAttribType) -> u32 {
+/// The value of a configuration attribute for a profile, or "not supported".
+fn attribute(profile: VAProfile, kind: VAConfigAttribType) -> u32 {
     match kind {
+        VAConfigAttribType_VAConfigAttribRTFormat if profile == VAProfile_VAProfileAV1Profile0 => FORMATS,
         VAConfigAttribType_VAConfigAttribRTFormat => VA_RT_FORMAT_YUV420,
         VAConfigAttribType_VAConfigAttribDecSliceMode => VA_DEC_SLICE_MODE_NORMAL,
         _ => VA_ATTRIB_NOT_SUPPORTED,
@@ -150,7 +152,7 @@ unsafe extern "C" fn get_config_attributes(
             }
             for i in 0..count.clamp(0, 1 << 10) as usize {
                 let entry = list.add(i);
-                (*entry).value = attribute((*entry).type_);
+                (*entry).value = attribute(profile, (*entry).type_);
             }
             Ok(())
         })
@@ -170,7 +172,7 @@ unsafe extern "C" fn create_config(
         let wanted = take(attributes.cast_const(), count.max(0) as usize);
         with(ctx, |driver| {
             for a in &wanted {
-                if a.type_ == VAConfigAttribType_VAConfigAttribRTFormat && a.value & VA_RT_FORMAT_YUV420 == 0 {
+                if a.type_ == VAConfigAttribType_VAConfigAttribRTFormat && a.value & attribute(profile, a.type_) == 0 {
                     return Err(VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
                 }
             }
@@ -195,10 +197,11 @@ unsafe extern "C" fn query_config_attributes(
     // SAFETY: out pointers from libva; `list` has room for `max_attributes` (at least one).
     unsafe {
         with(ctx, |driver| {
-            put(profile, driver.config(config)?)?;
+            let configured = driver.config(config)?;
+            put(profile, configured)?;
             put(entrypoint, VAEntrypoint_VAEntrypointVLD)?;
             let kind = VAConfigAttribType_VAConfigAttribRTFormat;
-            put(list, VAConfigAttrib { type_: kind, value: attribute(kind) })?;
+            put(list, VAConfigAttrib { type_: kind, value: attribute(configured, kind) })?;
             put(count, 1)
         })
     }
@@ -243,7 +246,7 @@ unsafe extern "C" fn create_surfaces(
     count: c_int,
     surfaces: *mut VASurfaceID,
 ) -> VAStatus {
-    if format as u32 != VA_RT_FORMAT_YUV420 {
+    if format as u32 & FORMATS == 0 {
         return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT as VAStatus;
     }
     // SAFETY: `surfaces` has room for `count` ids.
@@ -260,7 +263,7 @@ unsafe extern "C" fn create_surfaces2(
     attributes: *mut VASurfaceAttrib,
     attribute_count: c_uint,
 ) -> VAStatus {
-    if format != VA_RT_FORMAT_YUV420 {
+    if format & FORMATS == 0 {
         return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT as VAStatus;
     }
     // SAFETY: `attributes` holds `attribute_count` entries; `surfaces` has room for `count` ids.
@@ -270,7 +273,7 @@ unsafe extern "C" fn create_surfaces2(
             // The integer view of the value is valid for any bits.
             let value = a.value.value.i as u32;
             let acceptable = match a.type_ {
-                VASurfaceAttribType_VASurfaceAttribPixelFormat => value == VA_FOURCC_NV12,
+                VASurfaceAttribType_VASurfaceAttribPixelFormat => value == VA_FOURCC_NV12 || value == VA_FOURCC_P010,
                 VASurfaceAttribType_VASurfaceAttribMemoryType => value == VA_SURFACE_ATTRIB_MEM_TYPE_VA,
                 _ => true,
             };
@@ -428,32 +431,41 @@ unsafe extern "C" fn query_surface_status(ctx: VADriverContextP, surface: VASurf
     }
 }
 
-fn nv12_format() -> VAImageFormat {
-    VAImageFormat { fourcc: VA_FOURCC_NV12, byte_order: VA_LSB_FIRST, bits_per_pixel: 12, ..Default::default() }
+/// Surface formats on offer: 8-bit 4:2:0, and 10-bit for AV1.
+const FORMATS: u32 = VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10;
+
+fn image_format(fourcc: u32) -> VAImageFormat {
+    let bits_per_pixel = if fourcc == VA_FOURCC_P010 { 24 } else { 12 };
+    VAImageFormat { fourcc, byte_order: VA_LSB_FIRST, bits_per_pixel, ..Default::default() }
 }
 
 unsafe extern "C" fn query_image_formats(ctx: VADriverContextP, list: *mut VAImageFormat, count: *mut c_int) -> VAStatus {
-    // SAFETY: `list` has room for `max_image_formats` (one) entries.
+    // SAFETY: `list` has room for `max_image_formats` (two) entries.
     unsafe {
         with(ctx, |_| {
-            put(list, nv12_format())?;
-            put(count, 1)
+            if list.is_null() {
+                return Err(VA_STATUS_ERROR_INVALID_PARAMETER);
+            }
+            list.write(image_format(VA_FOURCC_NV12));
+            list.add(1).write(image_format(VA_FOURCC_P010));
+            put(count, 2)
         })
     }
 }
 
-/// Describes a new NV12 image of `width` x `height` to the application.
-fn describe(id: u32, buffer: u32, size: usize, width: u32, height: u32) -> VAImage {
+/// Describes a new image of `width` x `height` to the application.
+fn describe(fourcc: u32, id: u32, buffer: u32, size: usize, width: u32, height: u32) -> VAImage {
+    let sample = if fourcc == VA_FOURCC_P010 { 2 } else { 1 };
     VAImage {
         image_id: id,
-        format: nv12_format(),
+        format: image_format(fourcc),
         buf: buffer,
         width: width as u16,
         height: height as u16,
         data_size: size as u32,
         num_planes: 2,
-        pitches: [width, 2 * width.div_ceil(2), 0],
-        offsets: [0, width * height, 0],
+        pitches: [sample * width, sample * 2 * width.div_ceil(2), 0],
+        offsets: [0, sample * width * height, 0],
         ..Default::default()
     }
 }
@@ -469,12 +481,10 @@ unsafe extern "C" fn create_image(
     unsafe {
         let fourcc = format.as_ref().map(|f| f.fourcc);
         with(ctx, |driver| {
-            if fourcc != Some(VA_FOURCC_NV12) {
-                return Err(VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
-            }
+            let fourcc = fourcc.ok_or(VA_STATUS_ERROR_INVALID_IMAGE_FORMAT)?;
             let (width, height) = (width.max(0) as u32, height.max(0) as u32);
-            let (id, buffer, size) = driver.create_image(width, height)?;
-            put(image, describe(id, buffer, size, width, height))
+            let (id, buffer, size) = driver.create_image(fourcc, width, height)?;
+            put(image, describe(fourcc, id, buffer, size, width, height))
         })
     }
 }
@@ -486,12 +496,13 @@ unsafe extern "C" fn derive_image(ctx: VADriverContextP, surface: VASurfaceID, i
     unsafe {
         with(ctx, |driver| {
             let (width, height) = driver.surface_size(surface)?;
-            let (id, buffer, size) = driver.create_image(width, height)?;
+            let fourcc = driver.surface_fourcc(surface)?;
+            let (id, buffer, size) = driver.create_image(fourcc, width, height)?;
             if let Err(status) = driver.get_image(surface, id) {
                 let _ = driver.destroy_image(id);
                 return Err(status);
             }
-            put(image, describe(id, buffer, size, width, height))
+            put(image, describe(fourcc, id, buffer, size, width, height))
         })
     }
 }
@@ -539,6 +550,7 @@ unsafe extern "C" fn query_surface_attributes(
     let both = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE;
     let offered = [
         integer(VASurfaceAttribType_VASurfaceAttribPixelFormat, both, VA_FOURCC_NV12),
+        integer(VASurfaceAttribType_VASurfaceAttribPixelFormat, both, VA_FOURCC_P010),
         integer(VASurfaceAttribType_VASurfaceAttribMinWidth, VA_SURFACE_ATTRIB_GETTABLE, 16),
         integer(VASurfaceAttribType_VASurfaceAttribMaxWidth, VA_SURFACE_ATTRIB_GETTABLE, MAX_SIZE),
         integer(VASurfaceAttribType_VASurfaceAttribMinHeight, VA_SURFACE_ATTRIB_GETTABLE, 16),
@@ -678,7 +690,7 @@ unsafe fn init(ctx: VADriverContextP) -> VAStatus {
     c.max_profiles = PROFILES.len() as c_int;
     c.max_entrypoints = 1;
     c.max_attributes = 2;
-    c.max_image_formats = 1;
+    c.max_image_formats = 2;
     c.max_subpic_formats = 1;
     c.max_display_attributes = 1;
     c.str_vendor = VENDOR.as_ptr();

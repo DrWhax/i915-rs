@@ -87,6 +87,7 @@ pub struct H264Slice<'a> {
 /// reference counts of the picture parameter set, which a stateless
 /// interface does not pass on, are taken from the lengths of each slice's
 /// lists: where a slice header does not override them, they are the same.
+#[allow(clippy::too_many_arguments)]
 pub fn decode_h264(
     dev: &Device,
     ctx: &Context,

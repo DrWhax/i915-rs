@@ -54,6 +54,34 @@ struct Picture {
     segmentation_enabled: bool,
 }
 
+/// A frame decoded by [`Av1Decoder::decode_stateless`], to pass back as a
+/// reference for later frames and to read.
+#[derive(Clone)]
+pub struct Decoded(Rc<Picture>);
+
+impl Decoded {
+    /// Width and height of the picture in samples.
+    pub fn size(&self) -> (u32, u32) {
+        (self.0.upscaled_width, self.0.height)
+    }
+
+    pub fn bit_depth(&self) -> u8 {
+        self.0.bit_depth
+    }
+}
+
+/// One tile of a frame for [`Av1Decoder::decode_stateless`].
+pub struct StatelessTile {
+    /// Position in the frame: row times number of columns plus column.
+    pub number: u32,
+    /// Which tile group it came in, where in that group, and whether last.
+    pub group: u32,
+    pub index_in_group: u32,
+    pub last_in_group: bool,
+    /// The tile's coded bytes, without a size field.
+    pub data: Vec<u8>,
+}
+
 /// Working buffers shared by all frames of one size.
 struct Scratch {
     key: (u32, u32, usize),
@@ -103,6 +131,8 @@ pub struct Av1Decoder {
     /// small input cannot pile up output without bound.
     backlog: Vec<u8>,
     backlog_at: usize,
+    /// The picture `decode_frame` produced last.
+    last: Option<Rc<Picture>>,
     trace: Option<Vec<Trace>>,
 }
 
@@ -199,6 +229,7 @@ impl Av1Decoder {
             output: Vec::new(),
             backlog: Vec::new(),
             backlog_at: 0,
+            last: None,
             trace: None,
         })
     }
@@ -296,6 +327,88 @@ impl Av1Decoder {
             self.backlog_at = 0;
         }
         outcome
+    }
+
+    /// Decodes one frame from a header the caller has already parsed, with
+    /// the references the caller holds: what a stateless interface such as
+    /// VA-API provides. `slots` are the eight reference slots as they stand
+    /// before this frame; `tiles` are all its tiles in order. The header's
+    /// reference order hints are taken from the slots, and nothing is queued
+    /// for output: use [`Av1Decoder::read`] on the result.
+    ///
+    /// The header is as untrusted as a bitstream, and is checked like one.
+    pub fn decode_stateless(
+        &mut self,
+        seq: &SequenceHeader,
+        header: &FrameHeader,
+        tiles: Vec<StatelessTile>,
+        slots: [Option<&Decoded>; NUM_REF_FRAMES],
+    ) -> Result<Decoded> {
+        if let Some(why) = unsupported(seq) {
+            return Err(Error::Unsupported(why));
+        }
+        let count = header.tiles.cols().checked_mul(header.tiles.rows()).filter(|&n| n > 0 && n <= 4096);
+        if count != Some(tiles.len()) || tiles.iter().enumerate().any(|(i, t)| t.number as usize != i) {
+            return Err(Error::Invalid("tiles missing or out of order"));
+        }
+        // The tile grid must cover the frame exactly, as a parsed one does.
+        let (sb_cols, sb_rows) = sb_dims(seq, header.mi_cols(), header.mi_rows());
+        let covers = |starts: &[u32], total: u32| {
+            starts.first() == Some(&0) && starts.last() == Some(&total) && starts.windows(2).all(|w| w[1] > w[0])
+        };
+        if !covers(&header.tiles.col_starts_sb, sb_cols) || !covers(&header.tiles.row_starts_sb, sb_rows) {
+            return Err(Error::Invalid("tile layout"));
+        }
+        if tiles.iter().map(|t| t.data.len()).sum::<usize>() > MAX_FRAME_BYTES {
+            return Err(Error::Invalid("frame too large"));
+        }
+        if header.primary_ref_frame != PRIMARY_REF_NONE && header.primary_ref_frame as usize >= REFS_PER_FRAME {
+            return Err(Error::Invalid("primary reference"));
+        }
+        if header.ref_frame_idx.iter().any(|&slot| slot as usize >= NUM_REF_FRAMES) {
+            return Err(Error::Invalid("reference slot"));
+        }
+        self.seq = Some(seq.clone());
+        self.ref_info = Default::default();
+        for (ours, theirs) in self.slots.iter_mut().zip(slots) {
+            *ours = theirs.map(|d| d.0.clone());
+        }
+        let mut h = header.clone();
+        h.show_frame = false;
+        h.refresh_frame_flags = 0;
+        for (hint, &slot) in h.order_hints.iter_mut().zip(&h.ref_frame_idx) {
+            *hint = self.slots.get(slot as usize).and_then(|s| s.as_ref()).map_or(0, |p| p.order_hint);
+        }
+        if !h.is_intra() && h.reference_select {
+            h.skip_mode_frames = crate::av1::frame::skip_mode_frames(seq, h.order_hint, &h.order_hints);
+        } else {
+            h.skip_mode_frames = None;
+        }
+        h.skip_mode_present &= h.skip_mode_frames.is_some();
+        let pending: Vec<PendingTile> = tiles
+            .into_iter()
+            .map(|t| PendingTile {
+                number: t.number,
+                group: t.group,
+                index_in_group: t.index_in_group,
+                last_in_group: t.last_in_group,
+                data: t.data,
+                lead: 0,
+            })
+            .collect();
+        self.last = None;
+        let decoded = self.decode_frame(&h, &pending);
+        self.slots = Default::default();
+        decoded?;
+        self.last.take().map(Decoded).ok_or(Error::Invalid("no picture"))
+    }
+
+    /// Reads a picture from [`Av1Decoder::decode_stateless`] back, with film
+    /// grain added if `grain` is given.
+    pub fn read(&mut self, picture: &Decoded, grain: Option<&crate::av1::frame::FilmGrain>) -> Result<Frame> {
+        self.output_layer = true;
+        self.emit(&picture.0, grain)?;
+        self.output.pop().ok_or(Error::Invalid("no picture"))
     }
 
     /// How many frames or chunks were skipped as undecodable so far.
@@ -879,6 +992,7 @@ impl Av1Decoder {
             intra,
             segmentation_enabled: seg.enabled,
         });
+        self.last = Some(picture.clone());
         if h.show_frame {
             self.emit(&picture, h.film_grain.as_ref())?;
         }
