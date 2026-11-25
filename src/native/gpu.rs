@@ -43,6 +43,19 @@ const GRDOM_FULL: u32 = 1 << 0;
 const GRDOM_MEDIA: u32 = 1 << 5;
 const PAT_INDEX: usize = 0x4800;
 const GFX_FLSH_CNTL: usize = 0x101008;
+const GLOBAL_MOCS: usize = 0x4000;
+/// Clock gating control of the video engine; bit 22 keeps one unit's clock on.
+const VDBOX_CGCTL3F10: usize = VCS0 + 0x3f10;
+
+/// Memory object control table for this generation, as i915 programs it:
+/// (index, value); every other entry gets the value of index 2. Batches
+/// select an entry per buffer through the "attribute" words of their commands.
+const MOCS: [(usize, u32); 30] = [
+    (2, 0x37), (3, 0x05), (4, 0x05), (5, 0x37), (6, 0x17), (7, 0x17), (8, 0x27), (9, 0x27),
+    (10, 0x77), (11, 0x77), (12, 0x57), (13, 0x57), (14, 0x67), (15, 0x67), (16, 0x4005), (17, 0x4005),
+    (18, 0x60037), (19, 0x737), (20, 0x337), (21, 0x137), (22, 0x3b7), (23, 0x7b7),
+    (48, 0x37), (49, 0x05), (50, 0x37), (51, 0x05), (60, 0x37), (61, 0x05), (62, 0x37), (63, 0x37),
+];
 
 /// Where the global GTT's entries sit in BAR 0, and where in the global
 /// address space we put our three objects (far from anything firmware set up).
@@ -243,6 +256,11 @@ impl Gpu {
             self.mmio.write32(PAT_INDEX + 4 * i, attribute);
         }
 
+        for i in 0..64 {
+            let value = MOCS.iter().find(|&&(index, _)| index == i).map_or(0x37, |&(_, v)| v);
+            self.mmio.write32(GLOBAL_MOCS + 4 * i, value);
+        }
+
         // Global GTT: status page, context, ring.
         let objects = [(self.hwsp, 1), (self.context, CONTEXT_PAGES), (self.ring, RING_PAGES)];
         let mut index = (GGTT_BASE >> 12) as usize;
@@ -265,6 +283,10 @@ impl Gpu {
         let reset_index = CSB_ENTRIES - 1;
         self.arena.write_u32(self.hwsp + HWSP_CSB_WRITE * 4, reset_index)?;
         self.arena.write_u32(self.hwsp + HWSP_SEQNO * 4, self.seqno)?;
+
+        // Intel workaround 14011060649 (Tiger Lake to Alder Lake): keep a clock
+        // in the video engine running that its gating logic stops wrongly.
+        self.mmio.write32(VDBOX_CGCTL3F10, self.mmio.read32(VDBOX_CGCTL3F10) | 1 << 22);
 
         self.mmio.write32(RING_MODE, masked_enable(1 << 3));
         self.mmio.write32(RING_MI_MODE, masked_disable(STOP_RING));
