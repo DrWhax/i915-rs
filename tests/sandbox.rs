@@ -21,8 +21,10 @@ fn decode_sandboxed(clip: &str, reference: &str) {
     let out = child.wait_with_output().unwrap();
     writer.join().unwrap().unwrap();
     assert!(out.status.success(), "vdec failed: {:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
-    // Started as root (as the native driver must be), it has to give root up.
-    if i915_vdec::test_device().starts_with("/sys/") {
+    // Started as root (which the native driver needs unless the device was
+    // handed over through VFIO), it has to give root up.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
         assert!(String::from_utf8_lossy(&out.stderr).contains("dropped root"), "vdec kept root privileges");
     }
     assert!(out.stdout == std::fs::read(format!("{CAPTURES}/{reference}")).unwrap(), "output differs from software decode");
