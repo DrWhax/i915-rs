@@ -22,7 +22,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("usage: decode [--i420] INPUT OUTPUT.yuv [RENDER_NODE]");
         std::process::exit(2);
     }
-    let node = args.get(3).map_or("/dev/dri/renderD128", String::as_str);
+    let default = i915_vdec::test_device();
+    let node = args.get(3).map_or(default.as_str(), String::as_str);
     let stream = std::fs::read(&args[1])?;
     let h264 = i915_vdec::sniff(&stream) == i915_vdec::Format::H264;
     let dev = Device::open(node)?;

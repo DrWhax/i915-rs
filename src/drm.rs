@@ -1,5 +1,10 @@
-//! Safe DRM layer: device, buffer objects, context, submission.
+//! Safe device layer: device, buffer objects, context, submission.
+//!
+//! Two backends sit behind it. Given a DRM render node, buffers and
+//! submission go through the i915 kernel driver. Given a PCI device's sysfs
+//! directory, the native driver in [`crate::native`] owns the GPU itself.
 
+use crate::native::gpu::Gpu;
 use crate::sys;
 use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
@@ -7,74 +12,135 @@ use std::io;
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
 const PAGE: u64 = 4096;
-/// First GPU virtual address handed out. Address 0 is never used.
+/// First GPU virtual address handed out (i915 backend). Address 0 is never used.
 const VA_START: u64 = 0x0010_0000;
 
 /// Most idle buffer memory kept for reuse.
 const POOL_LIMIT: u64 = 512 << 20;
+/// Pinned memory the native driver reserves unless `VDEC_ARENA_MB` says otherwise.
+const DEFAULT_ARENA: usize = 512 << 20;
+const NATIVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Where a buffer's memory lives.
+enum Storage {
+    /// A GEM object, with its CPU mapping once made (kept for the buffer's
+    /// life: mapping afresh costs a page fault per page touched).
+    I915 { handle: u32, mapping: RefCell<Option<sys::Mapping>> },
+    /// An extent of the native driver's arena.
+    Native { offset: usize },
+}
 
 /// An idle buffer waiting to be handed out again.
 struct Idle {
-    handle: u32,
     size: u64,
     gpu_addr: u64,
-    mapping: Option<sys::Mapping>,
+    storage: Storage,
+}
+
+enum Backend {
+    I915 { file: File, next_va: Cell<u64> },
+    Native(RefCell<Gpu>),
 }
 
 struct Inner {
-    file: File,
-    next_va: Cell<u64>,
-    /// Released buffers, reused by size. This keeps both kernel objects and
-    /// GPU address space bounded however long a stream is.
+    backend: Backend,
+    /// Released buffers, reused by size. This keeps kernel objects, memory
+    /// and GPU address space bounded however long a stream is.
     pool: RefCell<Vec<Idle>>,
     pooled_bytes: Cell<u64>,
     reuse: Cell<bool>,
 }
 
-/// An open i915 render node.
+impl Inner {
+    /// Gives a buffer's memory back for good.
+    fn destroy(&self, size: u64, storage: Storage) {
+        match (&self.backend, storage) {
+            (Backend::I915 { file, .. }, Storage::I915 { handle, .. }) => {
+                let _ = sys::gem_close(file.as_fd(), handle);
+            }
+            (Backend::Native(gpu), Storage::Native { offset }) => gpu.borrow_mut().release(offset, size as usize),
+            _ => unreachable!("buffer from another backend"),
+        }
+    }
+}
+
+/// An open GPU.
 #[derive(Clone)]
 pub struct Device(Rc<Inner>);
 
 impl Device {
+    /// Opens a DRM render node (for example `/dev/dri/renderD128`), or takes
+    /// over a PCI GPU given its sysfs directory (for example
+    /// `/sys/bus/pci/devices/0000:00:02.0`) with the native driver. The
+    /// latter needs root, no kernel driver bound to the device, and huge
+    /// pages reserved.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
-        let dev = Device(Rc::new(Inner {
-            file,
-            next_va: Cell::new(VA_START),
+        let path = path.as_ref();
+        let backend = if path.starts_with("/sys/") {
+            let arena =
+                std::env::var("VDEC_ARENA_MB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(DEFAULT_ARENA, |mb| mb << 20);
+            let sysfs =
+                path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "device path is not UTF-8"))?;
+            Backend::Native(RefCell::new(Gpu::open(sysfs, arena)?))
+        } else {
+            let file = OpenOptions::new().read(true).write(true).open(path)?;
+            for (param, what) in [(sys::PARAM_HAS_BSD, "video engine"), (sys::PARAM_HAS_EXEC_SOFTPIN, "softpin")] {
+                if sys::getparam(file.as_fd(), param)? == 0 {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, format!("device has no {what}")));
+                }
+            }
+            Backend::I915 { file, next_va: Cell::new(VA_START) }
+        };
+        Ok(Device(Rc::new(Inner {
+            backend,
             pool: RefCell::new(Vec::new()),
             pooled_bytes: Cell::new(0),
             reuse: Cell::new(true),
-        }));
-        for (param, what) in [(sys::PARAM_HAS_BSD, "video engine"), (sys::PARAM_HAS_EXEC_SOFTPIN, "softpin")] {
-            if dev.param(param)? == 0 {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, format!("device has no {what}")));
-            }
-        }
-        Ok(dev)
+        })))
     }
 
-    /// The render node's file descriptor and the ioctl requests issued on
-    /// it, for building a sandbox policy.
-    pub fn sandbox_policy(&self) -> (std::os::fd::RawFd, &'static [u32]) {
+    /// True if the native driver owns the GPU (no kernel GPU driver involved).
+    pub fn is_native(&self) -> bool {
+        matches!(self.0.backend, Backend::Native(_))
+    }
+
+    /// The file descriptor ioctls are issued on and the requests used, for
+    /// building a sandbox policy. The native driver issues none.
+    pub fn sandbox_policy(&self) -> Option<(std::os::fd::RawFd, &'static [u32])> {
         use std::os::fd::AsRawFd;
-        (self.0.file.as_raw_fd(), &sys::IOCTL_REQUESTS)
+        match &self.0.backend {
+            Backend::I915 { file, .. } => Some((file.as_raw_fd(), &sys::IOCTL_REQUESTS)),
+            Backend::Native(_) => None,
+        }
     }
 
-    fn param(&self, param: i32) -> io::Result<i32> {
-        sys::getparam(self.0.file.as_fd(), param)
-    }
-
-    /// PCI device ID of the GPU.
+    /// PCI device ID of the GPU (i915 backend only).
     pub fn chipset_id(&self) -> io::Result<u32> {
-        Ok(self.param(sys::PARAM_CHIPSET_ID)? as u32)
+        match &self.0.backend {
+            Backend::I915 { file, .. } => Ok(sys::getparam(file.as_fd(), sys::PARAM_CHIPSET_ID)? as u32),
+            Backend::Native(_) => Err(io::Error::new(io::ErrorKind::Unsupported, "not available on the native driver")),
+        }
     }
 
     /// Stops recycling released buffers. Called when the GPU failed to finish a
     /// batch, since it may then still be using buffers we think are idle.
     pub fn stop_reuse(&self) {
-        self.0.reuse.set(false);
+        // The native driver resets the engine on a hang, so nothing is in use.
+        if !self.is_native() {
+            self.0.reuse.set(false);
+        }
+    }
+
+    /// Frees every idle pooled buffer.
+    fn drain_pool(&self) {
+        let idle = std::mem::take(&mut *self.0.pool.borrow_mut());
+        self.0.pooled_bytes.set(0);
+        for b in idle {
+            self.0.destroy(b.size, b.storage);
+        }
     }
 
     /// Creates a buffer of at least `size` bytes with its own GPU address.
@@ -88,52 +154,68 @@ impl Device {
         if let Some(i) = pool.iter().position(|b| b.size == size) {
             let idle = pool.swap_remove(i);
             self.0.pooled_bytes.set(self.0.pooled_bytes.get() - size);
-            return Ok(Bo {
-                dev: self.clone(),
-                handle: idle.handle,
-                size,
-                gpu_addr: idle.gpu_addr,
-                fixed: false,
-                mapping: RefCell::new(idle.mapping),
-            });
+            return Ok(Bo { dev: self.clone(), size, gpu_addr: idle.gpu_addr, fixed: false, storage: Some(idle.storage) });
         }
         drop(pool);
-        let handle = sys::gem_create(self.0.file.as_fd(), size)?;
-        // Bump allocation with a guard page; an address stays with its buffer for life.
-        let gpu_addr = self.0.next_va.get();
-        self.0.next_va.set(gpu_addr + size + PAGE);
-        Ok(Bo { dev: self.clone(), handle, size, gpu_addr, fixed: false, mapping: RefCell::new(None) })
+        let (gpu_addr, storage) = match &self.0.backend {
+            Backend::I915 { file, next_va } => {
+                let handle = sys::gem_create(file.as_fd(), size)?;
+                // Bump allocation with a guard page; an address stays with its buffer for life.
+                let gpu_addr = next_va.get();
+                next_va.set(gpu_addr + size + PAGE);
+                (gpu_addr, Storage::I915 { handle, mapping: RefCell::new(None) })
+            }
+            Backend::Native(gpu) => {
+                let first = gpu.borrow_mut().alloc(size as usize);
+                let offset = match first {
+                    Ok(offset) => offset,
+                    Err(_) => {
+                        // Out of arena: give up the idle buffers and try once more.
+                        self.drain_pool();
+                        gpu.borrow_mut().alloc(size as usize)?
+                    }
+                };
+                (Gpu::gpu_addr(offset), Storage::Native { offset })
+            }
+        };
+        Ok(Bo { dev: self.clone(), size, gpu_addr, fixed: false, storage: Some(storage) })
     }
 
     /// Creates a buffer at a caller-chosen GPU address. Only for replaying
     /// captured batches, which have addresses baked in; the driver proper
-    /// never chooses addresses itself.
+    /// never chooses addresses itself. i915 backend only.
     #[cfg(feature = "replay")]
     pub fn create_bo_at(&self, size: u64, gpu_addr: u64) -> io::Result<Bo> {
         if size == 0 || !size.is_multiple_of(PAGE) || !gpu_addr.is_multiple_of(PAGE) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "unaligned size or address"));
         }
-        let handle = sys::gem_create(self.0.file.as_fd(), size)?;
-        Ok(Bo { dev: self.clone(), handle, size, gpu_addr, fixed: true, mapping: RefCell::new(None) })
+        let Backend::I915 { file, .. } = &self.0.backend else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "fixed addresses need the i915 backend"));
+        };
+        let handle = sys::gem_create(file.as_fd(), size)?;
+        let storage = Storage::I915 { handle, mapping: RefCell::new(None) };
+        Ok(Bo { dev: self.clone(), size, gpu_addr, fixed: true, storage: Some(storage) })
     }
 
     pub fn create_context(&self) -> io::Result<Context> {
-        let id = sys::context_create(self.0.file.as_fd())?;
+        let id = match &self.0.backend {
+            Backend::I915 { file, .. } => Some(sys::context_create(file.as_fd())?),
+            // The native driver has a single context, made at start-up.
+            Backend::Native(_) => None,
+        };
         Ok(Context { dev: self.clone(), id })
     }
 }
 
-/// A GEM buffer object: sized at creation, pinned at a fixed GPU address.
+/// A buffer the GPU can use: sized at creation, at a fixed GPU address.
 pub struct Bo {
     dev: Device,
-    handle: u32,
     size: u64,
     gpu_addr: u64,
     /// Placed at a caller-chosen address (replay only); never recycled.
     fixed: bool,
-    /// The CPU mapping, made on first use and kept for the buffer's life:
-    /// mapping afresh for every access costs a page fault per page touched.
-    mapping: RefCell<Option<sys::Mapping>>,
+    /// Always present until the buffer is dropped.
+    storage: Option<Storage>,
 }
 
 /// CPU access to a buffer, valid while the buffer is borrowed.
@@ -144,12 +226,24 @@ pub struct Map<'a> {
 impl Map<'_> {
     /// Copies `data` into the buffer at `offset`; fails if it does not fit.
     pub fn write(&mut self, offset: usize, data: &[u8]) -> io::Result<()> {
-        self.bo.with_mapping(|m| m.write(offset, data))
+        self.bo.access(offset, data.len(), |a| match a {
+            Cpu::Mapping(m) => m.write(offset, data),
+            Cpu::Arena(gpu, base) => gpu.write(base + offset, data),
+        })
     }
     /// Fills `out` from the buffer at `offset`; fails if out of range.
     pub fn read(&self, offset: usize, out: &mut [u8]) -> io::Result<()> {
-        self.bo.with_mapping(|m| m.read(offset, out))
+        self.bo.access(offset, out.len(), |a| match a {
+            Cpu::Mapping(m) => m.read(offset, out),
+            Cpu::Arena(gpu, base) => gpu.read(base + offset, out),
+        })
     }
+}
+
+/// The memory behind a buffer, as the CPU reaches it.
+enum Cpu<'a> {
+    Mapping(&'a mut sys::Mapping),
+    Arena(&'a Gpu, usize),
 }
 
 impl Bo {
@@ -176,39 +270,55 @@ impl Bo {
         }
     }
 
-    pub(crate) fn handle(&self) -> u32 {
-        self.handle
+    /// A number identifying this buffer among the live ones.
+    pub(crate) fn id(&self) -> u64 {
+        self.gpu_addr
     }
 
     pub fn map(&self) -> io::Result<Map<'_>> {
-        self.with_mapping(|_| Ok(()))?;
+        self.access(0, 0, |_| Ok(()))?;
         Ok(Map { bo: self })
     }
 
-    fn with_mapping<R>(&self, f: impl FnOnce(&mut sys::Mapping) -> io::Result<R>) -> io::Result<R> {
-        let mut slot = self.mapping.borrow_mut();
-        let mapping = match slot.as_mut() {
-            Some(m) => m,
-            None => slot.insert(sys::Mapping::new(self.dev.0.file.as_fd(), self.handle, self.size as usize)?),
-        };
-        f(mapping)
+    /// Runs `f` with CPU access to the buffer, after checking that
+    /// `offset..offset + len` lies inside it.
+    fn access<R>(&self, offset: usize, len: usize, f: impl FnOnce(Cpu) -> io::Result<R>) -> io::Result<R> {
+        if offset.checked_add(len).is_none_or(|end| end as u64 > self.size) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "access outside buffer"));
+        }
+        match (&self.dev.0.backend, self.storage.as_ref().expect("live buffer")) {
+            (Backend::I915 { file, .. }, Storage::I915 { handle, mapping }) => {
+                let mut slot = mapping.borrow_mut();
+                let m = match slot.as_mut() {
+                    Some(m) => m,
+                    None => slot.insert(sys::Mapping::new(file.as_fd(), *handle, self.size as usize)?),
+                };
+                f(Cpu::Mapping(m))
+            }
+            (Backend::Native(gpu), Storage::Native { offset: base }) => f(Cpu::Arena(&gpu.borrow(), *base)),
+            _ => unreachable!("buffer from another backend"),
+        }
     }
 
     /// Blocks until the GPU is done with this buffer. `Ok(false)` on timeout.
     pub fn wait(&self, timeout_ns: i64) -> io::Result<bool> {
-        sys::gem_wait(self.dev.0.file.as_fd(), self.handle, timeout_ns)
+        match (&self.dev.0.backend, self.storage.as_ref().expect("live buffer")) {
+            (Backend::I915 { file, .. }, Storage::I915 { handle, .. }) => sys::gem_wait(file.as_fd(), *handle, timeout_ns),
+            // Native submission is synchronous.
+            _ => Ok(true),
+        }
     }
 }
 
 impl Drop for Bo {
     fn drop(&mut self) {
+        let Some(storage) = self.storage.take() else { return };
         let inner = &self.dev.0;
         if !self.fixed && inner.reuse.get() && inner.pooled_bytes.get() + self.size <= POOL_LIMIT {
             inner.pooled_bytes.set(inner.pooled_bytes.get() + self.size);
-            let mapping = self.mapping.borrow_mut().take();
-            inner.pool.borrow_mut().push(Idle { handle: self.handle, size: self.size, gpu_addr: self.gpu_addr, mapping });
+            inner.pool.borrow_mut().push(Idle { size: self.size, gpu_addr: self.gpu_addr, storage });
         } else {
-            let _ = sys::gem_close(inner.file.as_fd(), self.handle);
+            inner.destroy(self.size, storage);
         }
     }
 }
@@ -221,33 +331,48 @@ pub enum Access<'a> {
 
 pub struct Context {
     dev: Device,
-    id: u32,
+    /// The kernel's context id (i915 backend).
+    id: Option<u32>,
 }
 
 impl Context {
     /// Runs the first `batch_len` bytes of `batch` on the video engine.
-    /// `buffers` lists every other buffer the batch refers to.
+    /// `buffers` lists every other buffer the batch refers to. With the
+    /// native driver this returns once the batch has finished.
     pub fn exec_video(&self, batch: &Bo, batch_len: u32, buffers: &[Access]) -> io::Result<()> {
         if batch_len == 0 || !batch_len.is_multiple_of(8) || batch_len as u64 > batch.size {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad batch length"));
         }
-        let mut objects: Vec<sys::ExecObject> = buffers
-            .iter()
-            .map(|a| {
-                let (bo, write) = match a {
-                    Access::Read(bo) => (bo, false),
-                    Access::Write(bo) => (bo, true),
+        match (&self.dev.0.backend, self.id) {
+            (Backend::I915 { file, .. }, Some(id)) => {
+                let handle = |bo: &Bo| match bo.storage.as_ref().expect("live buffer") {
+                    Storage::I915 { handle, .. } => *handle,
+                    Storage::Native { .. } => unreachable!("buffer from another backend"),
                 };
-                sys::ExecObject { handle: bo.handle, gpu_addr: bo.gpu_addr, write }
-            })
-            .collect();
-        objects.push(sys::ExecObject { handle: batch.handle, gpu_addr: batch.gpu_addr, write: false });
-        sys::execbuffer2(self.dev.0.file.as_fd(), self.id, sys::EXEC_BSD, &objects, batch_len)
+                let mut objects: Vec<sys::ExecObject> = buffers
+                    .iter()
+                    .map(|a| {
+                        let (bo, write) = match a {
+                            Access::Read(bo) => (bo, false),
+                            Access::Write(bo) => (bo, true),
+                        };
+                        sys::ExecObject { handle: handle(bo), gpu_addr: bo.gpu_addr, write }
+                    })
+                    .collect();
+                objects.push(sys::ExecObject { handle: handle(batch), gpu_addr: batch.gpu_addr, write: false });
+                sys::execbuffer2(file.as_fd(), id, sys::EXEC_BSD, &objects, batch_len)
+            }
+            // Every live buffer is already mapped for the engine.
+            (Backend::Native(gpu), _) => gpu.borrow_mut().execute(batch.gpu_addr, NATIVE_TIMEOUT),
+            _ => unreachable!("context from another backend"),
+        }
     }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
-        let _ = sys::context_destroy(self.dev.0.file.as_fd(), self.id);
+        if let (Backend::I915 { file, .. }, Some(id)) = (&self.dev.0.backend, self.id) {
+            let _ = sys::context_destroy(file.as_fd(), id);
+        }
     }
 }

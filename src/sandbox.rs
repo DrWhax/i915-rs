@@ -36,7 +36,7 @@ pub fn enter(dev: &Device) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "kernel cannot fully enforce the Landlock policy"));
     }
 
-    let (drm_fd, requests) = dev.sandbox_policy();
+    let policy = dev.sandbox_policy();
     let eq = |arg: u8, value: u64| Cond::new(arg, Dword, SeccompCmpOp::Eq, value);
     let rule = |conds: Vec<Cond>| SeccompRule::new(conds).map_err(other);
     let fd_is = |fds: &[u64]| -> io::Result<Vec<SeccompRule>> {
@@ -47,13 +47,16 @@ pub fn enter(dev: &Device) -> io::Result<()> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     rules.insert(libc::SYS_read, fd_is(&[0])?);
     rules.insert(libc::SYS_write, fd_is(&[1, 2])?);
-    rules.insert(
-        libc::SYS_ioctl,
-        requests
-            .iter()
-            .map(|&r| rule(vec![eq(0, drm_fd as u64).map_err(other)?, eq(1, r as u64).map_err(other)?]))
-            .collect::<io::Result<_>>()?,
-    );
+    // The native driver needs no ioctl at all; without a rule the call is fatal.
+    if let Some((drm_fd, requests)) = policy {
+        rules.insert(
+            libc::SYS_ioctl,
+            requests
+                .iter()
+                .map(|&r| rule(vec![eq(0, drm_fd as u64).map_err(other)?, eq(1, r as u64).map_err(other)?]))
+                .collect::<io::Result<_>>()?,
+        );
+    }
     // Rust's standard library checks a descriptor is open before closing it.
     rules.insert(libc::SYS_fcntl, vec![rule(vec![eq(1, libc::F_GETFD as u64).map_err(other)?])?]);
     // Memory: never executable.
@@ -72,6 +75,8 @@ pub fn enter(dev: &Device) -> io::Result<()> {
         libc::SYS_exit_group,
         libc::SYS_rt_sigreturn,
         libc::SYS_sigaltstack,
+        // Polling the GPU for completion (the native driver has no interrupts).
+        libc::SYS_clock_nanosleep,
         // abort() after a panic or allocation failure.
         libc::SYS_rt_sigprocmask,
         libc::SYS_getpid,

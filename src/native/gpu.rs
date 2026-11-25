@@ -1,0 +1,411 @@
+//! The Intel Gen12 video engine, driven directly: power, reset, page tables,
+//! one logical ring context, execlists submission and completion. No kernel
+//! GPU driver and no GPU firmware are involved.
+//!
+//! Register and context layouts follow Intel's public documentation and the
+//! i915 driver (v6.12), which served as the reference.
+//!
+//! Isolation: decode buffers are the only memory mapped into the engine's
+//! per-process address space; every other address there resolves to a scratch
+//! page. Page tables, the context and the ring are reachable only through the
+//! global GTT, which unprivileged batches cannot address.
+
+use super::raw::{Arena, Mmio, PAGE};
+use std::io;
+use std::time::{Duration, Instant};
+
+/// Video decode engine 0.
+const VCS0: usize = 0x1c0000;
+const RING_TAIL: usize = VCS0 + 0x30;
+const RING_HEAD: usize = VCS0 + 0x34;
+const RING_HWS_PGA: usize = VCS0 + 0x80;
+const RING_MI_MODE: usize = VCS0 + 0x9c;
+const RING_RESET_CTL: usize = VCS0 + 0xd0;
+const RING_MODE: usize = VCS0 + 0x29c;
+const RING_CONTEXT_STATUS_PTR: usize = VCS0 + 0x3a0;
+const RING_EXECLIST_SQ_CONTENTS: usize = VCS0 + 0x510;
+const RING_EXECLIST_CONTROL: usize = VCS0 + 0x550;
+const STOP_RING: u32 = 1 << 8;
+
+const FORCEWAKE_GT: usize = 0xa188;
+const FORCEWAKE_ACK_GT: usize = 0x130044;
+const FORCEWAKE_MEDIA_VDBOX0: usize = 0xa540;
+const FORCEWAKE_ACK_MEDIA_VDBOX0: usize = 0xd50;
+const RC_CONTROL: usize = 0xa090;
+const GDRST: usize = 0x941c;
+const GRDOM_FULL: u32 = 1 << 0;
+const GRDOM_MEDIA: u32 = 1 << 5;
+const PAT_INDEX: usize = 0x4800;
+const GFX_FLSH_CNTL: usize = 0x101008;
+
+/// Where the global GTT's entries sit in BAR 0, and where in the global
+/// address space we put our three objects (far from anything firmware set up).
+const GGTT_PTES: usize = 8 << 20;
+const GGTT_BASE: u64 = 0x8000_0000;
+
+/// GPU virtual address of the arena's first byte. The arena is mapped
+/// linearly from here, page by page, as buffers are allocated.
+const VA_BASE: u64 = 1 << 32;
+
+const CONTEXT_PAGES: usize = 8;
+const RING_PAGES: usize = 4;
+/// Status page slots (in 32-bit words): completion marker, and the context
+/// status buffer with its write index.
+const HWSP_SEQNO: usize = 0x40;
+const HWSP_CSB: usize = 0x10;
+const HWSP_CSB_WRITE: usize = 0x2f;
+const CSB_ENTRIES: u32 = 12;
+
+const PTE_PRESENT_RW: u64 = 0b11;
+/// Page attribute index 4: write-back.
+const PTE_CACHED: u64 = 1 << 7;
+
+fn masked_enable(bit: u32) -> u32 {
+    bit << 16 | bit
+}
+fn masked_disable(bit: u32) -> u32 {
+    bit << 16
+}
+
+fn timeout(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, format!("GPU: timed out waiting for {what}"))
+}
+
+fn wait_for(limit: Duration, what: &str, mut done: impl FnMut() -> bool) -> io::Result<()> {
+    let start = Instant::now();
+    let mut spins = 0u32;
+    while !done() {
+        if start.elapsed() > limit {
+            return Err(timeout(what));
+        }
+        spins += 1;
+        if spins > 2000 {
+            std::thread::sleep(Duration::from_micros(20));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    Ok(())
+}
+
+pub struct Gpu {
+    // Field order matters on drop: the memory goes back before the device
+    // lock inside `mmio` is released and the next driver instance starts.
+    arena: Arena,
+    mmio: Mmio,
+    hwsp: usize,
+    context: usize,
+    ring: usize,
+    scratch: usize,
+    pml4: usize,
+    /// Leaf page tables, one per 2 MiB of arena, consecutive.
+    tables: usize,
+    /// Free extents of the arena as (offset, length), sorted by offset.
+    free: Vec<(usize, usize)>,
+    hwsp_ggtt: u32,
+    context_ggtt: u32,
+    ring_ggtt: u32,
+    seqno: u32,
+    /// True until the context has run once: there is no saved state to restore.
+    fresh_context: bool,
+}
+
+impl Gpu {
+    /// Takes over the GPU at the PCI device `sysfs`, with `arena_bytes` of
+    /// pinned memory for everything it will touch.
+    pub fn open(sysfs: &str, arena_bytes: usize) -> io::Result<Self> {
+        let mmio = Mmio::open(sysfs)?;
+        let arena = Arena::new(arena_bytes)?;
+        let len = arena.len();
+
+        // Carve the fixed objects out of the start of the arena.
+        let mut next = 0usize;
+        let mut pages = |n: usize| {
+            let at = next;
+            next += n * PAGE;
+            at
+        };
+        let hwsp = pages(1);
+        let context = pages(CONTEXT_PAGES);
+        let ring = pages(RING_PAGES);
+        let scratch = pages(1);
+        let (scratch_pt, scratch_pd, scratch_pdp) = (pages(1), pages(1), pages(1));
+        let (pml4, pdp) = (pages(1), pages(1));
+        let gigabytes = len.div_ceil(1 << 30);
+        let directories = pages(gigabytes);
+        let table_count = len / (PAGE * 512);
+        let tables = pages(table_count);
+        let data_start = next;
+        if data_start >= len {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "arena too small"));
+        }
+        arena.zero(0, data_start)?;
+
+        // Page tables: everything resolves to the scratch page until mapped.
+        let entry = |offset: usize| -> io::Result<u64> { Ok(arena.phys(offset)? | PTE_PRESENT_RW) };
+        let scratch_pte = arena.phys(scratch)? | PTE_PRESENT_RW | PTE_CACHED;
+        let fill = |table: usize, value: u64| -> io::Result<()> {
+            for i in 0..512 {
+                arena.write_u64(table + i * 8, value)?;
+            }
+            Ok(())
+        };
+        fill(scratch_pt, scratch_pte)?;
+        fill(scratch_pd, entry(scratch_pt)?)?;
+        fill(scratch_pdp, entry(scratch_pd)?)?;
+        fill(pml4, entry(scratch_pdp)?)?;
+        fill(pdp, entry(scratch_pd)?)?;
+        arena.write_u64(pml4 + ((VA_BASE >> 39) as usize & 511) * 8, entry(pdp)?)?;
+        for g in 0..gigabytes {
+            let directory = directories + g * PAGE;
+            fill(directory, entry(scratch_pt)?)?;
+            arena.write_u64(pdp + (((VA_BASE >> 30) as usize + g) & 511) * 8, entry(directory)?)?;
+        }
+        for t in 0..table_count {
+            let table = tables + t * PAGE;
+            fill(table, scratch_pte)?;
+            arena.write_u64(directories + (t / 512) * PAGE + (t % 512) * 8, entry(table)?)?;
+        }
+
+        let mut gpu = Gpu {
+            mmio,
+            arena,
+            hwsp,
+            context,
+            ring,
+            scratch,
+            pml4,
+            tables,
+            free: vec![(data_start, len - data_start)],
+            hwsp_ggtt: GGTT_BASE as u32,
+            context_ggtt: GGTT_BASE as u32 + PAGE as u32,
+            ring_ggtt: GGTT_BASE as u32 + ((1 + CONTEXT_PAGES) * PAGE) as u32,
+            seqno: 0,
+            fresh_context: true,
+        };
+        gpu.start()?;
+        Ok(gpu)
+    }
+
+    fn forcewake(&self) -> io::Result<()> {
+        let limit = Duration::from_millis(50);
+        self.mmio.write32(FORCEWAKE_GT, masked_enable(1));
+        wait_for(limit, "GT power", || self.mmio.read32(FORCEWAKE_ACK_GT) & 1 == 1)?;
+        self.mmio.write32(FORCEWAKE_MEDIA_VDBOX0, masked_enable(1));
+        wait_for(limit, "media power", || self.mmio.read32(FORCEWAKE_ACK_MEDIA_VDBOX0) & 1 == 1)?;
+        // No render-C6: the engine stays awake while we hold the device.
+        self.mmio.write32(RC_CONTROL, 0);
+        Ok(())
+    }
+
+    /// Full bring-up from whatever state the GPU is in.
+    fn start(&mut self) -> io::Result<()> {
+        self.forcewake()?;
+        self.mmio.write32(GDRST, GRDOM_FULL);
+        wait_for(Duration::from_millis(500), "GT reset", || self.mmio.read32(GDRST) & GRDOM_FULL == 0)?;
+        self.forcewake()?;
+
+        // Page attribute table as i915 programs it for this generation.
+        for (i, attribute) in [3u32, 1, 2, 0, 3, 3, 3, 3].into_iter().enumerate() {
+            self.mmio.write32(PAT_INDEX + 4 * i, attribute);
+        }
+
+        // Global GTT: status page, context, ring.
+        let objects = [(self.hwsp, 1), (self.context, CONTEXT_PAGES), (self.ring, RING_PAGES)];
+        let mut index = (GGTT_BASE >> 12) as usize;
+        for (offset, count) in objects {
+            for page in 0..count {
+                let pte = self.arena.phys(offset + page * PAGE)? | 1;
+                self.mmio.write64(GGTT_PTES + index * 8, pte);
+                index += 1;
+            }
+        }
+        self.mmio.write32(GFX_FLSH_CNTL, 1);
+        let _ = self.mmio.read32(GFX_FLSH_CNTL);
+
+        self.start_engine()
+    }
+
+    /// Puts the engine in execlists mode with a clean status page and context.
+    fn start_engine(&mut self) -> io::Result<()> {
+        self.arena.zero(self.hwsp, PAGE)?;
+        let reset_index = CSB_ENTRIES - 1;
+        self.arena.write_u32(self.hwsp + HWSP_CSB_WRITE * 4, reset_index)?;
+        self.arena.write_u32(self.hwsp + HWSP_SEQNO * 4, self.seqno)?;
+
+        self.mmio.write32(RING_MODE, masked_enable(1 << 3));
+        self.mmio.write32(RING_MI_MODE, masked_disable(STOP_RING));
+        self.mmio.write32(RING_HWS_PGA, self.hwsp_ggtt);
+        let _ = self.mmio.read32(RING_HWS_PGA);
+        self.mmio.write32(RING_CONTEXT_STATUS_PTR, 0xffff << 16 | reset_index << 8 | reset_index);
+
+        // The context image: a per-process status page, then register state
+        // in the layout the engine saves and restores.
+        self.arena.zero(self.context, CONTEXT_PAGES * PAGE)?;
+        let regs = self.context + PAGE;
+        let reg = |index: usize, value: u32| self.arena.write_u32(regs + index * 4, value);
+        let load_registers = |count: u32| 0x22 << 23 | (2 * count - 1) | 1 << 12 | 1 << 19;
+        reg(1, load_registers(13))?;
+        let first = [0x244u32, 0x34, 0x30, 0x38, 0x3c, 0x168, 0x140, 0x110, 0x1c0, 0x1c4, 0x1c8, 0x180, 0x2b4];
+        for (i, r) in first.into_iter().enumerate() {
+            reg(2 + 2 * i, VCS0 as u32 + r)?;
+        }
+        reg(0x21, load_registers(9))?;
+        let second = [0x3a8u32, 0x28c, 0x288, 0x284, 0x280, 0x27c, 0x278, 0x274, 0x270];
+        for (i, r) in second.into_iter().enumerate() {
+            reg(0x22 + 2 * i, VCS0 as u32 + r)?;
+        }
+        reg(0x34, 0x0a << 23 | 1)?;
+        let pml4 = self.arena.phys(self.pml4)?;
+        reg(0x31, (pml4 >> 32) as u32)?;
+        reg(0x33, pml4 as u32)?;
+        reg(0x61, masked_disable(STOP_RING))?;
+        self.fresh_context = true;
+        Ok(())
+    }
+
+    /// Resets the video engine after a hang and brings it back up.
+    fn recover(&mut self) -> io::Result<()> {
+        let engine_reset = (|| -> io::Result<()> {
+            self.mmio.write32(RING_RESET_CTL, masked_enable(1));
+            wait_for(Duration::from_millis(10), "engine to stop", || self.mmio.read32(RING_RESET_CTL) & 2 != 0)?;
+            self.mmio.write32(GDRST, GRDOM_MEDIA);
+            wait_for(Duration::from_millis(100), "engine reset", || self.mmio.read32(GDRST) & GRDOM_MEDIA == 0)?;
+            self.mmio.write32(RING_RESET_CTL, masked_disable(1));
+            self.forcewake()?;
+            self.start_engine()
+        })();
+        match engine_reset {
+            Ok(()) => Ok(()),
+            // The engine would not reset on its own: reset the whole GT.
+            Err(_) => self.start(),
+        }
+    }
+
+    pub fn arena_len(&self) -> usize {
+        self.arena.len()
+    }
+
+    /// GPU virtual address of an arena offset.
+    pub fn gpu_addr(offset: usize) -> u64 {
+        VA_BASE + offset as u64
+    }
+
+    fn set_ptes(&self, offset: usize, len: usize, mapped: bool) -> io::Result<()> {
+        let scratch = self.arena.phys(self.scratch)? | PTE_PRESENT_RW | PTE_CACHED;
+        for page in (offset / PAGE)..((offset + len) / PAGE) {
+            let pte = if mapped { self.arena.phys(page * PAGE)? | PTE_PRESENT_RW | PTE_CACHED } else { scratch };
+            self.arena.write_u64(self.tables + page * 8, pte)?;
+        }
+        Ok(())
+    }
+
+    /// Allocates `len` bytes (a multiple of the page size), zeroed and mapped
+    /// for the GPU. Returns the arena offset.
+    pub fn alloc(&mut self, len: usize) -> io::Result<usize> {
+        assert!(len > 0 && len % PAGE == 0);
+        let slot = self
+            .free
+            .iter()
+            .position(|&(_, free)| free >= len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "GPU memory arena exhausted"))?;
+        let (offset, free) = self.free[slot];
+        if free == len {
+            self.free.remove(slot);
+        } else {
+            self.free[slot] = (offset + len, free - len);
+        }
+        self.arena.zero(offset, len)?;
+        self.set_ptes(offset, len, true)?;
+        Ok(offset)
+    }
+
+    /// Returns memory from `alloc`; the GPU can no longer reach it.
+    pub fn release(&mut self, offset: usize, len: usize) {
+        let _ = self.set_ptes(offset, len, false);
+        let at = self.free.partition_point(|&(o, _)| o < offset);
+        self.free.insert(at, (offset, len));
+        // Merge with the neighbours.
+        if at + 1 < self.free.len() && self.free[at].0 + self.free[at].1 == self.free[at + 1].0 {
+            self.free[at].1 += self.free[at + 1].1;
+            self.free.remove(at + 1);
+        }
+        if at > 0 && self.free[at - 1].0 + self.free[at - 1].1 == self.free[at].0 {
+            self.free[at - 1].1 += self.free[at].1;
+            self.free.remove(at);
+        }
+    }
+
+    pub fn write(&self, offset: usize, data: &[u8]) -> io::Result<()> {
+        self.arena.write(offset, data)
+    }
+
+    pub fn read(&self, offset: usize, out: &mut [u8]) -> io::Result<()> {
+        self.arena.read(offset, out)
+    }
+
+    /// True once the engine has switched our context out and saved it.
+    fn idle(&self) -> io::Result<bool> {
+        let write = self.arena.read_u32(self.hwsp + HWSP_CSB_WRITE * 4)? % CSB_ENTRIES;
+        let event = self.arena.read_u32(self.hwsp + (HWSP_CSB + 2 * write as usize) * 4)?;
+        // The context the engine switched to; all ones means none.
+        Ok(event >> 15 & 0x7ff == 0x7ff)
+    }
+
+    /// Runs the batch at GPU address `batch` on the video engine and waits
+    /// for it. On a hang the engine is reset and an error returned.
+    pub fn execute(&mut self, batch: u64, limit: Duration) -> io::Result<()> {
+        self.seqno = self.seqno.wrapping_add(1);
+        // The ring: enter the batch without privileges, then leave a
+        // completion marker in the status page.
+        let ring = [
+            0x31 << 23 | 1 << 8 | 1,
+            batch as u32,
+            (batch >> 32) as u32,
+            0,
+            0x20 << 23 | 1 << 22 | 2,
+            self.hwsp_ggtt + (HWSP_SEQNO * 4) as u32,
+            0,
+            self.seqno,
+        ];
+        for (i, word) in ring.iter().enumerate() {
+            self.arena.write_u32(self.ring + i * 4, *word)?;
+        }
+
+        let regs = self.context + PAGE;
+        let reg = |index: usize, value: u32| self.arena.write_u32(regs + index * 4, value);
+        let restore = if self.fresh_context { masked_enable(1) } else { masked_disable(1) };
+        reg(0x03, masked_enable(1 << 3) | restore)?;
+        reg(0x05, 0)?;
+        reg(0x07, (ring.len() * 4) as u32)?;
+        reg(0x09, self.ring_ggtt)?;
+        reg(0x0b, ((RING_PAGES - 1) * PAGE) as u32 | 1)?;
+
+        // Context descriptor: valid, privileged ring, 4-level tables, force a
+        // restore (so page table changes are seen); context id 1 on video class 0.
+        let descriptor = self.context_ggtt as u64 | 1 | 1 << 2 | 3 << 3 | 1 << 8 | 1u64 << 37 | 1u64 << 61;
+        self.mmio.write32(RING_EXECLIST_SQ_CONTENTS + 8, 0);
+        self.mmio.write32(RING_EXECLIST_SQ_CONTENTS + 12, 0);
+        self.mmio.write32(RING_EXECLIST_SQ_CONTENTS, descriptor as u32);
+        self.mmio.write32(RING_EXECLIST_SQ_CONTENTS + 4, (descriptor >> 32) as u32);
+        self.mmio.write32(RING_EXECLIST_CONTROL, 1);
+
+        let seqno = self.seqno;
+        let done = wait_for(limit, "the batch", || {
+            self.arena.read_u32(self.hwsp + HWSP_SEQNO * 4).is_ok_and(|v| v == seqno)
+        })
+        .and_then(|()| wait_for(Duration::from_millis(200), "the context switch", || self.idle().unwrap_or(false)));
+        if let Err(e) = done {
+            let detail = format!(
+                "{e} (head {:#x}, tail {:#x}, mode {:#x})",
+                self.mmio.read32(RING_HEAD),
+                self.mmio.read32(RING_TAIL),
+                self.mmio.read32(RING_MI_MODE)
+            );
+            self.recover()?;
+            return Err(io::Error::new(io::ErrorKind::TimedOut, detail));
+        }
+        self.fresh_context = false;
+        Ok(())
+    }
+}

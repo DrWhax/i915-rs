@@ -46,10 +46,17 @@ fn canonical(batch: &[u32], buffers: &[(u64, u64)]) -> Vec<Vec<u32>> {
             if addr == 0 {
                 continue;
             }
-            let &(base, _) = buffers
-                .iter()
-                .find(|&&(base, size)| addr >= base && addr < base + size)
-                .or_else(|| buffers.iter().find(|&&(base, size)| addr == base + size))
+            // The upper bound of the bitstream is one past its end, which may
+            // be where the next buffer starts: match ends first for that word.
+            let inside = |&&(base, size): &&(u64, u64)| addr >= base && addr < base + size;
+            let at_end = |&&(base, size): &&(u64, u64)| addr == base + size;
+            let is_bound = at == 4 && matches!(d >> 16, 0x7003 | 0x7183);
+            let found = if is_bound {
+                buffers.iter().find(at_end).or_else(|| buffers.iter().find(inside))
+            } else {
+                buffers.iter().find(inside).or_else(|| buffers.iter().find(at_end))
+            };
+            let &(base, _) = found
                 .unwrap_or_else(|| panic!("address {addr:#x} is in no buffer"));
             let ordinal = seen.iter().position(|&b| b == base).unwrap_or_else(|| {
                 seen.push(base);
@@ -84,7 +91,7 @@ fn captured_buffers(meta: &str) -> Vec<(u64, u64)> {
 fn check_clip(name: &str, frames: usize) {
     let dir = format!("{CAPTURES}/{name}");
     let stream = fs::read(format!("{dir}/{name}.h264")).unwrap();
-    let mut decoder = Decoder::new(Device::open("/dev/dri/renderD128").unwrap()).unwrap();
+    let mut decoder = Decoder::new(Device::open(i915_vdec::test_device()).unwrap()).unwrap();
     decoder.enable_trace();
     let decoded = decoder.decode(&stream).unwrap();
     if frames != 0 {

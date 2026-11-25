@@ -33,7 +33,7 @@ fn fill(input: &mut impl Read, buf: &mut Vec<u8>, want: usize) -> Res<bool> {
 }
 
 fn run() -> Res<()> {
-    let mut device = String::from("/dev/dri/renderD128");
+    let mut device = i915_vdec::test_device();
     let mut sandboxed = true;
     let mut y4m = false;
     let mut fps = String::from("30:1");

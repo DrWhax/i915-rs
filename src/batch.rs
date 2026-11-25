@@ -35,7 +35,7 @@ impl<'a> Batch<'a> {
     }
 
     fn track(&mut self, bo: &'a Bo, write: bool) {
-        match self.buffers.iter_mut().find(|(b, _)| b.handle() == bo.handle()) {
+        match self.buffers.iter_mut().find(|(b, _)| b.id() == bo.id()) {
             Some((_, w)) => *w |= write,
             None => self.buffers.push((bo, write)),
         }

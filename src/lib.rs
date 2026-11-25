@@ -46,3 +46,10 @@ pub fn sniff(start: &[u8]) -> Format {
         Format::H264
     }
 }
+
+/// The GPU that tests and tools use by default: `VDEC_DEVICE` if set (a
+/// render node, or a PCI sysfs directory for the native driver), else the
+/// first render node.
+pub fn test_device() -> String {
+    std::env::var("VDEC_DEVICE").unwrap_or_else(|_| "/dev/dri/renderD128".into())
+}

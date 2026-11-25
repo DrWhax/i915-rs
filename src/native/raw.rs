@@ -16,6 +16,8 @@ fn out_of_range() -> io::Error {
 pub struct Mmio {
     ptr: *mut u8,
     len: usize,
+    /// Kept open: its lock makes us the device's only driver.
+    _lock: File,
 }
 
 impl Mmio {
@@ -29,6 +31,11 @@ impl Mmio {
         config.write_all_at(&command, 4)?;
 
         let file = OpenOptions::new().read(true).write(true).open(format!("{sysfs}/resource0"))?;
+        // One driver at a time: wait for any other process using the device.
+        // SAFETY: `file` is an open descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
         let len = file.metadata()?.len() as usize;
         // SAFETY: a fresh shared mapping of the device's BAR at a kernel-chosen address.
         let ptr = unsafe {
@@ -37,7 +44,7 @@ impl Mmio {
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { ptr: ptr.cast(), len })
+        Ok(Self { ptr: ptr.cast(), len, _lock: file })
     }
 
     pub fn len(&self) -> usize {

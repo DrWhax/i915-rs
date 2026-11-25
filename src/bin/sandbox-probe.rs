@@ -4,7 +4,7 @@
 use i915_vdec::drm::Device;
 
 fn main() {
-    let dev = Device::open("/dev/dri/renderD128").expect("open render node");
+    let dev = Device::open(i915_vdec::test_device()).expect("open render node");
     i915_vdec::sandbox::enter(&dev).expect("enter sandbox");
     let leaked = std::fs::read("/etc/hostname").is_ok();
     eprintln!("sandbox did not stop file access (read succeeded: {leaked})");

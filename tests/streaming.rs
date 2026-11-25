@@ -10,7 +10,7 @@ use std::fs;
 const CAPTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/captures");
 
 fn device() -> Device {
-    Device::open("/dev/dri/renderD128").unwrap()
+    Device::open(i915_vdec::test_device()).unwrap()
 }
 
 #[test]

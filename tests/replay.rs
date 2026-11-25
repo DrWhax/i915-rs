@@ -35,7 +35,7 @@ fn replay(dir: &str, target: usize) -> Vec<u8> {
     let mut lines = meta.lines();
     let batch_len = field(lines.next().unwrap(), "batch_len=") as u32;
 
-    let dev = Device::open("/dev/dri/renderD128").unwrap();
+    let dev = Device::open(i915_vdec::test_device()).unwrap();
     let ctx = dev.create_context().unwrap();
 
     let mut bos: Vec<(Bo, bool)> = Vec::new();
