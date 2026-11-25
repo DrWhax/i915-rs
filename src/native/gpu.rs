@@ -32,6 +32,12 @@ const FORCEWAKE_ACK_GT: usize = 0x130044;
 const FORCEWAKE_MEDIA_VDBOX0: usize = 0xa540;
 const FORCEWAKE_ACK_MEDIA_VDBOX0: usize = 0xd50;
 const RC_CONTROL: usize = 0xa090;
+/// Frequency: software request, control, and the capability register.
+const RPNSWREQ: usize = 0xa008;
+const RP_CONTROL: usize = 0xa024;
+const RP_IDLE_HYSTERESIS: usize = 0xa070;
+const RPSTAT: usize = 0xa01c;
+const RP_STATE_CAP: usize = 0x145998;
 const GDRST: usize = 0x941c;
 const GRDOM_FULL: u32 = 1 << 0;
 const GRDOM_MEDIA: u32 = 1 << 5;
@@ -195,6 +201,19 @@ impl Gpu {
         wait_for(limit, "media power", || self.mmio.read32(FORCEWAKE_ACK_MEDIA_VDBOX0) & 1 == 1)?;
         // No render-C6: the engine stays awake while we hold the device.
         self.mmio.write32(RC_CONTROL, 0);
+        // Ask for the highest GT frequency (the capability is in 50 MHz
+        // units, requests in thirds of that); left alone, the GT idles at
+        // its lowest.
+        let max = self.mmio.read32(RP_STATE_CAP) & 0xff;
+        // Frequency control on, in the mode i915 uses, so the request is honoured.
+        const NORMAL_MODE: u32 = 2 << 9;
+        const MEDIA_IS_GFX: u32 = 1 << 8;
+        const ENABLE: u32 = 1 << 7;
+        const UP_BUSY_AVG: u32 = 2 << 3;
+        const DOWN_IDLE_AVG: u32 = 2;
+        self.mmio.write32(RP_IDLE_HYSTERESIS, 0xa);
+        self.mmio.write32(RP_CONTROL, NORMAL_MODE | MEDIA_IS_GFX | ENABLE | UP_BUSY_AVG | DOWN_IDLE_AVG);
+        self.mmio.write32(RPNSWREQ, (max * 3) << 23);
         Ok(())
     }
 
@@ -406,6 +425,9 @@ impl Gpu {
             return Err(io::Error::new(io::ErrorKind::TimedOut, detail));
         }
         self.fresh_context = false;
+        if self.seqno == 64 && std::env::var_os("VDEC_DEBUG").is_some() {
+            eprintln!("GT frequency while decoding: {} MHz", (self.mmio.read32(RPSTAT) >> 23) * 50 / 3);
+        }
         Ok(())
     }
 }
