@@ -165,3 +165,21 @@ fn env_clip() {
     let frames = std::env::var("FRAMES").ok().map_or(0, |f| f.parse().unwrap());
     check_clip(&name, frames);
 }
+
+/// The picture size may change only at an IDR picture. A stream that swaps
+/// in a larger sequence parameter set and carries on with predicted pictures
+/// would have the hardware treat the small surfaces of the pictures before
+/// as large ones, and read and write far past them. Those pictures must be
+/// dropped, and everything before them must still come out right.
+#[test]
+fn larger_picture_without_idr_is_dropped() {
+    let small = std::fs::read(format!("{CAPTURES}/b8/b8.h264")).unwrap();
+    let reference = std::fs::read(format!("{CAPTURES}/b8/b8.sw.yuv")).unwrap();
+    // 640x480 parameter sets and five P pictures, their IDR picture removed.
+    let large = std::fs::read(format!("{CAPTURES}/geom/noidr.h264")).unwrap();
+    let mut decoder = Decoder::new(Device::open(i915_vdec::test_device()).unwrap()).unwrap();
+    let frames = decoder.decode(&[small, large].concat()).unwrap();
+    let out: Vec<u8> = frames.iter().flat_map(|f| f.nv12.iter().copied()).collect();
+    assert!(out == reference, "the pictures before the size change differ from software decode");
+    assert!(decoder.dropped() >= 5, "only {} pictures were dropped", decoder.dropped());
+}

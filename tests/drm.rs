@@ -147,6 +147,23 @@ fn driver_confines_a_hostile_batch() {
     // Registers: the engine's status page address, a page attribute entry.
     const MI_LOAD_REGISTER_IMM: u32 = 0x22 << 23 | 1;
     cmds.extend([MI_LOAD_REGISTER_IMM, 0x1c0080, 0, MI_LOAD_REGISTER_IMM, 0x4810, 0]);
+    // Other commands that take an address, each asking for the global GTT
+    // (bit 22) and aimed at the completion marker in the status page:
+    // a register stored to memory, a memory-to-memory copy, a flush with a
+    // post-sync write, and an update of global GTT entries themselves.
+    let marker = GGTT_BASE as u32 + 0x100;
+    let own = witness.addr(512).unwrap();
+    const MI_STORE_REGISTER_MEM: u32 = 0x24 << 23 | MI_USE_GGTT | 2;
+    cmds.extend([MI_STORE_REGISTER_MEM, 0x1c0034, marker, 0]);
+    const MI_COPY_MEM_MEM: u32 = 0x2e << 23 | 1 << 21 | 3; // bit 21: destination in the global GTT
+    cmds.extend([MI_COPY_MEM_MEM, marker, 0, own as u32, (own >> 32) as u32]);
+    const MI_FLUSH_DW: u32 = 0x26 << 23 | 1 << 14 | 3; // post-sync: write a quadword
+    cmds.extend([MI_FLUSH_DW, marker | 1 << 2, 0, POISON, POISON]);
+    const MI_UPDATE_GTT: u32 = 0x23 << 23 | MI_USE_GGTT | 2; // entry for GGTT_BASE: point it elsewhere
+    cmds.extend([MI_UPDATE_GTT, GGTT_BASE as u32, 0x1003, 0]);
+    // And a load of the page-table root register from memory we control.
+    const MI_LOAD_REGISTER_MEM: u32 = 0x29 << 23 | 2;
+    cmds.extend([MI_LOAD_REGISTER_MEM, 0x1c0270, own as u32, (own >> 32) as u32]);
     // Last, a write it is allowed to make: proof that the batch ran this far.
     store(&mut cmds, witness.addr(128).unwrap());
     cmds.push(MI_BATCH_BUFFER_END);

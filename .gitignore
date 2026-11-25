@@ -11,3 +11,4 @@ captures/*
 !captures/av1p8
 !captures/aom12
 tools/ihd-dump/*.so
+!captures/geom
