@@ -68,6 +68,7 @@ impl<'a> Batch<'a> {
             self.buffers.iter().map(|&(b, w)| if w { Access::Write(b) } else { Access::Read(b) }).collect();
         ctx.exec_video(&bo, bytes.len() as u32, &access)?;
         if !bo.wait(timeout_ns)? {
+            dev.stop_reuse();
             return Err(Error::Io(io::Error::new(io::ErrorKind::TimedOut, "GPU did not finish the batch")));
         }
         Ok(())

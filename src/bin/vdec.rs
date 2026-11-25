@@ -1,15 +1,33 @@
 //! Sandboxed decoder: an H.264 Annex B stream or an AV1 stream (IVF or bare
-//! OBUs) on stdin, raw NV12 on stdout.
+//! OBUs) on stdin, raw NV12 (P010 for 10-bit AV1) on stdout. Input is decoded
+//! as it arrives and frames are written as soon as they are due, so memory
+//! use does not grow with the length of the stream.
 //!
 //! Usage: vdec [--device /dev/dri/renderD128] [--no-sandbox] < in > out.yuv
 
+use i915_vdec::av1;
 use i915_vdec::av1dec::Av1Decoder;
-use i915_vdec::decoder::Decoder;
+use i915_vdec::decoder::{Decoder, Frame};
 use i915_vdec::drm::Device;
 use i915_vdec::sandbox;
 use std::io::{Read, Write};
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// Reads until `buf` holds at least `want` bytes; false at end of input.
+fn fill(input: &mut impl Read, buf: &mut Vec<u8>, want: usize) -> Res<bool> {
+    let mut chunk = [0u8; 65536];
+    while buf.len() < want {
+        let n = input.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(true)
+}
+
+fn run() -> Res<()> {
     let mut device = String::from("/dev/dri/renderD128");
     let mut sandboxed = true;
     let mut args = std::env::args().skip(1);
@@ -24,24 +42,76 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Everything that needs the filesystem happens before the first input byte is read.
     let dev = Device::open(&device)?;
     let mut h264 = Decoder::new(dev.clone())?;
-    let mut av1 = Av1Decoder::new(dev.clone())?;
+    let mut av1dec = Av1Decoder::new(dev.clone())?;
     if sandboxed {
         sandbox::enter(&dev)?;
     }
 
-    let mut stream = Vec::new();
-    std::io::stdin().lock().read_to_end(&mut stream)?;
-    // H.264 Annex B streams begin with a start code; anything else is taken as AV1.
-    let is_h264 = stream.starts_with(&[0, 0, 1]) || stream.starts_with(&[0, 0, 0, 1]);
-    let frames = if is_h264 { h264.decode(&stream)? } else { av1.decode(&stream)? };
+    let mut input = std::io::stdin().lock();
     let mut out = std::io::stdout().lock();
-    for f in &frames {
-        out.write_all(&f.nv12)?;
+    let (mut count, mut size) = (0usize, (0, 0));
+    let mut write = |frames: Vec<Frame>| -> Res<()> {
+        for f in frames {
+            out.write_all(&f.nv12)?;
+            count += 1;
+            size = (f.width, f.height);
+        }
+        Ok(())
+    };
+
+    let mut buf = Vec::new();
+    fill(&mut input, &mut buf, 4)?;
+    if buf.starts_with(&[0, 0, 1]) || buf.starts_with(&[0, 0, 0, 1]) {
+        // H.264 Annex B.
+        loop {
+            write(h264.push(&buf)?)?;
+            buf.clear();
+            if !fill(&mut input, &mut buf, 1)? {
+                break;
+            }
+        }
+        write(h264.flush()?)?;
+    } else if buf.starts_with(b"DKIF") {
+        // AV1 in IVF: a file header, then frames with 12-byte headers.
+        if !fill(&mut input, &mut buf, 8)? {
+            return Err("truncated IVF header".into());
+        }
+        let header = u16::from_le_bytes([buf[6], buf[7]]) as usize;
+        if !fill(&mut input, &mut buf, header)? {
+            return Err("truncated IVF header".into());
+        }
+        buf.drain(..header);
+        while fill(&mut input, &mut buf, 12)? {
+            let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            if len > 256 << 20 {
+                return Err("IVF frame too large".into());
+            }
+            if !fill(&mut input, &mut buf, 12 + len)? {
+                return Err("truncated IVF frame".into());
+            }
+            write(av1dec.push(&buf[12..12 + len])?)?;
+            buf.drain(..12 + len);
+        }
+    } else {
+        // AV1 as bare OBUs.
+        loop {
+            let whole = av1::complete_prefix(&buf);
+            write(av1dec.push(&buf[..whole])?)?;
+            buf.drain(..whole);
+            if buf.len() > 256 << 20 {
+                return Err("OBU too large".into());
+            }
+            let before = buf.len();
+            if !fill(&mut input, &mut buf, before + 1)? {
+                break;
+            }
+        }
+        if !buf.is_empty() {
+            return Err("truncated OBU".into());
+        }
     }
     out.flush()?;
-    if let Some(f) = frames.first() {
-        eprintln!("{} frames, {}x{}", frames.len(), f.width, f.height);
-    }
+    eprintln!("{count} frames, {}x{}", size.0, size.1);
     Ok(())
 }
 

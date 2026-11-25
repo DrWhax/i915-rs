@@ -62,6 +62,35 @@ pub fn obus(mut data: &[u8]) -> impl Iterator<Item = Result<Obu<'_>>> {
     })
 }
 
+/// Length of the longest prefix of `data` made of whole OBUs, for feeding a
+/// stream that arrives in arbitrary pieces. OBUs without a size field cannot
+/// be delimited this way and end the prefix.
+pub fn complete_prefix(data: &[u8]) -> usize {
+    let mut pos = 0;
+    loop {
+        let rest = &data[pos..];
+        let mut r = Reader::new(rest);
+        let header = (|| -> Result<usize> {
+            r.f(5)?;
+            let extension = r.flag()?;
+            let has_size = r.flag()?;
+            r.flag()?;
+            if extension {
+                r.f(8)?;
+            }
+            if !has_size {
+                return Err(Error::Invalid("OBU without size"));
+            }
+            let size = r.leb128()? as usize;
+            Ok(r.position() / 8 + size)
+        })();
+        match header {
+            Ok(len) if len <= rest.len() => pos += len,
+            _ => return pos,
+        }
+    }
+}
+
 /// Returns the OBU byte stream chunks of `file`: the frames of an IVF
 /// container, or the whole input if it is a bare OBU stream.
 pub fn chunks(file: &[u8]) -> Result<Vec<&[u8]>> {

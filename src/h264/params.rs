@@ -101,12 +101,98 @@ pub struct Sps {
     pub crop: [u32; 4],
     /// `None` means flat scaling.
     pub scaling: Option<ScalingLists>,
+    /// max_num_reorder_frames from the VUI, if the stream states it: the most
+    /// frames that can precede a frame in decoding order yet follow it in output.
+    pub max_num_reorder_frames: Option<u8>,
+}
+
+/// Reads vui_parameters() far enough to find max_num_reorder_frames.
+fn vui_reorder_frames(r: &mut BitReader) -> Result<Option<u8>> {
+    fn hrd(r: &mut BitReader) -> Result<()> {
+        let count = 1 + r.ue_max(31, "cpb_cnt_minus1")?;
+        r.bits(8)?;
+        for _ in 0..count {
+            r.ue()?;
+            r.ue()?;
+            r.flag()?;
+        }
+        r.bits(20)?;
+        Ok(())
+    }
+    if r.flag()? && r.bits(8)? == 255 {
+        r.bits(32)?; // sample aspect ratio
+    }
+    if r.flag()? {
+        r.flag()?; // overscan
+    }
+    if r.flag()? {
+        r.bits(4)?; // video format, full range
+        if r.flag()? {
+            r.bits(24)?; // colour description
+        }
+    }
+    if r.flag()? {
+        r.ue()?;
+        r.ue()?; // chroma sample location
+    }
+    if r.flag()? {
+        r.bits(32)?;
+        r.bits(32)?;
+        r.flag()?; // timing
+    }
+    let nal_hrd = r.flag()?;
+    if nal_hrd {
+        hrd(r)?;
+    }
+    let vcl_hrd = r.flag()?;
+    if vcl_hrd {
+        hrd(r)?;
+    }
+    if nal_hrd || vcl_hrd {
+        r.flag()?;
+    }
+    r.flag()?; // pic_struct_present_flag
+    if !r.flag()? {
+        return Ok(None);
+    }
+    r.flag()?;
+    for _ in 0..4 {
+        r.ue()?;
+    }
+    Ok(Some(r.ue_max(16, "max_num_reorder_frames")? as u8))
 }
 
 impl Sps {
     pub fn height_mbs(&self) -> u32 {
         self.height_map_units * if self.frame_mbs_only { 1 } else { 2 }
     }
+    /// How many decoded frames may have to be held back before the next one
+    /// in output order is certain.
+    pub fn reorder_depth(&self) -> usize {
+        if self.poc_type == 2 {
+            return 0; // output order is decoding order
+        }
+        if let Some(n) = self.max_num_reorder_frames {
+            return n as usize;
+        }
+        // Otherwise the level's DPB size bounds it (Table A-1, MaxDpbMbs).
+        let max_dpb_mbs = match self.level_idc {
+            0..=10 => 396,
+            11 => 900,
+            12 | 13 | 20 => 2376,
+            21 => 4752,
+            22 | 30 => 8100,
+            31 => 18000,
+            32 => 20480,
+            40 | 41 => 32768,
+            42 => 34816,
+            50 => 110400,
+            51 | 52 => 184320,
+            _ => 696320,
+        };
+        ((max_dpb_mbs / (self.width_mbs * self.height_mbs())) as usize).clamp(1, 16)
+    }
+
     /// Visible size in luma samples.
     pub fn display_size(&self) -> (u32, u32) {
         (self.width_mbs * 16 - self.crop[0] - self.crop[1], self.height_mbs() * 16 - self.crop[2] - self.crop[3])
@@ -183,7 +269,8 @@ impl Sps {
         if crop[0] + crop[1] >= width_mbs * 16 || crop[2] + crop[3] >= height_mbs * 16 {
             return Err(Error::Invalid("cropping removes the whole picture"));
         }
-        // VUI is not needed for decoding and is ignored.
+        // The VUI only matters for output timing; a damaged one is ignored.
+        let max_num_reorder_frames = if r.flag()? { vui_reorder_frames(&mut r).unwrap_or(None) } else { None };
 
         Ok(Sps {
             id,
@@ -206,6 +293,7 @@ impl Sps {
             direct_8x8_inference,
             crop,
             scaling,
+            max_num_reorder_frames,
         })
     }
 }

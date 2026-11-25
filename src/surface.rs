@@ -48,19 +48,26 @@ impl Nv12Layout {
         if x0 >= x1 || y0 >= y1 {
             return None;
         }
-        // A Y tile is 4 KiB: 128 bytes wide, 32 rows, stored as 16-byte-wide columns.
-        let px = |x: u32, y: u32| {
-            let tile = (y / TILE_H) * (self.pitch / TILE_W) + x / TILE_W;
-            let (tx, ty) = (x % TILE_W, y % TILE_H);
-            surface[(tile * 4096 + (tx / 16) * 512 + ty * 16 + tx % 16) as usize]
+        // A Y tile is 4 KiB: 128 bytes wide, 32 rows, stored as 16-byte-wide
+        // columns. So a row is a sequence of 16-byte runs.
+        let row = |out: &mut Vec<u8>, y: u32, x0: u32, x1: u32| {
+            let mut x = x0;
+            while x < x1 {
+                let run = (16 - x % 16).min(x1 - x);
+                let tile = (y / TILE_H) * (self.pitch / TILE_W) + x / TILE_W;
+                let (tx, ty) = (x % TILE_W, y % TILE_H);
+                let at = (tile * 4096 + (tx / 16) * 512 + ty * 16 + tx % 16) as usize;
+                out.extend_from_slice(&surface[at..at + run as usize]);
+                x += run;
+            }
         };
-        let mut out = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 3 / 2) as usize);
+        let mut out = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 3 / 2 + 64) as usize);
         for y in y0..y1 {
-            out.extend((x0..x1).map(|x| px(x, y)));
+            row(&mut out, y, x0, x1);
         }
         let chroma_x1 = x1.next_multiple_of(2 * sample_bytes).min(self.width);
         for y in y0 / 2..y1.div_ceil(2) {
-            out.extend((x0..chroma_x1).map(|x| px(x, self.aligned_height + y)));
+            row(&mut out, self.aligned_height + y, x0, chroma_x1);
         }
         Some(out)
     }

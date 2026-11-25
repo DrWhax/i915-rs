@@ -75,8 +75,15 @@ pub struct Decoder {
     pool: Vec<Rc<Surface>>,
     /// Coded video sequence counter, for output ordering.
     sequence: u64,
-    /// Decoded pictures with their (sequence, picture order count).
+    /// Decoded pictures waiting for their turn in output order, with their
+    /// (sequence, picture order count).
     output: Vec<((u64, i32), Frame)>,
+    /// Frames to hold back before the lowest one is certain to be next.
+    reorder_depth: usize,
+    /// Frames whose turn has come.
+    ready: Vec<Frame>,
+    /// Input not yet split into complete NAL units.
+    buffer: Vec<u8>,
     trace: Option<Vec<Trace>>,
 }
 
@@ -95,6 +102,9 @@ impl Decoder {
             pool: Vec::new(),
             sequence: 0,
             output: Vec::new(),
+            reorder_depth: 16,
+            ready: Vec::new(),
+            buffer: Vec::new(),
             trace: None,
         })
     }
@@ -111,39 +121,82 @@ impl Decoder {
 
     /// Decodes a complete Annex B stream and returns its pictures in output order.
     pub fn decode(&mut self, stream: &[u8]) -> Result<Vec<Frame>> {
-        for nal in h264::nal_units(stream) {
-            match nal[0] & 0x1f {
-                h264::NAL_SPS => {
-                    self.finish_picture(false)?;
-                    let sps = Sps::parse(&nal[1..])?;
-                    let id = sps.id as usize;
-                    self.sps[id] = Some(sps);
-                }
-                h264::NAL_PPS => {
-                    self.finish_picture(false)?;
-                    let pps = Pps::parse(&nal[1..])?;
-                    let id = pps.id as usize;
-                    self.pps[id] = Some(pps);
-                }
-                h264::NAL_SLICE | h264::NAL_IDR => {
-                    let header = SliceHeader::parse(nal, |id| self.params(id))?;
-                    if self.pending.last().is_some_and(|(prev, _)| header.starts_new_picture(prev)) {
-                        self.finish_picture(false)?;
-                    }
-                    let total: usize = self.pending.iter().map(|(_, n)| n.len()).sum();
-                    if total + nal.len() > MAX_PICTURE_BYTES {
-                        return Err(Error::Invalid("picture too large"));
-                    }
-                    self.pending.push((header, nal.to_vec()));
-                }
-                _ => {}
-            }
+        let mut frames = self.push(stream)?;
+        frames.extend(self.flush()?);
+        Ok(frames)
+    }
+
+    /// Feeds the next bytes of an Annex B stream, cut anywhere. Returns the
+    /// pictures that are now certain to be next in output order.
+    pub fn push(&mut self, data: &[u8]) -> Result<Vec<Frame>> {
+        self.buffer.extend_from_slice(data);
+        if self.buffer.len() > 2 * MAX_PICTURE_BYTES {
+            return Err(Error::Invalid("NAL unit too large"));
+        }
+        // Everything before the last start code is complete NAL units.
+        let Some(last) = self.buffer.windows(3).rposition(|w| w == [0, 0, 1]) else {
+            return Ok(Vec::new());
+        };
+        let rest = self.buffer.split_off(last);
+        let complete = std::mem::replace(&mut self.buffer, rest);
+        for nal in h264::nal_units(&complete) {
+            self.nal(nal)?;
+        }
+        Ok(std::mem::take(&mut self.ready))
+    }
+
+    /// Ends the stream: decodes what is buffered and returns all remaining pictures.
+    pub fn flush(&mut self) -> Result<Vec<Frame>> {
+        let rest = std::mem::take(&mut self.buffer);
+        for nal in h264::nal_units(&rest) {
+            self.nal(nal)?;
         }
         self.finish_picture(true)?;
         self.flush_pair()?;
-        let mut output = std::mem::take(&mut self.output);
-        output.sort_by_key(|(key, _)| *key);
-        Ok(output.into_iter().map(|(_, frame)| frame).collect())
+        self.release(0, u64::MAX);
+        Ok(std::mem::take(&mut self.ready))
+    }
+
+    /// Moves waiting pictures to the ready list, lowest first, until at most
+    /// `keep` are left; pictures of sequences before `sequence` always go.
+    fn release(&mut self, keep: usize, sequence: u64) {
+        loop {
+            let Some(next) = (0..self.output.len()).min_by_key(|&i| self.output[i].0) else { return };
+            if self.output.len() <= keep && self.output[next].0 .0 >= sequence {
+                return;
+            }
+            self.ready.push(self.output.remove(next).1);
+        }
+    }
+
+    fn nal(&mut self, nal: &[u8]) -> Result<()> {
+        match nal[0] & 0x1f {
+            h264::NAL_SPS => {
+                self.finish_picture(false)?;
+                let sps = Sps::parse(&nal[1..])?;
+                let id = sps.id as usize;
+                self.sps[id] = Some(sps);
+            }
+            h264::NAL_PPS => {
+                self.finish_picture(false)?;
+                let pps = Pps::parse(&nal[1..])?;
+                let id = pps.id as usize;
+                self.pps[id] = Some(pps);
+            }
+            h264::NAL_SLICE | h264::NAL_IDR => {
+                let header = SliceHeader::parse(nal, |id| self.params(id))?;
+                if self.pending.last().is_some_and(|(prev, _)| header.starts_new_picture(prev)) {
+                    self.finish_picture(false)?;
+                }
+                let total: usize = self.pending.iter().map(|(_, n)| n.len()).sum();
+                if total + nal.len() > MAX_PICTURE_BYTES {
+                    return Err(Error::Invalid("picture too large"));
+                }
+                self.pending.push((header, nal.to_vec()));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn params(&self, pps_id: u8) -> Option<(&Sps, &Pps)> {
@@ -187,6 +240,7 @@ impl Decoder {
         surface.picture.map()?.read(0, &mut bytes)?;
         let nv12 = surface.layout.read_nv12(&bytes, crop, 1).ok_or(Error::Invalid("bad cropping"))?;
         self.output.push((key, Frame { width: display.0, height: display.1, bit_depth: 8, nv12 }));
+        self.release(self.reorder_depth, key.0);
         Ok(())
     }
 
@@ -211,6 +265,7 @@ impl Decoder {
         let (sps, pps) = self.params(first.pps_id).ok_or(Error::Invalid("missing parameter set"))?;
         let (sps, pps) = (sps.clone(), pps.clone());
 
+        self.reorder_depth = sps.reorder_depth();
         let current = self.dpb.begin_picture(&sps, first)?;
         if !current.second_field {
             self.flush_pair()?;

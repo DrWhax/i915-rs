@@ -31,6 +31,7 @@ pub const EXEC_OBJECT_SUPPORTS_48B_ADDRESS: u64 = 1 << 3;
 pub const EXEC_OBJECT_PINNED: u64 = 1 << 4;
 
 const MMAP_OFFSET_WC: u64 = 1;
+const MMAP_OFFSET_WB: u64 = 2;
 
 #[repr(C)]
 struct GemClose {
@@ -221,8 +222,14 @@ unsafe impl Send for Mapping {}
 
 impl Mapping {
     pub fn new(fd: BorrowedFd, handle: u32, len: usize) -> io::Result<Self> {
-        let mut arg = GemMmapOffset { handle, pad: 0, offset: 0, flags: MMAP_OFFSET_WC, extensions: 0 };
-        ioctl(fd, iowr::<GemMmapOffset>(DRM_COMMAND_BASE + 0x24), &mut arg)?;
+        // A cached (write-back) mapping reads far faster than write-combining
+        // and is coherent with the GPU where they share a last-level cache;
+        // the kernel refuses it elsewhere, and we fall back.
+        let mut arg = GemMmapOffset { handle, pad: 0, offset: 0, flags: MMAP_OFFSET_WB, extensions: 0 };
+        if ioctl(fd, iowr::<GemMmapOffset>(DRM_COMMAND_BASE + 0x24), &mut arg).is_err() {
+            arg = GemMmapOffset { handle, pad: 0, offset: 0, flags: MMAP_OFFSET_WC, extensions: 0 };
+            ioctl(fd, iowr::<GemMmapOffset>(DRM_COMMAND_BASE + 0x24), &mut arg)?;
+        }
         // SAFETY: a fresh shared mapping at a kernel-chosen address; aliases nothing.
         let ptr = unsafe {
             libc::mmap(

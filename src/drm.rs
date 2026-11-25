@@ -1,7 +1,8 @@
 //! Safe DRM layer: device, buffer objects, context, submission.
 
 use crate::sys;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::marker::PhantomData;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsFd;
@@ -12,9 +13,24 @@ const PAGE: u64 = 4096;
 /// First GPU virtual address handed out. Address 0 is never used.
 const VA_START: u64 = 0x0010_0000;
 
+/// Most idle buffer memory kept for reuse.
+const POOL_LIMIT: u64 = 512 << 20;
+
+/// An idle buffer waiting to be handed out again.
+struct Idle {
+    handle: u32,
+    size: u64,
+    gpu_addr: u64,
+}
+
 struct Inner {
     file: File,
     next_va: Cell<u64>,
+    /// Released buffers, reused by size. This keeps both kernel objects and
+    /// GPU address space bounded however long a stream is.
+    pool: RefCell<Vec<Idle>>,
+    pooled_bytes: Cell<u64>,
+    reuse: Cell<bool>,
 }
 
 /// An open i915 render node.
@@ -24,7 +40,13 @@ pub struct Device(Rc<Inner>);
 impl Device {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        let dev = Device(Rc::new(Inner { file, next_va: Cell::new(VA_START) }));
+        let dev = Device(Rc::new(Inner {
+            file,
+            next_va: Cell::new(VA_START),
+            pool: RefCell::new(Vec::new()),
+            pooled_bytes: Cell::new(0),
+            reuse: Cell::new(true),
+        }));
         for (param, what) in [(sys::PARAM_HAS_BSD, "video engine"), (sys::PARAM_HAS_EXEC_SOFTPIN, "softpin")] {
             if dev.param(param)? == 0 {
                 return Err(io::Error::new(io::ErrorKind::Unsupported, format!("device has no {what}")));
@@ -49,17 +71,31 @@ impl Device {
         Ok(self.param(sys::PARAM_CHIPSET_ID)? as u32)
     }
 
-    /// Creates a zero-filled buffer of at least `size` bytes with its own GPU address.
+    /// Stops recycling released buffers. Called when the GPU failed to finish a
+    /// batch, since it may then still be using buffers we think are idle.
+    pub fn stop_reuse(&self) {
+        self.0.reuse.set(false);
+    }
+
+    /// Creates a buffer of at least `size` bytes with its own GPU address.
+    /// Its contents are unspecified: it may be a recycled buffer.
     pub fn create_bo(&self, size: u64) -> io::Result<Bo> {
         if size == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero-sized buffer"));
         }
         let size = size.div_ceil(PAGE) * PAGE;
+        let mut pool = self.0.pool.borrow_mut();
+        if let Some(i) = pool.iter().position(|b| b.size == size) {
+            let idle = pool.swap_remove(i);
+            self.0.pooled_bytes.set(self.0.pooled_bytes.get() - size);
+            return Ok(Bo { dev: self.clone(), handle: idle.handle, size, gpu_addr: idle.gpu_addr, fixed: false });
+        }
+        drop(pool);
         let handle = sys::gem_create(self.0.file.as_fd(), size)?;
-        // Bump allocation with a guard page; addresses are not reused yet.
+        // Bump allocation with a guard page; an address stays with its buffer for life.
         let gpu_addr = self.0.next_va.get();
         self.0.next_va.set(gpu_addr + size + PAGE);
-        Ok(Bo { dev: self.clone(), handle, size, gpu_addr })
+        Ok(Bo { dev: self.clone(), handle, size, gpu_addr, fixed: false })
     }
 
     /// Creates a buffer at a caller-chosen GPU address. Only for replaying
@@ -71,7 +107,7 @@ impl Device {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "unaligned size or address"));
         }
         let handle = sys::gem_create(self.0.file.as_fd(), size)?;
-        Ok(Bo { dev: self.clone(), handle, size, gpu_addr })
+        Ok(Bo { dev: self.clone(), handle, size, gpu_addr, fixed: true })
     }
 
     pub fn create_context(&self) -> io::Result<Context> {
@@ -86,6 +122,25 @@ pub struct Bo {
     handle: u32,
     size: u64,
     gpu_addr: u64,
+    /// Placed at a caller-chosen address (replay only); never recycled.
+    fixed: bool,
+}
+
+/// A CPU mapping of a buffer, valid while the buffer is borrowed.
+pub struct Map<'a> {
+    inner: sys::Mapping,
+    _bo: PhantomData<&'a Bo>,
+}
+
+impl Map<'_> {
+    /// Copies `data` into the buffer at `offset`; fails if it does not fit.
+    pub fn write(&mut self, offset: usize, data: &[u8]) -> io::Result<()> {
+        self.inner.write(offset, data)
+    }
+    /// Fills `out` from the buffer at `offset`; fails if out of range.
+    pub fn read(&self, offset: usize, out: &mut [u8]) -> io::Result<()> {
+        self.inner.read(offset, out)
+    }
 }
 
 impl Bo {
@@ -116,8 +171,9 @@ impl Bo {
         self.handle
     }
 
-    pub fn map(&self) -> io::Result<sys::Mapping> {
-        sys::Mapping::new(self.dev.0.file.as_fd(), self.handle, self.size as usize)
+    pub fn map(&self) -> io::Result<Map<'_>> {
+        let inner = sys::Mapping::new(self.dev.0.file.as_fd(), self.handle, self.size as usize)?;
+        Ok(Map { inner, _bo: PhantomData })
     }
 
     /// Blocks until the GPU is done with this buffer. `Ok(false)` on timeout.
@@ -128,7 +184,13 @@ impl Bo {
 
 impl Drop for Bo {
     fn drop(&mut self) {
-        let _ = sys::gem_close(self.dev.0.file.as_fd(), self.handle);
+        let inner = &self.dev.0;
+        if !self.fixed && inner.reuse.get() && inner.pooled_bytes.get() + self.size <= POOL_LIMIT {
+            inner.pooled_bytes.set(inner.pooled_bytes.get() + self.size);
+            inner.pool.borrow_mut().push(Idle { handle: self.handle, size: self.size, gpu_addr: self.gpu_addr });
+        } else {
+            let _ = sys::gem_close(inner.file.as_fd(), self.handle);
+        }
     }
 }
 

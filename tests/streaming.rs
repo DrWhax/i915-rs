@@ -1,0 +1,59 @@
+//! The streaming interfaces must give the same frames as whole-stream decoding,
+//! however the input is cut up.
+
+use i915_vdec::av1;
+use i915_vdec::av1dec::Av1Decoder;
+use i915_vdec::decoder::Decoder;
+use i915_vdec::drm::Device;
+use std::fs;
+
+const CAPTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/captures");
+
+fn device() -> Device {
+    Device::open("/dev/dri/renderD128").unwrap()
+}
+
+#[test]
+fn h264_in_small_pieces() {
+    for clip in ["b8", "ms", "p5"] {
+        let stream = fs::read(format!("{CAPTURES}/{clip}/{clip}.h264")).unwrap();
+        let reference = fs::read(format!("{CAPTURES}/{clip}/{clip}.sw.yuv")).unwrap();
+        for piece in [1, 7, 4096] {
+            let mut decoder = Decoder::new(device()).unwrap();
+            let mut out = Vec::new();
+            let mut early = 0;
+            for chunk in stream.chunks(piece) {
+                for f in decoder.push(chunk).unwrap() {
+                    out.extend_from_slice(&f.nv12);
+                    early += 1;
+                }
+            }
+            for f in decoder.flush().unwrap() {
+                out.extend_from_slice(&f.nv12);
+            }
+            assert!(out == reference, "{clip} in {piece}-byte pieces differs from software decode");
+            if piece == 1 && clip == "p5" {
+                assert!(early > 0, "no frame came out before the end of the stream");
+            }
+        }
+    }
+}
+
+#[test]
+fn av1_by_temporal_unit() {
+    for clip in ["av1p8", "aom12"] {
+        let file = fs::read(format!("{CAPTURES}/{clip}/{clip}.ivf")).unwrap();
+        let reference = fs::read(format!("{CAPTURES}/{clip}/{clip}.sw.yuv")).unwrap();
+        let mut decoder = Av1Decoder::new(device()).unwrap();
+        let mut out = Vec::new();
+        for unit in av1::chunks(&file).unwrap() {
+            // Whole OBUs only: feed each prefix of complete OBUs as it would arrive.
+            assert_eq!(av1::complete_prefix(unit), unit.len());
+            assert!(av1::complete_prefix(&unit[..unit.len() - 1]) < unit.len());
+            for f in decoder.push(unit).unwrap() {
+                out.extend_from_slice(&f.nv12);
+            }
+        }
+        assert!(out == reference, "{clip} differs from software decode");
+    }
+}

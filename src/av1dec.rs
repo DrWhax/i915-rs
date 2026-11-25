@@ -202,15 +202,23 @@ impl Av1Decoder {
         self.trace.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
-    /// Decodes a complete stream and returns the shown frames in order.
+    /// Decodes a complete stream (IVF or bare OBUs) and returns the shown frames in order.
     pub fn decode(&mut self, file: &[u8]) -> Result<Vec<Frame>> {
+        let mut frames = Vec::new();
         for chunk in av1::chunks(file)? {
-            for obu in av1::obus(chunk) {
-                self.obu(obu?)?;
-            }
+            frames.extend(self.push(chunk)?);
         }
         if self.header.is_some() {
             return Err(Error::Truncated);
+        }
+        Ok(frames)
+    }
+
+    /// Feeds whole OBUs (for instance one temporal unit) and returns the
+    /// frames they show. AV1 needs no output reordering.
+    pub fn push(&mut self, obus: &[u8]) -> Result<Vec<Frame>> {
+        for obu in av1::obus(obus) {
+            self.obu(obu?)?;
         }
         Ok(std::mem::take(&mut self.output))
     }
