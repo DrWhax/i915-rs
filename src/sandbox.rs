@@ -63,7 +63,8 @@ pub fn enter(dev: &Device) -> io::Result<()> {
         }
     }
     rules.insert(libc::SYS_write, fd_is(&[1, 2])?);
-    // The native driver needs no ioctl at all; without a rule the call is fatal.
+    // Without a rule the call is fatal: so it is for the native driver when
+    // it maps the device directly.
     if let Some((drm_fd, requests)) = policy {
         rules.insert(
             libc::SYS_ioctl,

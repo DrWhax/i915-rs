@@ -122,13 +122,14 @@ impl Device {
     }
 
     /// The file descriptor ioctls are issued on and the requests used, for
-    /// building a sandbox policy. The native driver issues none.
+    /// building a sandbox policy. The native driver issues none when it maps
+    /// the device directly, and one (to grow its IOMMU mapping) over VFIO.
     pub fn sandbox_policy(&self) -> Option<(std::os::fd::RawFd, &'static [u32])> {
         use std::os::fd::AsRawFd;
         match &self.0.backend {
             Backend::I915 { file, .. } => Some((file.as_raw_fd(), &sys::IOCTL_REQUESTS)),
             Backend::Kernel { file } => Some((file.as_raw_fd(), &sys::VDEC_IOCTL_REQUESTS)),
-            Backend::Native(_) => None,
+            Backend::Native(gpu) => gpu.borrow().sandbox_ioctl(),
         }
     }
 

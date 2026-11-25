@@ -6,10 +6,11 @@ use std::process::{Command, Stdio};
 
 const CAPTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/captures");
 
-fn decode_sandboxed(clip: &str, reference: &str) {
+fn decode_sandboxed(clip: &str, reference: &str, env: &[(&str, &str)]) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_vdec"))
         .args(["--device", &i915_vdec::test_device()])
         .env("VDEC_DEBUG", "1")
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -32,12 +33,21 @@ fn decode_sandboxed(clip: &str, reference: &str) {
 
 #[test]
 fn sandboxed_h264_decode_is_bit_exact() {
-    decode_sandboxed("b8/b8.h264", "b8/b8.sw.yuv");
+    decode_sandboxed("b8/b8.h264", "b8/b8.sw.yuv", &[]);
 }
 
 #[test]
 fn sandboxed_av1_decode_is_bit_exact() {
-    decode_sandboxed("av1p8/av1p8.ivf", "av1p8/av1p8.sw.yuv");
+    decode_sandboxed("av1p8/av1p8.ivf", "av1p8/av1p8.sw.yuv", &[]);
+}
+
+/// Over VFIO the native driver makes its memory reachable for the GPU in
+/// steps, each an ioctl; the sandbox has to let exactly that through. With
+/// the smallest step, even a small clip needs several.
+#[test]
+fn sandboxed_decode_can_grow_its_memory() {
+    decode_sandboxed("av1p8/av1p8.ivf", "av1p8/av1p8.sw.yuv", &[("VDEC_ARENA_STEP_MB", "2")]);
+    decode_sandboxed("b8/b8.h264", "b8/b8.sw.yuv", &[("VDEC_ARENA_STEP_MB", "2")]);
 }
 
 /// Inside the sandbox, opening a file must kill the process with SIGSYS.

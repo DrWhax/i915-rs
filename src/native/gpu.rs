@@ -78,6 +78,15 @@ pub const VA_BASE: u64 = 1 << 32;
 
 /// Bus address the arena is mapped at when an IOMMU sits in front of the GPU.
 const IOVA_BASE: u64 = 1 << 32;
+/// Step in which the arena is made reachable behind an IOMMU.
+const GROWTH: usize = 32 << 20;
+
+/// The growth step: `VDEC_ARENA_STEP_MB` megabytes if set (rounded up to a
+/// multiple of 2 MiB), else [`GROWTH`].
+fn growth_step() -> usize {
+    let chosen = std::env::var("VDEC_ARENA_STEP_MB").ok().and_then(|v| v.parse::<usize>().ok());
+    chosen.map_or(GROWTH, |mb| (mb.clamp(2, 4096) << 20).next_multiple_of(2 << 20))
+}
 
 const CONTEXT_PAGES: usize = 8;
 const RING_PAGES: usize = 4;
@@ -138,6 +147,11 @@ pub struct Gpu {
     tables: usize,
     /// First arena offset available to buffers; everything below is ours.
     data_start: usize,
+    /// How much of the arena, from its start, the device can reach. Behind an
+    /// IOMMU this grows as buffers are allocated.
+    reachable: usize,
+    /// Step in which `reachable` grows.
+    step: usize,
     /// Where the scratch chain and upper page-table levels begin.
     scratch_tables: usize,
     /// A copy of the upper page-table levels as built, to check against.
@@ -197,6 +211,18 @@ impl Gpu {
         if data_start >= len {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "arena too small"));
         }
+        // Behind an IOMMU, memory is allocated, pinned and made reachable in
+        // steps as it comes into use; mapping it all up front costs a quarter
+        // of a second for the default arena.
+        let step = growth_step();
+        let reachable = match &vfio {
+            Some(vfio) => {
+                let first = data_start.next_multiple_of(step).min(len);
+                vfio.map(&arena, 0, first)?;
+                first
+            }
+            None => len,
+        };
         arena.zero(0, data_start)?;
 
         // Page tables: everything resolves to the scratch page until mapped.
@@ -241,6 +267,8 @@ impl Gpu {
             pml4,
             tables,
             data_start,
+            reachable,
+            step,
             scratch_tables: 0,
             upper_tables: Vec::new(),
             free: vec![(data_start, len - data_start)],
@@ -417,6 +445,7 @@ impl Gpu {
         };
         let result = (|| {
             let canary = vfio.arena(PAGE, OUTSIDE)?;
+            vfio.map(&canary, 0, canary.len())?;
             let window = self.alloc(PAGE)?;
             let batch = self.alloc(PAGE)?;
             // Deliberately wrong: this page of GPU address space now leads outside the arena.
@@ -497,6 +526,13 @@ impl Gpu {
         Ok(())
     }
 
+    /// The one ioctl the driver still issues once running, and the descriptor
+    /// it goes to: making more of the arena reachable through the IOMMU.
+    /// None when the device is mapped directly.
+    pub fn sandbox_ioctl(&self) -> Option<(std::os::fd::RawFd, &'static [u32])> {
+        self.vfio.as_ref().map(|vfio| (vfio.container_fd(), &super::raw::GROW_IOCTLS[..]))
+    }
+
     /// The descriptor the driver sleeps on, if it uses interrupts.
     pub fn wait_fd(&self) -> Option<std::os::fd::RawFd> {
         self.irq.as_ref().map(Irq::fd)
@@ -535,6 +571,11 @@ impl Gpu {
             .position(|&(_, free)| free >= len)
             .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "GPU memory arena exhausted"))?;
         let (offset, free) = self.free[slot];
+        if let Some(vfio) = self.vfio.as_ref().filter(|_| offset + len > self.reachable) {
+            let end = (offset + len).next_multiple_of(self.step).min(self.arena.len());
+            vfio.map(&self.arena, self.reachable, end - self.reachable)?;
+            self.reachable = end;
+        }
         if free == len {
             self.free.remove(slot);
         } else {

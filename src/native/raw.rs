@@ -45,6 +45,8 @@ const VFIO_DEVICE_GET_REGION_INFO: u64 = vfio(8);
 const VFIO_DEVICE_SET_IRQS: u64 = vfio(10);
 const VFIO_IOMMU_MAP_DMA: u64 = vfio(13);
 const VFIO_IOMMU_UNMAP_DMA: u64 = vfio(14);
+/// The ioctl requests [`Vfio::map`] issues, for a sandbox policy.
+pub const GROW_IOCTLS: [u32; 1] = [VFIO_IOMMU_MAP_DMA as u32];
 const VFIO_TYPE1V2_IOMMU: usize = 3;
 const VFIO_PCI_CONFIG_REGION: u32 = 7;
 
@@ -159,6 +161,11 @@ impl Vfio {
         Ok(info)
     }
 
+    /// The descriptor [`Vfio::map`] issues its ioctl on.
+    pub fn container_fd(&self) -> std::os::fd::RawFd {
+        self.container.as_raw_fd()
+    }
+
     /// Takes away the device's access to `size` bytes at bus address `iova`.
     pub fn unmap(&self, iova: u64, size: u64) -> io::Result<()> {
         // struct vfio_iommu_type1_dma_unmap: argsz, flags, iova, size.
@@ -214,8 +221,9 @@ impl Vfio {
         Ok(Mmio { ptr: ptr.cast(), len, _lock: self.device.try_clone()? })
     }
 
-    /// Reserves `bytes` of memory and maps it for the device at bus address
-    /// `iova`. That mapping is everything the device can reach.
+    /// Reserves `bytes` of address space for memory the device will see from
+    /// bus address `iova` on. Nothing is allocated or reachable by the device
+    /// until [`Vfio::map`] is called for a part of it.
     pub fn arena(&self, bytes: usize, iova: u64) -> io::Result<Arena> {
         let len = bytes.next_multiple_of(HUGE);
         // Huge pages if any are set aside (fewer IOMMU and TLB entries), else ordinary ones.
@@ -226,7 +234,7 @@ impl Vfio {
                     std::ptr::null_mut(),
                     len,
                     libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE | extra,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | extra,
                     -1,
                     0,
                 )
@@ -241,20 +249,31 @@ impl Vfio {
             return Err(io::Error::last_os_error());
         }
         // From here on, dropping `arena` unmaps the memory again.
-        let arena = Arena { ptr: ptr.cast(), len, phys: Vec::new(), linear: Some(iova) };
+        Ok(Arena { ptr: ptr.cast(), len, phys: Vec::new(), linear: Some(iova) })
+    }
+
+    /// Lets the device reach `len` bytes of `arena` from `offset` on (both
+    /// multiples of 2 MiB), at the arena's bus address plus `offset`. The
+    /// kernel allocates and pins that memory now.
+    pub fn map(&self, arena: &Arena, offset: usize, len: usize) -> io::Result<()> {
+        let Some(base) = arena.linear else { return Err(out_of_range()) };
+        if !offset.is_multiple_of(HUGE) || !len.is_multiple_of(HUGE) || offset.checked_add(len).is_none_or(|end| end > arena.len) {
+            return Err(out_of_range());
+        }
         let map = VfioDmaMap {
             argsz: std::mem::size_of::<VfioDmaMap>() as u32,
             flags: 0b11, // device may read and write
-            vaddr: ptr as u64,
-            iova,
+            vaddr: arena.ptr as u64 + offset as u64,
+            iova: base + offset as u64,
             size: len as u64,
         };
-        // SAFETY: `map` is a live struct of this ioctl's layout, describing the
-        // mapping just made; the kernel pins those pages until the container closes.
+        // SAFETY: `map` is a live struct of this ioctl's layout, describing a
+        // range inside the arena's own mapping (checked above); the kernel
+        // pins those pages until the container closes.
         if unsafe { libc::ioctl(self.container.as_raw_fd(), VFIO_IOMMU_MAP_DMA as _, &map as *const VfioDmaMap) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(arena)
+        Ok(())
     }
 }
 
