@@ -21,3 +21,26 @@ pub mod surface;
 mod sys;
 
 pub use error::{Error, Result};
+
+/// The kinds of input the decoders take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// H.264 Annex B byte stream.
+    H264,
+    /// AV1 in an IVF container.
+    Av1Ivf,
+    /// AV1 as bare OBUs with size fields.
+    Av1Obu,
+}
+
+/// Guesses the format from the first bytes of a stream (two are enough).
+pub fn sniff(start: &[u8]) -> Format {
+    if start.starts_with(b"DKIF") {
+        Format::Av1Ivf
+    } else if start.starts_with(&[0x12, 0x00]) {
+        // A temporal delimiter OBU, which opens every AV1 temporal unit.
+        Format::Av1Obu
+    } else {
+        Format::H264
+    }
+}

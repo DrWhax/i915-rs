@@ -24,11 +24,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let node = args.get(3).map_or("/dev/dri/renderD128", String::as_str);
     let stream = std::fs::read(&args[1])?;
-    // H.264 Annex B streams begin with a start code; anything else is taken as AV1.
-    let h264 = stream.starts_with(&[0, 0, 1]) || stream.starts_with(&[0, 0, 0, 1]);
+    let h264 = i915_vdec::sniff(&stream) == i915_vdec::Format::H264;
     let dev = Device::open(node)?;
     let frames = if h264 { Decoder::new(dev)?.decode(&stream)? } else { Av1Decoder::new(dev)?.decode(&stream)? };
     let mut out = std::io::BufWriter::new(std::fs::File::create(&args[2])?);
+    if std::env::var_os("VDEC_SIZES").is_some() {
+        // One line per run of equally sized frames.
+        let mut runs: Vec<(u32, u32, usize, usize)> = Vec::new();
+        for f in &frames {
+            match runs.last_mut() {
+                Some(r) if (r.0, r.1, r.2) == (f.width, f.height, f.nv12.len()) => r.3 += 1,
+                _ => runs.push((f.width, f.height, f.nv12.len(), 1)),
+            }
+        }
+        for (w, h, bytes, n) in runs {
+            eprintln!("{n} frames of {w}x{h}, {bytes} bytes each");
+        }
+    }
     for f in &frames {
         if planar {
             // Planar files keep each sample's value in the low bits; P010 keeps it in the high bits.

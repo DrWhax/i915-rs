@@ -41,6 +41,7 @@ struct Surface {
 }
 
 /// A reference picture in the DPB.
+#[derive(Clone)]
 struct Stored {
     surface: Rc<Surface>,
     /// Picture ID. The hardware records these in motion vector buffers to
@@ -84,6 +85,18 @@ pub struct Decoder {
     ready: Vec<Frame>,
     /// Input not yet split into complete NAL units.
     buffer: Vec<u8>,
+    /// A recovery point SEI seen since the last picture: its frame count.
+    recovery_sei: Option<u32>,
+    /// While recovering: the frame_num at which output becomes correct.
+    awaiting_frame_num: Option<u32>,
+    /// Output position of the picture from which frames are shown; `None`
+    /// until the first random access point has been reached.
+    output_from: Option<(u64, i32)>,
+    /// The frame being decoded is the one output resumes from.
+    recovering_frame: bool,
+    /// Pictures and NAL units skipped because the stream was damaged or
+    /// incomplete at that point.
+    dropped: usize,
     trace: Option<Vec<Trace>>,
 }
 
@@ -105,6 +118,11 @@ impl Decoder {
             reorder_depth: 16,
             ready: Vec::new(),
             buffer: Vec::new(),
+            recovery_sei: None,
+            awaiting_frame_num: None,
+            output_from: None,
+            recovering_frame: false,
+            dropped: 0,
             trace: None,
         })
     }
@@ -124,6 +142,11 @@ impl Decoder {
         let mut frames = self.push(stream)?;
         frames.extend(self.flush()?);
         Ok(frames)
+    }
+
+    /// How many pictures or NAL units were skipped as undecodable so far.
+    pub fn dropped(&self) -> usize {
+        self.dropped
     }
 
     /// Feeds the next bytes of an Annex B stream, cut anywhere. Returns the
@@ -169,7 +192,18 @@ impl Decoder {
         }
     }
 
+    /// Handles one NAL unit; a damaged one is skipped and counted.
     fn nal(&mut self, nal: &[u8]) -> Result<()> {
+        match self.nal_strict(nal) {
+            Err(Error::Invalid(_) | Error::Truncated) => {
+                self.dropped += 1;
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    fn nal_strict(&mut self, nal: &[u8]) -> Result<()> {
         match nal[0] & 0x1f {
             h264::NAL_SPS => {
                 self.finish_picture(false)?;
@@ -193,6 +227,11 @@ impl Decoder {
                     return Err(Error::Invalid("picture too large"));
                 }
                 self.pending.push((header, nal.to_vec()));
+            }
+            h264::NAL_SEI => {
+                if let Some(count) = h264::recovery_point(&nal[1..]) {
+                    self.recovery_sei = Some(count);
+                }
             }
             _ => {}
         }
@@ -236,6 +275,14 @@ impl Decoder {
 
     /// Reads a finished frame back and queues it for output.
     fn emit(&mut self, surface: &Surface, crop: [u32; 4], display: (u32, u32), key: (u64, i32)) -> Result<()> {
+        if std::mem::take(&mut self.recovering_frame) {
+            self.output_from = Some(key);
+        }
+        // After joining a stream midway, nothing ahead of the recovery point
+        // in output order is shown: it could not be decoded correctly.
+        if self.output_from.is_none_or(|from| key < from) {
+            return Ok(());
+        }
         let mut bytes = vec![0u8; surface.picture.size() as usize];
         surface.picture.map()?.read(0, &mut bytes)?;
         let nv12 = surface.layout.read_nv12(&bytes, crop, 1).ok_or(Error::Invalid("bad cropping"))?;
@@ -254,7 +301,20 @@ impl Decoder {
 
     /// Decodes the collected slices as one picture. `end_of_stream` is false
     /// when another NAL unit follows.
+    /// Decodes the collected slices as one picture. A picture the stream does
+    /// not let us decode (damaged, or missing its references) is dropped and
+    /// counted; only failures of the device or unsupported features are errors.
     fn finish_picture(&mut self, end_of_stream: bool) -> Result<()> {
+        match self.decode_picture(end_of_stream) {
+            Err(Error::Invalid(_) | Error::Truncated) => {
+                self.dropped += 1;
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    fn decode_picture(&mut self, end_of_stream: bool) -> Result<()> {
         let mut pending = std::mem::take(&mut self.pending);
         // Zero bytes after the last slice belong to the next start code.
         // (At the end of the stream ffmpeg keeps them, so we do too.)
@@ -266,18 +326,55 @@ impl Decoder {
         let (sps, pps) = (sps.clone(), pps.clone());
 
         self.reorder_depth = sps.reorder_depth();
+        let layout = Nv12Layout::new(sps.width_mbs * 16, sps.height_mbs() * 16);
+        // 64 bytes per macroblock. The hardware lays rows out in pairs, so an
+        // odd number of rows still needs room for the missing partner row.
+        let dmv_size = (sps.width_mbs * sps.height_mbs().next_multiple_of(2) * 64) as u64;
+
+        // A stream joined midway starts at its first intra picture, or at a
+        // recovery point: a picture from which the stream promises correct
+        // output after a stated number of frames (used with intra refresh).
+        let recovery_sei = self.recovery_sei.take();
+        let max_frame_num = 1u32 << sps.log2_max_frame_num;
+        let mut recovers_here = first.idr;
+        if !self.dpb.started() && !first.idr {
+            let all_intra = pending.iter().all(|(h, _)| h.slice_type == h264::SliceType::I);
+            let count = match (all_intra, recovery_sei) {
+                (true, _) => 0,
+                (false, Some(count)) => count,
+                (false, None) => return Err(Error::Invalid("picture before the first random access point")),
+            };
+            self.dpb.start_at_intra(first);
+            self.sequence += 1;
+            if !all_intra {
+                // Its predictions need some reference; any picture will do
+                // until the refresh has replaced everything.
+                let stand_in = Stored { surface: self.acquire_surface(layout, dmv_size)?, id: self.fresh_id(), referenced_ids: Vec::new() };
+                self.dpb.insert_stand_in((first.frame_num + max_frame_num - 1) % max_frame_num, stand_in);
+            }
+            self.awaiting_frame_num = Some((first.frame_num + count) % max_frame_num);
+        }
+        if self.awaiting_frame_num == Some(first.frame_num) {
+            self.awaiting_frame_num = None;
+            recovers_here = true;
+        }
         let current = self.dpb.begin_picture(&sps, first)?;
+        if first.idr && !current.second_field {
+            self.awaiting_frame_num = None;
+        }
         if !current.second_field {
             self.flush_pair()?;
             if first.idr {
                 self.sequence += 1;
             }
+            if first.idr {
+                self.output_from = Some((self.sequence, i32::MIN));
+            } else if recovers_here {
+                // Its output position is known once the whole frame is in.
+                self.recovering_frame = true;
+            }
         }
 
-        let layout = Nv12Layout::new(sps.width_mbs * 16, sps.height_mbs() * 16);
-        // 64 bytes per macroblock. The hardware lays rows out in pairs, so an
-        // odd number of rows still needs room for the missing partner row.
-        let dmv_size = (sps.width_mbs * sps.height_mbs().next_multiple_of(2) * 64) as u64;
         let (target, id) = match (&self.pair, current.second_field) {
             (Some(p), true) => (p.surface.clone(), p.id),
             (None, true) => return Err(Error::Invalid("second field without a first")),

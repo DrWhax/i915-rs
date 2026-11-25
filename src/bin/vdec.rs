@@ -10,6 +10,7 @@ use i915_vdec::av1dec::Av1Decoder;
 use i915_vdec::decoder::{Decoder, Frame};
 use i915_vdec::drm::Device;
 use i915_vdec::sandbox;
+use i915_vdec::Format;
 use std::io::{Read, Write};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -61,8 +62,8 @@ fn run() -> Res<()> {
 
     let mut buf = Vec::new();
     fill(&mut input, &mut buf, 4)?;
-    if buf.starts_with(&[0, 0, 1]) || buf.starts_with(&[0, 0, 0, 1]) {
-        // H.264 Annex B.
+    let format = i915_vdec::sniff(&buf);
+    if format == Format::H264 {
         loop {
             write(h264.push(&buf)?)?;
             buf.clear();
@@ -71,7 +72,7 @@ fn run() -> Res<()> {
             }
         }
         write(h264.flush()?)?;
-    } else if buf.starts_with(b"DKIF") {
+    } else if format == Format::Av1Ivf {
         // AV1 in IVF: a file header, then frames with 12-byte headers.
         if !fill(&mut input, &mut buf, 8)? {
             return Err("truncated IVF header".into());
@@ -111,6 +112,10 @@ fn run() -> Res<()> {
         }
     }
     out.flush()?;
+    let dropped = h264.dropped();
+    if dropped > 0 {
+        eprintln!("{dropped} damaged or undecodable pictures skipped");
+    }
     eprintln!("{count} frames, {}x{}", size.0, size.1);
     Ok(())
 }

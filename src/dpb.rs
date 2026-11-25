@@ -132,7 +132,7 @@ fn fields_of(index: usize, mask: u8) -> impl Iterator<Item = RefPic> {
         .map(move |(_, structure)| RefPic { index, structure })
 }
 
-impl<T> Dpb<T> {
+impl<T: Clone> Dpb<T> {
     pub fn refs(&self) -> &[RefFrame<T>] {
         &self.refs
     }
@@ -144,6 +144,42 @@ impl<T> Dpb<T> {
 
     fn purge(&mut self) {
         self.refs.retain(|r| !r.unused());
+    }
+
+    /// True once decoding has begun, at an IDR picture or at an intra picture
+    /// passed to [`Dpb::start_at_intra`].
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
+    /// Begins decoding at a non-IDR intra picture, for streams joined midway.
+    /// Later pictures that need earlier references cannot be decoded correctly.
+    pub fn start_at_intra(&mut self, h: &SliceHeader) {
+        self.refs.clear();
+        self.pending_field = None;
+        self.started = true;
+        self.prev_frame_num = h.frame_num;
+        self.prev_ref_frame_num = h.frame_num;
+        self.prev_frame_num_offset = 0;
+        self.prev_poc_msb = POC_TYPE0_BIAS;
+        self.prev_poc_lsb = h.pic_order_cnt_lsb as i64;
+    }
+
+    /// Adds a stand-in reference frame, for starting at a recovery point
+    /// whose pictures predict from frames we never saw.
+    pub fn insert_stand_in(&mut self, frame_num: u32, data: T) {
+        let uid = self.uid();
+        let far_past = i32::MIN / 2;
+        self.refs.push(RefFrame {
+            frame_num,
+            poc: [far_past; 2],
+            present: BOTH,
+            short: BOTH,
+            long: 0,
+            long_term_frame_idx: 0,
+            data: Some(data),
+            uid,
+        });
     }
 
     /// Starts a picture: pairs second fields, drops references at an IDR,
@@ -164,12 +200,15 @@ impl<T> Dpb<T> {
                 self.started = true;
             } else {
                 if !self.started {
-                    return Err(Error::Unsupported("stream that does not start with an IDR picture"));
+                    return Err(Error::Invalid("picture before the first random access point"));
                 }
-                if h.frame_num != (self.prev_ref_frame_num + 1) % max_frame_num {
-                    if !sps.gaps_in_frame_num_allowed || h.frame_num == self.prev_ref_frame_num {
-                        return Err(Error::Invalid("unexpected frame_num"));
-                    }
+                // frame_num normally repeats or advances by one from the previous
+                // picture. (Counting from the previous picture of any kind, as
+                // ffmpeg does, also accepts encoders that number non-reference
+                // frames individually.) Any other jump is a gap: one the
+                // sequence allows, or lost frames.
+                let prev = self.prev_frame_num;
+                if h.frame_num != (prev + 1) % max_frame_num && h.frame_num != prev {
                     self.fill_frame_num_gap(sps, h.frame_num);
                 }
             }
@@ -249,6 +288,9 @@ impl<T> Dpb<T> {
         let max = 1u32 << sps.log2_max_frame_num;
         let capacity = sps.max_num_ref_frames.max(1) as usize;
         let poc = self.refs.last().map_or([0; 2], |r| r.poc);
+        // Where the sequence does not allow gaps, frames were lost or numbered
+        // oddly. Like ffmpeg, stand the latest reference in for each missing one.
+        let stand_in = if sps.gaps_in_frame_num_allowed { None } else { self.refs.last().and_then(|r| r.data.clone()) };
         let mut frame_num = (self.prev_ref_frame_num + 1) % max;
         while frame_num != until {
             while self.refs.len() >= capacity && self.remove_oldest_short(frame_num, max) {}
@@ -260,7 +302,7 @@ impl<T> Dpb<T> {
                 short: BOTH,
                 long: 0,
                 long_term_frame_idx: 0,
-                data: None,
+                data: stand_in.clone(),
                 uid,
             });
             if self.prev_frame_num > frame_num {
