@@ -2,7 +2,6 @@
 
 use crate::sys;
 use std::cell::{Cell, RefCell};
-use std::marker::PhantomData;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsFd;
@@ -21,6 +20,7 @@ struct Idle {
     handle: u32,
     size: u64,
     gpu_addr: u64,
+    mapping: Option<sys::Mapping>,
 }
 
 struct Inner {
@@ -88,14 +88,21 @@ impl Device {
         if let Some(i) = pool.iter().position(|b| b.size == size) {
             let idle = pool.swap_remove(i);
             self.0.pooled_bytes.set(self.0.pooled_bytes.get() - size);
-            return Ok(Bo { dev: self.clone(), handle: idle.handle, size, gpu_addr: idle.gpu_addr, fixed: false });
+            return Ok(Bo {
+                dev: self.clone(),
+                handle: idle.handle,
+                size,
+                gpu_addr: idle.gpu_addr,
+                fixed: false,
+                mapping: RefCell::new(idle.mapping),
+            });
         }
         drop(pool);
         let handle = sys::gem_create(self.0.file.as_fd(), size)?;
         // Bump allocation with a guard page; an address stays with its buffer for life.
         let gpu_addr = self.0.next_va.get();
         self.0.next_va.set(gpu_addr + size + PAGE);
-        Ok(Bo { dev: self.clone(), handle, size, gpu_addr, fixed: false })
+        Ok(Bo { dev: self.clone(), handle, size, gpu_addr, fixed: false, mapping: RefCell::new(None) })
     }
 
     /// Creates a buffer at a caller-chosen GPU address. Only for replaying
@@ -107,7 +114,7 @@ impl Device {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "unaligned size or address"));
         }
         let handle = sys::gem_create(self.0.file.as_fd(), size)?;
-        Ok(Bo { dev: self.clone(), handle, size, gpu_addr, fixed: true })
+        Ok(Bo { dev: self.clone(), handle, size, gpu_addr, fixed: true, mapping: RefCell::new(None) })
     }
 
     pub fn create_context(&self) -> io::Result<Context> {
@@ -124,22 +131,24 @@ pub struct Bo {
     gpu_addr: u64,
     /// Placed at a caller-chosen address (replay only); never recycled.
     fixed: bool,
+    /// The CPU mapping, made on first use and kept for the buffer's life:
+    /// mapping afresh for every access costs a page fault per page touched.
+    mapping: RefCell<Option<sys::Mapping>>,
 }
 
-/// A CPU mapping of a buffer, valid while the buffer is borrowed.
+/// CPU access to a buffer, valid while the buffer is borrowed.
 pub struct Map<'a> {
-    inner: sys::Mapping,
-    _bo: PhantomData<&'a Bo>,
+    bo: &'a Bo,
 }
 
 impl Map<'_> {
     /// Copies `data` into the buffer at `offset`; fails if it does not fit.
     pub fn write(&mut self, offset: usize, data: &[u8]) -> io::Result<()> {
-        self.inner.write(offset, data)
+        self.bo.with_mapping(|m| m.write(offset, data))
     }
     /// Fills `out` from the buffer at `offset`; fails if out of range.
     pub fn read(&self, offset: usize, out: &mut [u8]) -> io::Result<()> {
-        self.inner.read(offset, out)
+        self.bo.with_mapping(|m| m.read(offset, out))
     }
 }
 
@@ -172,8 +181,17 @@ impl Bo {
     }
 
     pub fn map(&self) -> io::Result<Map<'_>> {
-        let inner = sys::Mapping::new(self.dev.0.file.as_fd(), self.handle, self.size as usize)?;
-        Ok(Map { inner, _bo: PhantomData })
+        self.with_mapping(|_| Ok(()))?;
+        Ok(Map { bo: self })
+    }
+
+    fn with_mapping<R>(&self, f: impl FnOnce(&mut sys::Mapping) -> io::Result<R>) -> io::Result<R> {
+        let mut slot = self.mapping.borrow_mut();
+        let mapping = match slot.as_mut() {
+            Some(m) => m,
+            None => slot.insert(sys::Mapping::new(self.dev.0.file.as_fd(), self.handle, self.size as usize)?),
+        };
+        f(mapping)
     }
 
     /// Blocks until the GPU is done with this buffer. `Ok(false)` on timeout.
@@ -187,7 +205,8 @@ impl Drop for Bo {
         let inner = &self.dev.0;
         if !self.fixed && inner.reuse.get() && inner.pooled_bytes.get() + self.size <= POOL_LIMIT {
             inner.pooled_bytes.set(inner.pooled_bytes.get() + self.size);
-            inner.pool.borrow_mut().push(Idle { handle: self.handle, size: self.size, gpu_addr: self.gpu_addr });
+            let mapping = self.mapping.borrow_mut().take();
+            inner.pool.borrow_mut().push(Idle { handle: self.handle, size: self.size, gpu_addr: self.gpu_addr, mapping });
         } else {
             let _ = sys::gem_close(inner.file.as_fd(), self.handle);
         }
