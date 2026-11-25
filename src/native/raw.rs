@@ -42,6 +42,7 @@ const VFIO_GROUP_GET_STATUS: u64 = vfio(3);
 const VFIO_GROUP_SET_CONTAINER: u64 = vfio(4);
 const VFIO_GROUP_GET_DEVICE_FD: u64 = vfio(6);
 const VFIO_DEVICE_GET_REGION_INFO: u64 = vfio(8);
+const VFIO_DEVICE_SET_IRQS: u64 = vfio(10);
 const VFIO_IOMMU_MAP_DMA: u64 = vfio(13);
 const VFIO_TYPE1V2_IOMMU: usize = 3;
 const VFIO_PCI_CONFIG_REGION: u32 = 7;
@@ -64,6 +65,36 @@ struct VfioDmaMap {
     vaddr: u64,
     iova: u64,
     size: u64,
+}
+
+/// The device's interrupt, delivered as a readable descriptor.
+pub struct Irq {
+    event: File,
+}
+
+impl Irq {
+    /// Sleeps until the device interrupts or `limit` passes; true if it did.
+    pub fn wait(&self, limit: std::time::Duration) -> io::Result<bool> {
+        let mut poll = libc::pollfd { fd: self.event.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let ms = limit.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        // SAFETY: `poll` is one live pollfd, as the count says.
+        let ready = unsafe { libc::poll(&mut poll, 1, ms) };
+        if ready < 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::Interrupted { Ok(false) } else { Err(e) };
+        }
+        if ready == 0 {
+            return Ok(false);
+        }
+        let mut count = [0u8; 8];
+        (&self.event).read_exact(&mut count)?;
+        Ok(true)
+    }
+
+    /// The descriptor, for a sandbox policy that must allow reading it.
+    pub fn fd(&self) -> std::os::fd::RawFd {
+        self.event.as_raw_fd()
+    }
 }
 
 /// A PCI device handed to us by the kernel's VFIO framework. The device can
@@ -127,6 +158,29 @@ impl Vfio {
         Ok(info)
     }
 
+    /// Routes the device's interrupt (MSI) to a descriptor we can wait on.
+    pub fn interrupt(&self) -> io::Result<Irq> {
+        // SAFETY: eventfd takes plain values; a non-negative result is a new
+        // descriptor that nothing else owns.
+        let event = unsafe {
+            let fd = libc::eventfd(0, libc::EFD_CLOEXEC);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            <File as std::os::fd::FromRawFd>::from_raw_fd(fd)
+        };
+        // struct vfio_irq_set: argsz, flags, index, start, count, then one descriptor.
+        const DATA_EVENTFD: u32 = 1 << 2;
+        const ACTION_TRIGGER: u32 = 1 << 5;
+        const MSI: u32 = 1;
+        let set: [u32; 6] = [24, DATA_EVENTFD | ACTION_TRIGGER, MSI, 0, 1, event.as_raw_fd() as u32];
+        // SAFETY: `set` is live and laid out as this ioctl's argument, argsz included.
+        if unsafe { libc::ioctl(self.device.as_raw_fd(), VFIO_DEVICE_SET_IRQS as _, set.as_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Irq { event })
+    }
+
     /// Maps the device's BAR 0.
     pub fn mmio(&self) -> io::Result<Mmio> {
         let bar = self.region(0)?;
@@ -152,17 +206,25 @@ impl Vfio {
     /// `iova`. That mapping is everything the device can reach.
     pub fn arena(&self, bytes: usize, iova: u64) -> io::Result<Arena> {
         let len = bytes.next_multiple_of(HUGE);
-        // SAFETY: a fresh anonymous mapping at a kernel-chosen address.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
-                -1,
-                0,
-            )
+        // Huge pages if any are set aside (fewer IOMMU and TLB entries), else ordinary ones.
+        let map = |extra: libc::c_int| {
+            // SAFETY: a fresh anonymous mapping at a kernel-chosen address.
+            unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE | extra,
+                    -1,
+                    0,
+                )
+            }
         };
+        let want_huge = std::env::var_os("VDEC_NO_HUGEPAGES").is_none();
+        let mut ptr = if want_huge { map(libc::MAP_HUGETLB) } else { libc::MAP_FAILED };
+        if ptr == libc::MAP_FAILED {
+            ptr = map(0);
+        }
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }

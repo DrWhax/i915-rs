@@ -52,7 +52,16 @@ pub fn enter(dev: &Device) -> io::Result<()> {
     let always = Vec::new;
 
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
-    rules.insert(libc::SYS_read, fd_is(&[0])?);
+    // The native driver sleeps on its interrupt descriptor while the GPU works.
+    match dev.sandbox_wait_fd() {
+        Some(wait_fd) => {
+            rules.insert(libc::SYS_read, fd_is(&[0, wait_fd as u64])?);
+            rules.insert(libc::SYS_poll, always());
+        }
+        None => {
+            rules.insert(libc::SYS_read, fd_is(&[0])?);
+        }
+    }
     rules.insert(libc::SYS_write, fd_is(&[1, 2])?);
     // The native driver needs no ioctl at all; without a rule the call is fatal.
     if let Some((drm_fd, requests)) = policy {

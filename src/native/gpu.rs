@@ -10,7 +10,7 @@
 //! page. Page tables, the context and the ring are reachable only through the
 //! global GTT, which unprivileged batches cannot address.
 
-use super::raw::{Arena, Mmio, Vfio, PAGE};
+use super::raw::{Arena, Irq, Mmio, Vfio, PAGE};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,16 @@ const GRDOM_MEDIA: u32 = 1 << 5;
 const PAT_INDEX: usize = 0x4800;
 const GFX_FLSH_CNTL: usize = 0x101008;
 const GLOBAL_MOCS: usize = 0x4000;
+// Interrupts (the scheme introduced with generation 11).
+const GFX_MSTR_IRQ: usize = 0x190010;
+const GT_INTR_DW1: usize = 0x19001c;
+const VCS_VECS_INTR_ENABLE: usize = 0x190034;
+const INTR_IDENTITY_REG1: usize = 0x190064;
+const IIR_REG_SELECTOR1: usize = 0x190074;
+const VCS0_VCS1_INTR_MASK: usize = 0x1900a8;
+const RING_IMR: usize = VCS0 + 0xa8;
+/// The engine switched contexts: raised when ours starts and when it is done.
+const CONTEXT_SWITCH: u32 = 1 << 8;
 /// Clock gating control of the video engine; bit 22 keeps one unit's clock on.
 const VDBOX_CGCTL3F10: usize = VCS0 + 0x3f10;
 
@@ -117,6 +127,8 @@ pub struct Gpu {
     mmio: Mmio,
     /// The VFIO handles, when the device is held through VFIO.
     vfio: Option<Vfio>,
+    /// The device's interrupt; without one we poll.
+    irq: Option<Irq>,
     hwsp: usize,
     context: usize,
     ring: usize,
@@ -205,10 +217,15 @@ impl Gpu {
             arena.write_u64(directories + (t / 512) * PAGE + (t % 512) * 8, entry(table)?)?;
         }
 
+        let irq = match &vfio {
+            Some(vfio) if std::env::var_os("VDEC_POLL").is_none() => Some(vfio.interrupt()?),
+            _ => None,
+        };
         let mut gpu = Gpu {
             mmio,
             arena,
             vfio,
+            irq,
             hwsp,
             context,
             ring,
@@ -330,7 +347,36 @@ impl Gpu {
         reg(0x33, pml4 as u32)?;
         reg(0x61, masked_disable(STOP_RING))?;
         self.fresh_context = true;
+        if self.irq.is_some() {
+            self.enable_interrupts();
+        }
         Ok(())
+    }
+
+    /// Lets the video engine raise an interrupt on every context switch.
+    fn enable_interrupts(&self) {
+        self.mmio.write32(RING_IMR, !CONTEXT_SWITCH);
+        self.mmio.write32(VCS_VECS_INTR_ENABLE, CONTEXT_SWITCH << 16);
+        self.mmio.write32(VCS0_VCS1_INTR_MASK, !(CONTEXT_SWITCH << 16 | CONTEXT_SWITCH));
+        self.mmio.write32(GFX_MSTR_IRQ, 1 << 31);
+    }
+
+    /// Clears what the GPU has raised so that it can interrupt again.
+    fn acknowledge_interrupts(&self) {
+        self.mmio.write32(GFX_MSTR_IRQ, 0);
+        let pending = self.mmio.read32(GT_INTR_DW1);
+        for bit in (0..32).filter(|bit| pending >> bit & 1 == 1) {
+            // Each source has to be selected, read and written back.
+            self.mmio.write32(IIR_REG_SELECTOR1, 1 << bit);
+            let identity = (0..100).map(|_| self.mmio.read32(INTR_IDENTITY_REG1)).find(|v| v >> 31 == 1);
+            if let Some(identity) = identity {
+                self.mmio.write32(INTR_IDENTITY_REG1, identity);
+            }
+        }
+        if pending != 0 {
+            self.mmio.write32(GT_INTR_DW1, pending);
+        }
+        self.mmio.write32(GFX_MSTR_IRQ, 1 << 31);
     }
 
     /// Resets the video engine after a hang and brings it back up.
@@ -388,6 +434,11 @@ impl Gpu {
             return bad("the completion marker was overwritten");
         }
         Ok(())
+    }
+
+    /// The descriptor the driver sleeps on, if it uses interrupts.
+    pub fn wait_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.irq.as_ref().map(Irq::fd)
     }
 
     /// True if an IOMMU confines the device to the arena.
@@ -504,10 +555,26 @@ impl Gpu {
         self.mmio.write32(RING_EXECLIST_CONTROL, 1);
 
         let seqno = self.seqno;
-        let done = wait_for(limit, "the batch", || {
-            self.arena.read_u32(self.hwsp + HWSP_SEQNO * 4).is_ok_and(|v| v == seqno)
-        })
-        .and_then(|()| wait_for(Duration::from_millis(200), "the context switch", || self.idle().unwrap_or(false)));
+        let finished = |gpu: &Self| gpu.arena.read_u32(gpu.hwsp + HWSP_SEQNO * 4).is_ok_and(|v| v == seqno);
+        let done = match &self.irq {
+            // Sleep until the engine reports a context switch, then look.
+            Some(irq) => {
+                let start = Instant::now();
+                loop {
+                    if finished(self) && self.idle().unwrap_or(false) {
+                        break Ok(());
+                    }
+                    let Some(left) = limit.checked_sub(start.elapsed()) else { break Err(timeout("the batch")) };
+                    if let Err(e) = irq.wait(left) {
+                        break Err(e);
+                    }
+                    self.acknowledge_interrupts();
+                }
+            }
+            None => wait_for(limit, "the batch", || finished(self)).and_then(|()| {
+                wait_for(Duration::from_millis(200), "the context switch", || self.idle().unwrap_or(false))
+            }),
+        };
         if let Err(e) = done {
             let detail = format!(
                 "{e} (head {:#x}, tail {:#x}, mode {:#x})",

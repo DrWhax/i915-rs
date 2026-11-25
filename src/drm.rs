@@ -117,6 +117,15 @@ impl Device {
         }
     }
 
+    /// A descriptor the driver sleeps on (with `poll`) and reads while waiting
+    /// for the GPU, for building a sandbox policy.
+    pub fn sandbox_wait_fd(&self) -> Option<std::os::fd::RawFd> {
+        match &self.0.backend {
+            Backend::I915 { .. } => None,
+            Backend::Native(gpu) => gpu.borrow().wait_fd(),
+        }
+    }
+
     /// PCI device ID of the GPU (i915 backend only).
     pub fn chipset_id(&self) -> io::Result<u32> {
         match &self.0.backend {
