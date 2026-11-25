@@ -1,6 +1,7 @@
 //! Memory-safe userspace video decode on Intel's media engine.
 //!
-//! `sys` is the kernel boundary and the only module allowed to use `unsafe`.
+//! `sys` (the i915 kernel boundary) and `native::raw` (the hardware boundary of
+//! the native driver) are the only modules allowed to use `unsafe`.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -15,6 +16,7 @@ pub mod drm;
 pub mod error;
 pub mod h264;
 pub mod mfx;
+pub mod native;
 #[cfg(feature = "sandbox")]
 pub mod sandbox;
 pub mod surface;
