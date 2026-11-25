@@ -52,13 +52,18 @@ fn mutated_av1_streams_on_hardware() {
     let dev = Device::open("/dev/dri/renderD128").unwrap();
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let (mut decoded, mut rejected, mut timeouts) = (0, 0, 0);
+    let mut frames_dropped = 0;
 
     for clip in ["av1p8", "aom12"] {
         let original = fs::read(format!("{captures}/{clip}/{clip}.ivf")).unwrap();
         let reference = fs::read(format!("{captures}/{clip}/{clip}.sw.yuv")).unwrap();
         for _ in 0..iterations {
-            let data = mutated(&mut rng, &original);
-            match Av1Decoder::new(dev.clone()).unwrap().decode(&data) {
+            // Mostly damage inside frames; sometimes anywhere, container included.
+            let data = if rng.below(4) == 0 { mutated(&mut rng, &original) } else { common::mutated_av1_payload(&mut rng, &original) };
+            let mut decoder = Av1Decoder::new(dev.clone()).unwrap();
+            let result = decoder.decode(&data);
+            frames_dropped += decoder.dropped();
+            match result {
                 Ok(_) => decoded += 1,
                 Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => timeouts += 1,
                 Err(Error::Io(e)) => panic!("kernel refused a submission: {e}"),
@@ -70,6 +75,6 @@ fn mutated_av1_streams_on_hardware() {
         let ours: Vec<u8> = frames.iter().flat_map(|f| f.nv12.iter().copied()).collect();
         assert!(ours == reference, "{clip}: clean stream no longer decodes correctly");
     }
-    println!("decoded {decoded}, rejected {rejected}, GPU timeouts {timeouts}");
+    println!("decoded {decoded} (dropping {frames_dropped} frames), rejected {rejected}, GPU timeouts {timeouts}");
     assert_eq!(timeouts, 0, "the GPU hung on a mutated stream");
 }

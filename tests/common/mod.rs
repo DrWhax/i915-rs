@@ -53,3 +53,34 @@ pub fn mutated(rng: &mut Rng, original: &[u8]) -> Vec<u8> {
     }
     data
 }
+
+/// A copy of an AV1 IVF file with a few bytes changed inside frame headers
+/// and tile data, leaving the container and OBU framing intact so that the
+/// damage reaches the decoder proper.
+pub fn mutated_av1_payload(rng: &mut Rng, original: &[u8]) -> Vec<u8> {
+    use i915_vdec::av1;
+    let mut data = original.to_vec();
+    // Byte ranges of frame-carrying OBU payloads, as offsets into the file.
+    let base = original.as_ptr() as usize;
+    let mut ranges = Vec::new();
+    for chunk in av1::chunks(original).unwrap() {
+        for obu in av1::obus(chunk).flatten() {
+            if matches!(obu.kind, av1::OBU_FRAME | av1::OBU_FRAME_HEADER | av1::OBU_TILE_GROUP) && !obu.payload.is_empty() {
+                let start = obu.payload.as_ptr() as usize - base;
+                ranges.push(start..start + obu.payload.len());
+            }
+        }
+    }
+    for _ in 0..1 + rng.below(3) {
+        let range = ranges[rng.below(ranges.len())].clone();
+        // Favour the header, at the start of the payload.
+        let span = if rng.below(2) == 0 { range.len().min(24) } else { range.len() };
+        let at = range.start + rng.below(span);
+        match rng.below(3) {
+            0 => data[at] ^= 1 << rng.below(8),
+            1 => data[at] = rng.next() as u8,
+            _ => data[at] = [0x00, 0xff, 0x80, 0x7f][rng.below(4)],
+        }
+    }
+    data
+}

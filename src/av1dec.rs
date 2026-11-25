@@ -94,6 +94,7 @@ pub struct Av1Decoder {
     tile_groups: u32,
     /// Whether frames of the OBU being handled belong to the layer that is output.
     output_layer: bool,
+    dropped: usize,
     output: Vec<Frame>,
     trace: Option<Vec<Trace>>,
 }
@@ -187,6 +188,7 @@ impl Av1Decoder {
             tiles: Vec::new(),
             tile_groups: 0,
             output_layer: true,
+            dropped: 0,
             output: Vec::new(),
             trace: None,
         })
@@ -208,19 +210,42 @@ impl Av1Decoder {
         for chunk in av1::chunks(file)? {
             frames.extend(self.push(chunk)?);
         }
-        if self.header.is_some() {
-            return Err(Error::Truncated);
+        if self.header.take().is_some() {
+            self.dropped += 1; // the stream ended inside a frame
         }
         Ok(frames)
     }
 
     /// Feeds whole OBUs (for instance one temporal unit) and returns the
     /// frames they show. AV1 needs no output reordering.
+    ///
+    /// A frame the stream does not let us decode (damaged, or referring to
+    /// frames we never saw, as after joining midway) is dropped and counted;
+    /// only failures of the device or unsupported features are errors.
     pub fn push(&mut self, obus: &[u8]) -> Result<Vec<Frame>> {
         for obu in av1::obus(obus) {
-            self.obu(obu?)?;
+            let result = match obu {
+                Ok(obu) => self.obu(obu),
+                Err(e) => Err(e),
+            };
+            match result {
+                Err(Error::Invalid(_) | Error::Truncated) => {
+                    // Whatever was being collected is unusable; what follows
+                    // in this chunk cannot be delimited reliably either.
+                    self.dropped += 1;
+                    self.header = None;
+                    self.tiles.clear();
+                    break;
+                }
+                other => other?,
+            }
         }
         Ok(std::mem::take(&mut self.output))
+    }
+
+    /// How many frames or chunks were skipped as undecodable so far.
+    pub fn dropped(&self) -> usize {
+        self.dropped
     }
 
     fn obu(&mut self, obu: Obu) -> Result<()> {

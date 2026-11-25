@@ -169,6 +169,7 @@ fn mutated_av1_streams_never_panic() {
         av1_front_end(&original);
         for _ in 0..iterations {
             av1_front_end(&mutated(&mut rng, &original));
+            av1_front_end(&common::mutated_av1_payload(&mut rng, &original));
         }
     }
 }

@@ -112,7 +112,7 @@ fn run() -> Res<()> {
         }
     }
     out.flush()?;
-    let dropped = h264.dropped();
+    let dropped = h264.dropped() + av1dec.dropped();
     if dropped > 0 {
         eprintln!("{dropped} damaged or undecodable pictures skipped");
     }
