@@ -42,7 +42,7 @@ struct Idle {
 
 enum Backend {
     I915 { file: File, next_va: Cell<u64> },
-    Native(RefCell<Gpu>),
+    Native(Box<RefCell<Gpu>>),
 }
 
 struct Inner {
@@ -84,7 +84,7 @@ impl Device {
                 std::env::var("VDEC_ARENA_MB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(DEFAULT_ARENA, |mb| mb << 20);
             let sysfs =
                 path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "device path is not UTF-8"))?;
-            Backend::Native(RefCell::new(Gpu::open(sysfs, arena)?))
+            Backend::Native(Box::new(RefCell::new(Gpu::open(sysfs, arena)?)))
         } else {
             let file = OpenOptions::new().read(true).write(true).open(path)?;
             for (param, what) in [(sys::PARAM_HAS_BSD, "video engine"), (sys::PARAM_HAS_EXEC_SOFTPIN, "softpin")] {
