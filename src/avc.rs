@@ -97,6 +97,11 @@ pub fn build_picture<'a>(
     if refs.len() > 16 {
         return Err(Error::Invalid("more than 16 reference frames"));
     }
+    // The engine hangs waiting for macroblocks no slice delivers, so a
+    // picture that does not begin at macroblock 0 cannot be submitted.
+    if first.first_mb != 0 {
+        return Err(Error::Invalid("picture does not start at its first macroblock"));
+    }
     if slices.windows(2).any(|w| w[1].header.first_mb <= w[0].header.first_mb) {
         return Err(Error::Unsupported("arbitrary slice order"));
     }

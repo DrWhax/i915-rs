@@ -56,7 +56,7 @@ impl Mmio {
     }
 
     fn check(&self, offset: usize, size: usize) {
-        assert!(offset % size == 0 && offset.checked_add(size).is_some_and(|end| end <= self.len), "register {offset:#x} out of range");
+        assert!(offset.is_multiple_of(size) && offset.checked_add(size).is_some_and(|end| end <= self.len), "register {offset:#x} out of range");
     }
 
     pub fn read32(&self, offset: usize) -> u32 {
@@ -194,7 +194,7 @@ impl Arena {
     /// Reads a value the GPU may be writing at this moment.
     pub fn read_u32(&self, offset: usize) -> io::Result<u32> {
         self.check(offset, 4)?;
-        assert!(offset % 4 == 0);
+        assert!(offset.is_multiple_of(4));
         // SAFETY: range and alignment checked; volatile because the GPU writes this memory.
         Ok(unsafe { self.ptr.add(offset).cast::<u32>().read_volatile() })
     }

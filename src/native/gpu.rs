@@ -322,7 +322,7 @@ impl Gpu {
     /// Allocates `len` bytes (a multiple of the page size), zeroed and mapped
     /// for the GPU. Returns the arena offset.
     pub fn alloc(&mut self, len: usize) -> io::Result<usize> {
-        assert!(len > 0 && len % PAGE == 0);
+        assert!(len > 0 && len.is_multiple_of(PAGE));
         let slot = self
             .free
             .iter()
