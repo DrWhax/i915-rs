@@ -1,0 +1,270 @@
+//! Kernel boundary: i915 ioctls and mmap. The only module with `unsafe`.
+//!
+//! Every function here is safe to call: raw pointers handed to the kernel are
+//! built inside this module from borrowed Rust values, never taken from callers.
+
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd};
+
+const DRM_IOCTL_BASE: u32 = 0x64; // 'd'
+const DRM_COMMAND_BASE: u32 = 0x40;
+const IOC_WRITE: u32 = 1;
+const IOC_READ: u32 = 2;
+
+const fn ioc(dir: u32, nr: u32, size: usize) -> u32 {
+    (dir << 30) | ((size as u32) << 16) | (DRM_IOCTL_BASE << 8) | nr
+}
+const fn iow<T>(nr: u32) -> u32 {
+    ioc(IOC_WRITE, nr, std::mem::size_of::<T>())
+}
+const fn iowr<T>(nr: u32) -> u32 {
+    ioc(IOC_READ | IOC_WRITE, nr, std::mem::size_of::<T>())
+}
+
+pub const PARAM_CHIPSET_ID: i32 = 4;
+pub const PARAM_HAS_BSD: i32 = 10;
+pub const PARAM_HAS_EXEC_SOFTPIN: i32 = 37;
+
+pub const EXEC_BSD: u64 = 2;
+pub const EXEC_OBJECT_WRITE: u64 = 1 << 2;
+pub const EXEC_OBJECT_SUPPORTS_48B_ADDRESS: u64 = 1 << 3;
+pub const EXEC_OBJECT_PINNED: u64 = 1 << 4;
+
+const MMAP_OFFSET_WC: u64 = 1;
+
+#[repr(C)]
+struct GemClose {
+    handle: u32,
+    pad: u32,
+}
+#[repr(C)]
+struct GetParam {
+    param: i32,
+    value: *mut i32,
+}
+#[repr(C)]
+struct GemCreate {
+    size: u64,
+    handle: u32,
+    pad: u32,
+}
+#[repr(C)]
+struct GemMmapOffset {
+    handle: u32,
+    pad: u32,
+    offset: u64,
+    flags: u64,
+    extensions: u64,
+}
+#[repr(C)]
+#[derive(Default)]
+struct ExecObject2 {
+    handle: u32,
+    relocation_count: u32,
+    relocs_ptr: u64,
+    alignment: u64,
+    offset: u64,
+    flags: u64,
+    rsvd1: u64,
+    rsvd2: u64,
+}
+#[repr(C)]
+#[derive(Default)]
+struct ExecBuffer2 {
+    buffers_ptr: u64,
+    buffer_count: u32,
+    batch_start_offset: u32,
+    batch_len: u32,
+    dr1: u32,
+    dr4: u32,
+    num_cliprects: u32,
+    cliprects_ptr: u64,
+    flags: u64,
+    rsvd1: u64,
+    rsvd2: u64,
+}
+#[repr(C)]
+struct GemWait {
+    bo_handle: u32,
+    flags: u32,
+    timeout_ns: i64,
+}
+#[repr(C)]
+struct ContextCreate {
+    ctx_id: u32,
+    pad: u32,
+}
+#[repr(C)]
+struct ContextDestroy {
+    ctx_id: u32,
+    pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ExecObject2>() == 56);
+const _: () = assert!(std::mem::size_of::<ExecBuffer2>() == 64);
+const _: () = assert!(std::mem::size_of::<GemMmapOffset>() == 32);
+
+/// Every ioctl request this crate issues; the sandbox allows exactly these.
+pub const IOCTL_REQUESTS: [u32; 8] = [
+    iowr::<GetParam>(DRM_COMMAND_BASE + 0x06),
+    iowr::<GemCreate>(DRM_COMMAND_BASE + 0x1b),
+    iow::<GemClose>(0x09),
+    iowr::<ContextCreate>(DRM_COMMAND_BASE + 0x2d),
+    iow::<ContextDestroy>(DRM_COMMAND_BASE + 0x2e),
+    iowr::<GemWait>(DRM_COMMAND_BASE + 0x2c),
+    iow::<ExecBuffer2>(DRM_COMMAND_BASE + 0x29),
+    iowr::<GemMmapOffset>(DRM_COMMAND_BASE + 0x24),
+];
+
+fn ioctl<T>(fd: BorrowedFd, request: u32, arg: &mut T) -> io::Result<()> {
+    loop {
+        // SAFETY: `arg` is a live, exclusively borrowed `#[repr(C)]` struct whose
+        // size is encoded in `request`; the kernel reads/writes at most that much.
+        let r = unsafe { libc::ioctl(fd.as_raw_fd(), request as _, arg as *mut T) };
+        if r == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EINTR) | Some(libc::EAGAIN) => continue,
+            _ => return Err(e),
+        }
+    }
+}
+
+pub fn getparam(fd: BorrowedFd, param: i32) -> io::Result<i32> {
+    let mut value = 0i32;
+    let mut arg = GetParam { param, value: &mut value };
+    ioctl(fd, iowr::<GetParam>(DRM_COMMAND_BASE + 0x06), &mut arg)?;
+    Ok(value)
+}
+
+pub fn gem_create(fd: BorrowedFd, size: u64) -> io::Result<u32> {
+    let mut arg = GemCreate { size, handle: 0, pad: 0 };
+    ioctl(fd, iowr::<GemCreate>(DRM_COMMAND_BASE + 0x1b), &mut arg)?;
+    Ok(arg.handle)
+}
+
+pub fn gem_close(fd: BorrowedFd, handle: u32) -> io::Result<()> {
+    let mut arg = GemClose { handle, pad: 0 };
+    ioctl(fd, iow::<GemClose>(0x09), &mut arg)
+}
+
+pub fn context_create(fd: BorrowedFd) -> io::Result<u32> {
+    let mut arg = ContextCreate { ctx_id: 0, pad: 0 };
+    ioctl(fd, iowr::<ContextCreate>(DRM_COMMAND_BASE + 0x2d), &mut arg)?;
+    Ok(arg.ctx_id)
+}
+
+pub fn context_destroy(fd: BorrowedFd, ctx_id: u32) -> io::Result<()> {
+    let mut arg = ContextDestroy { ctx_id, pad: 0 };
+    ioctl(fd, iow::<ContextDestroy>(DRM_COMMAND_BASE + 0x2e), &mut arg)
+}
+
+/// Waits for all GPU work on `handle`. `Ok(false)` means the timeout expired.
+pub fn gem_wait(fd: BorrowedFd, handle: u32, timeout_ns: i64) -> io::Result<bool> {
+    let mut arg = GemWait { bo_handle: handle, flags: 0, timeout_ns };
+    match ioctl(fd, iowr::<GemWait>(DRM_COMMAND_BASE + 0x2c), &mut arg) {
+        Ok(()) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(libc::ETIME) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// One buffer in an execbuffer call, soft-pinned at `gpu_addr`.
+pub struct ExecObject {
+    pub handle: u32,
+    pub gpu_addr: u64,
+    pub write: bool,
+}
+
+/// Submits `objects` (batch buffer last) to the engine selected by `engine_flags`.
+pub fn execbuffer2(
+    fd: BorrowedFd,
+    ctx_id: u32,
+    engine_flags: u64,
+    objects: &[ExecObject],
+    batch_len: u32,
+) -> io::Result<()> {
+    let mut raw: Vec<ExecObject2> = objects
+        .iter()
+        .map(|o| ExecObject2 {
+            handle: o.handle,
+            offset: o.gpu_addr,
+            flags: EXEC_OBJECT_PINNED
+                | EXEC_OBJECT_SUPPORTS_48B_ADDRESS
+                | if o.write { EXEC_OBJECT_WRITE } else { 0 },
+            ..Default::default()
+        })
+        .collect();
+    let mut arg = ExecBuffer2 {
+        buffers_ptr: raw.as_mut_ptr() as u64,
+        buffer_count: raw.len() as u32,
+        batch_len,
+        flags: engine_flags,
+        rsvd1: ctx_id as u64,
+        ..Default::default()
+    };
+    // `raw` outlives the call; the kernel reads `buffer_count` entries from it.
+    ioctl(fd, iow::<ExecBuffer2>(DRM_COMMAND_BASE + 0x29), &mut arg)
+}
+
+/// A CPU mapping of a GEM buffer. The GPU may write the same memory, so access
+/// is by bounds-checked copies only; no references into the mapping are handed out.
+pub struct Mapping {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the mapping is plain shared memory, accessed only through copies.
+unsafe impl Send for Mapping {}
+
+impl Mapping {
+    pub fn new(fd: BorrowedFd, handle: u32, len: usize) -> io::Result<Self> {
+        let mut arg = GemMmapOffset { handle, pad: 0, offset: 0, flags: MMAP_OFFSET_WC, extensions: 0 };
+        ioctl(fd, iowr::<GemMmapOffset>(DRM_COMMAND_BASE + 0x24), &mut arg)?;
+        // SAFETY: a fresh shared mapping at a kernel-chosen address; aliases nothing.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                arg.offset as libc::off_t,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { ptr: ptr.cast(), len })
+    }
+
+    fn check(&self, offset: usize, n: usize) -> io::Result<()> {
+        match offset.checked_add(n) {
+            Some(end) if end <= self.len => Ok(()),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "access outside buffer")),
+        }
+    }
+
+    pub fn write(&mut self, offset: usize, data: &[u8]) -> io::Result<()> {
+        self.check(offset, data.len())?;
+        // SAFETY: range checked against the mapping; `data` cannot overlap it.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset), data.len()) };
+        Ok(())
+    }
+
+    pub fn read(&self, offset: usize, out: &mut [u8]) -> io::Result<()> {
+        self.check(offset, out.len())?;
+        // SAFETY: range checked against the mapping; `out` cannot overlap it.
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr.add(offset), out.as_mut_ptr(), out.len()) };
+        Ok(())
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: `ptr`/`len` are exactly what mmap returned; unmapped once.
+        unsafe { libc::munmap(self.ptr.cast(), self.len) };
+    }
+}

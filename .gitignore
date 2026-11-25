@@ -1,0 +1,13 @@
+target/
+# Large or regenerable captures (tools/capture.sh); the small ones the tests need stay tracked.
+captures/*
+!captures/i1
+!captures/p5
+!captures/b8
+!captures/ms
+!captures/cqm
+!captures/cavlc
+!captures/av1i1
+!captures/av1p8
+!captures/aom12
+tools/ihd-dump/*.so

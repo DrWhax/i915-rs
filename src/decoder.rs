@@ -1,0 +1,328 @@
+//! H.264 Annex B stream in, NV12 frames out.
+
+use crate::avc::{self, PictureBuffers, Reference, Slice};
+use crate::dpb::RefPic;
+use crate::h264::Structure;
+use crate::batch::Batch;
+use crate::drm::{Bo, Context, Device};
+use crate::dpb::Dpb;
+use crate::error::{Error, Result};
+use crate::h264::{self, Pps, SliceHeader, Sps};
+use crate::mfx;
+use crate::surface::Nv12Layout;
+use std::rc::Rc;
+
+const TIMEOUT_NS: i64 = 5_000_000_000;
+/// Upper bound on the slice data of one picture.
+const MAX_PICTURE_BYTES: usize = 64 << 20;
+
+/// A decoded picture: `width` x `height` luma samples followed by interleaved
+/// chroma (NV12), half the size each way, rounded up. With `bit_depth` above
+/// 8, samples are 16-bit little-endian with the value in the high bits (P010).
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: u8,
+    pub nv12: Vec<u8>,
+}
+
+/// The command words of one submitted batch and the buffers it used, as
+/// (GPU address, size). For comparing against captures of other drivers.
+pub struct Trace {
+    pub words: Vec<u32>,
+    pub buffers: Vec<(u64, u64)>,
+}
+
+/// A decode target with the motion vector buffer that goes with it.
+struct Surface {
+    layout: Nv12Layout,
+    picture: Bo,
+    dmv: Bo,
+}
+
+/// A reference picture in the DPB.
+struct Stored {
+    surface: Rc<Surface>,
+    /// Picture ID. The hardware records these in motion vector buffers to
+    /// name the pictures a co-located block referred to, so an ID must not be
+    /// reused while such a buffer can still be read.
+    id: u16,
+    /// IDs of the pictures this one referenced, which its motion vector
+    /// buffer may therefore mention.
+    referenced_ids: Vec<u16>,
+}
+
+/// A frame whose first field is decoded and whose second is awaited.
+struct Pair {
+    surface: Rc<Surface>,
+    id: u16,
+    /// Output position: (sequence, picture order count).
+    key: (u64, i32),
+    crop: [u32; 4],
+    display: (u32, u32),
+}
+
+pub struct Decoder {
+    dev: Device,
+    ctx: Context,
+    sps: Vec<Option<Sps>>,
+    pps: Vec<Option<Pps>>,
+    /// Slices of the picture being collected: header and NAL unit.
+    pending: Vec<(SliceHeader, Vec<u8>)>,
+    dpb: Dpb<Stored>,
+    next_id: u16,
+    pair: Option<Pair>,
+    pool: Vec<Rc<Surface>>,
+    /// Coded video sequence counter, for output ordering.
+    sequence: u64,
+    /// Decoded pictures with their (sequence, picture order count).
+    output: Vec<((u64, i32), Frame)>,
+    trace: Option<Vec<Trace>>,
+}
+
+impl Decoder {
+    pub fn new(dev: Device) -> Result<Self> {
+        let ctx = dev.create_context()?;
+        Ok(Self {
+            dev,
+            ctx,
+            sps: vec![None; 32],
+            pps: vec![None; 256],
+            pending: Vec::new(),
+            dpb: Dpb::default(),
+            next_id: 0,
+            pair: None,
+            pool: Vec::new(),
+            sequence: 0,
+            output: Vec::new(),
+            trace: None,
+        })
+    }
+
+    /// Starts recording every submitted batch; see [`Decoder::take_trace`].
+    pub fn enable_trace(&mut self) {
+        self.trace = Some(Vec::new());
+    }
+
+    /// Batches recorded since the last call, in decode order.
+    pub fn take_trace(&mut self) -> Vec<Trace> {
+        self.trace.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Decodes a complete Annex B stream and returns its pictures in output order.
+    pub fn decode(&mut self, stream: &[u8]) -> Result<Vec<Frame>> {
+        for nal in h264::nal_units(stream) {
+            match nal[0] & 0x1f {
+                h264::NAL_SPS => {
+                    self.finish_picture(false)?;
+                    let sps = Sps::parse(&nal[1..])?;
+                    let id = sps.id as usize;
+                    self.sps[id] = Some(sps);
+                }
+                h264::NAL_PPS => {
+                    self.finish_picture(false)?;
+                    let pps = Pps::parse(&nal[1..])?;
+                    let id = pps.id as usize;
+                    self.pps[id] = Some(pps);
+                }
+                h264::NAL_SLICE | h264::NAL_IDR => {
+                    let header = SliceHeader::parse(nal, |id| self.params(id))?;
+                    if self.pending.last().is_some_and(|(prev, _)| header.starts_new_picture(prev)) {
+                        self.finish_picture(false)?;
+                    }
+                    let total: usize = self.pending.iter().map(|(_, n)| n.len()).sum();
+                    if total + nal.len() > MAX_PICTURE_BYTES {
+                        return Err(Error::Invalid("picture too large"));
+                    }
+                    self.pending.push((header, nal.to_vec()));
+                }
+                _ => {}
+            }
+        }
+        self.finish_picture(true)?;
+        self.flush_pair()?;
+        let mut output = std::mem::take(&mut self.output);
+        output.sort_by_key(|(key, _)| *key);
+        Ok(output.into_iter().map(|(_, frame)| frame).collect())
+    }
+
+    fn params(&self, pps_id: u8) -> Option<(&Sps, &Pps)> {
+        let pps = self.pps[pps_id as usize].as_ref()?;
+        let sps = self.sps[pps.sps_id as usize].as_ref()?;
+        Some((sps, pps))
+    }
+
+    /// A surface nobody else holds, reusing an idle one when possible.
+    fn acquire_surface(&mut self, layout: Nv12Layout, dmv_size: u64) -> Result<Rc<Surface>> {
+        self.pool.retain(|s| s.layout == layout);
+        if let Some(s) = self.pool.iter().find(|s| Rc::strong_count(s) == 1) {
+            return Ok(s.clone());
+        }
+        let s = Rc::new(Surface {
+            layout,
+            picture: self.dev.create_bo(layout.size())?,
+            dmv: self.dev.create_bo(dmv_size)?,
+        });
+        self.pool.push(s.clone());
+        Ok(s)
+    }
+
+    /// A picture ID that no motion vector buffer still in use can mention.
+    fn fresh_id(&mut self) -> u16 {
+        loop {
+            let id = self.next_id;
+            // 0xffff marks an unused frame store.
+            self.next_id = if id >= 0xfffe { 0 } else { id + 1 };
+            let taken =
+                self.dpb.refs().iter().flat_map(|r| &r.data).any(|d| d.id == id || d.referenced_ids.contains(&id));
+            if !taken {
+                return id;
+            }
+        }
+    }
+
+    /// Reads a finished frame back and queues it for output.
+    fn emit(&mut self, surface: &Surface, crop: [u32; 4], display: (u32, u32), key: (u64, i32)) -> Result<()> {
+        let mut bytes = vec![0u8; surface.picture.size() as usize];
+        surface.picture.map()?.read(0, &mut bytes)?;
+        let nv12 = surface.layout.read_nv12(&bytes, crop, 1).ok_or(Error::Invalid("bad cropping"))?;
+        self.output.push((key, Frame { width: display.0, height: display.1, bit_depth: 8, nv12 }));
+        Ok(())
+    }
+
+    /// Outputs a frame whose second field never came.
+    fn flush_pair(&mut self) -> Result<()> {
+        match self.pair.take() {
+            Some(p) => self.emit(&p.surface, p.crop, p.display, p.key),
+            None => Ok(()),
+        }
+    }
+
+    /// Decodes the collected slices as one picture. `end_of_stream` is false
+    /// when another NAL unit follows.
+    fn finish_picture(&mut self, end_of_stream: bool) -> Result<()> {
+        let mut pending = std::mem::take(&mut self.pending);
+        // Zero bytes after the last slice belong to the next start code.
+        // (At the end of the stream ffmpeg keeps them, so we do too.)
+        if let Some((_, nal)) = pending.last_mut().filter(|_| !end_of_stream) {
+            nal.truncate(nal.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1));
+        }
+        let Some((first, _)) = pending.first() else { return Ok(()) };
+        let (sps, pps) = self.params(first.pps_id).ok_or(Error::Invalid("missing parameter set"))?;
+        let (sps, pps) = (sps.clone(), pps.clone());
+
+        let current = self.dpb.begin_picture(&sps, first)?;
+        if !current.second_field {
+            self.flush_pair()?;
+            if first.idr {
+                self.sequence += 1;
+            }
+        }
+
+        let layout = Nv12Layout::new(sps.width_mbs * 16, sps.height_mbs() * 16);
+        // 64 bytes per macroblock. The hardware lays rows out in pairs, so an
+        // odd number of rows still needs room for the missing partner row.
+        let dmv_size = (sps.width_mbs * sps.height_mbs().next_multiple_of(2) * 64) as u64;
+        let (target, id) = match (&self.pair, current.second_field) {
+            (Some(p), true) => (p.surface.clone(), p.id),
+            (None, true) => return Err(Error::Invalid("second field without a first")),
+            (_, false) => (self.acquire_surface(layout, dmv_size)?, self.fresh_id()),
+        };
+        let dmv_unused = self.dev.create_bo(dmv_size)?;
+        let deblock_rows =
+            if sps.frame_mbs_only { None } else { Some(self.dev.create_bo(sps.width_mbs as u64 * 256)?) };
+
+        // Frame stores, and for each DPB entry the store it landed in.
+        let order = self.dpb.store_order(first, &sps);
+        let dpb_refs = self.dpb.refs();
+        let refs: Vec<Reference> = order
+            .iter()
+            .filter_map(|&i| {
+                let r = &dpb_refs[i];
+                let stored = r.data.as_ref()?;
+                Some(Reference {
+                    surface: &stored.surface.picture,
+                    dmv: &stored.surface.dmv,
+                    poc: {
+                        // Counts of the fields held for reference; while the second
+                        // field of this very frame is decoded, its count shows too.
+                        let mut fields = r.short | r.long;
+                        let mut poc = r.poc;
+                        if current.second_field && stored.id == id && first.nal_ref_idc != 0 {
+                            fields |= current.structure.mask();
+                            poc[(current.structure == Structure::Bottom) as usize] = current.order();
+                        }
+                        [if fields & 1 != 0 { poc[0] } else { 0 }, if fields & 2 != 0 { poc[1] } else { 0 }]
+                    },
+                    id: stored.id,
+                })
+            })
+            .collect();
+        // Lists may name non-existing frames, which have no store; a conforming
+        // stream never predicts from them, so any valid store will do.
+        let entry = |p: RefPic| {
+            let store = order.iter().position(|&i| i == p.index).unwrap_or(0) as u8;
+            let long_term = dpb_refs[p.index].long & p.structure.mask() != 0;
+            avc::ref_entry(store, p.structure, long_term)
+        };
+
+        let mut data = Vec::new();
+        let mut slices = Vec::new();
+        for (header, nal) in &pending {
+            let lists = self.dpb.ref_lists(&sps, header, &current)?;
+            slices.push(Slice {
+                header,
+                offset: data.len() as u32,
+                len: nal.len() as u32,
+                ref_lists: lists.map(|l| l.into_iter().map(entry).collect()),
+            });
+            data.extend_from_slice(nal);
+        }
+        let bitstream = self.dev.create_bo(data.len() as u64)?;
+        bitstream.map()?.write(0, &data)?;
+
+        let bufs = PictureBuffers {
+            dest: &target.picture,
+            bitstream: &bitstream,
+            // Non-reference pictures never serve as co-located pictures.
+            dmv_current: if first.nal_ref_idc == 0 { &dmv_unused } else { &target.dmv },
+            dmv_unused: &dmv_unused,
+            deblock_rows: deblock_rows.as_ref(),
+        };
+        let mut batch = Batch::new();
+        mfx::force_wakeup(&mut batch);
+        mfx::flush(&mut batch, mfx::FLUSH_VIDEO_PIPELINE_CACHE_INVALIDATE);
+        // As iHD passes them on: a top field gives its count twice.
+        let poc = match current.structure {
+            Structure::Top => [current.poc[0]; 2],
+            _ => current.poc,
+        };
+        avc::build_picture(&mut batch, &sps, &pps, poc, &refs, &slices, &bufs, &layout)?;
+        mfx::flush(&mut batch, 0);
+        mfx::flush(&mut batch, mfx::FLUSH_VIDEO_PIPELINE_CACHE_INVALIDATE);
+        if let Some(trace) = &mut self.trace {
+            trace.push(Trace { words: batch.words().to_vec(), buffers: batch.buffers() });
+        }
+        batch.run(&self.dev, &self.ctx, TIMEOUT_NS)?;
+
+        let referenced_ids = refs.iter().map(|r| r.id).collect();
+        drop(refs);
+        let stored = Stored { surface: target.clone(), id, referenced_ids };
+        let reset = self.dpb.end_picture(&sps, first, &current, stored)?;
+
+        let first_key = self.pair.take().map(|p| p.key);
+        let key = match first_key {
+            Some((sequence, poc)) if current.second_field => (sequence, poc.min(current.order())),
+            _ => (self.sequence, current.order()),
+        };
+        if current.structure != Structure::Frame && !current.second_field {
+            self.pair = Some(Pair { surface: target, id, key, crop: sps.crop, display: sps.display_size() });
+        } else {
+            self.emit(&target, sps.crop, sps.display_size(), key)?;
+        }
+        if reset {
+            self.sequence += 1;
+        }
+        Ok(())
+    }
+}

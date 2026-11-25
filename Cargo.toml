@@ -1,0 +1,29 @@
+[package]
+name = "i915-vdec"
+version = "0.1.0"
+edition = "2021"
+description = "Memory-safe userspace video decode driver for Intel Gen12 media (i915 uAPI)"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+landlock = { version = "0.4.8", optional = true }
+seccompiler = { version = "0.5", optional = true, default-features = false }
+
+[[bin]]
+name = "vdec"
+required-features = ["sandbox"]
+
+[[bin]]
+name = "sandbox-probe"
+required-features = ["sandbox"]
+
+[features]
+default = ["sandbox"]
+# seccomp + Landlock confinement for the `vdec` binary.
+sandbox = ["dep:landlock", "dep:seccompiler"]
+# Lets tests place buffers at fixed GPU addresses to replay captured iHD batches.
+replay = []
+
+[dev-dependencies]
+libc = "0.2"

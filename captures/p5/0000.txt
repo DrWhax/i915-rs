@@ -1,0 +1,9 @@
+exec ret=-1 errno=11 ctx=10 flags=0 batch_start=0 batch_len=45056 count=8
+obj 0 handle=2 size=32768 addr=0xffffff0000 flags=0x98 relocs=0 userptr=1
+obj 1 handle=40 size=16384 addr=0xffff6d0000 flags=0x98 relocs=0 userptr=1
+obj 2 handle=42 size=458752 addr=0xffff630000 flags=0x9c relocs=0 userptr=0
+obj 3 handle=41 size=163840 addr=0xffff6a0000 flags=0x9c relocs=0 userptr=0
+obj 4 handle=48 size=131072 addr=0xffff5c0000 flags=0x98 relocs=0 userptr=0
+obj 5 handle=50 size=20480 addr=0xffff5a0000 flags=0x9c relocs=0 userptr=0
+obj 6 handle=53 size=20480 addr=0xffff570000 flags=0x98 relocs=0 userptr=0
+obj 7 handle=3 size=49152 addr=0xfffffe0000 flags=0x98 relocs=0 userptr=0
