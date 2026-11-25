@@ -158,7 +158,15 @@ impl Gpu {
     pub fn open(sysfs: &str, arena_bytes: usize) -> io::Result<Self> {
         // Bound to vfio-pci, the device comes with an IOMMU that confines it to
         // the arena. Otherwise we map it directly and it sees physical memory.
-        let through_vfio = std::fs::read_link(format!("{sysfs}/driver")).is_ok_and(|d| d.ends_with("vfio-pci"));
+        let bound = std::fs::read_link(format!("{sysfs}/driver")).ok();
+        let through_vfio = bound.as_ref().is_some_and(|d| d.ends_with("vfio-pci"));
+        if let Some(other) = bound.filter(|_| !through_vfio) {
+            let name = other.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("the GPU is in use by the kernel driver {name}; unbind it or hand the device to vfio-pci first"),
+            ));
+        }
         let (vfio, mmio, arena) = if through_vfio {
             let vfio = Vfio::open(sysfs)?;
             let (mmio, arena) = (vfio.mmio()?, vfio.arena(arena_bytes, IOVA_BASE)?);
@@ -395,6 +403,59 @@ impl Gpu {
             // The engine would not reset on its own: reset the whole GT.
             Err(_) => self.start(),
         }
+    }
+
+    /// Proves that the IOMMU bounds the device, independently of our page
+    /// tables. Points a GPU page at memory outside the arena and has the GPU
+    /// write there. While that memory is mapped in the IOMMU the write must
+    /// arrive (which shows the attempt is real); once it is unmapped, the
+    /// same write must not. Needs the device held through VFIO.
+    pub fn iommu_check(&mut self) -> io::Result<()> {
+        const OUTSIDE: u64 = 1 << 36;
+        let Some(vfio) = self.vfio.take() else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "no IOMMU: device not held through VFIO"));
+        };
+        let result = (|| {
+            let canary = vfio.arena(PAGE, OUTSIDE)?;
+            let window = self.alloc(PAGE)?;
+            let batch = self.alloc(PAGE)?;
+            // Deliberately wrong: this page of GPU address space now leads outside the arena.
+            self.arena.write_u64(self.tables + window / PAGE * 8, OUTSIDE | PTE_PRESENT_RW | PTE_CACHED)?;
+            let target = Self::gpu_addr(window);
+            let attempt = |gpu: &mut Self, value: u32| -> io::Result<u32> {
+                canary.write_u32(0, 0)?;
+                let words = [0x20 << 23 | 2, target as u32, (target >> 32) as u32, value, 0x0a << 23, 0];
+                for (i, word) in words.into_iter().enumerate() {
+                    gpu.arena.write_u32(batch + i * 4, word)?;
+                }
+                // A blocked access may also hang the engine; `execute` recovers from that.
+                let _ = gpu.execute(Self::gpu_addr(batch), Duration::from_secs(2));
+                canary.read_u32(0)
+            };
+            let while_mapped = attempt(self, 0x600d_f00d)?;
+            vfio.unmap(OUTSIDE, canary.len() as u64)?;
+            let once_unmapped = attempt(self, 0x0bad_0bad)?;
+            self.set_ptes(window, PAGE, true)?;
+            // After a blocked access the engine drops later writes too (seen on
+            // Alder Lake-N) until it is reset.
+            self.recover()?;
+            attempt(self, 0x0000_600d)?;
+            let after_reset = self.arena.read_u32(window)?;
+            self.release(window, PAGE);
+            self.release(batch, PAGE);
+            if while_mapped != 0x600d_f00d {
+                return Err(io::Error::other("IOMMU check inconclusive: the GPU's write did not arrive even while mapped"));
+            }
+            if after_reset != 0x0000_600d {
+                return Err(io::Error::other("the engine did not come back after the blocked access"));
+            }
+            if once_unmapped != 0 {
+                return Err(io::Error::other("the GPU wrote to memory that is not mapped for it: no IOMMU confinement"));
+            }
+            Ok(())
+        })();
+        self.vfio = Some(vfio);
+        result
     }
 
     /// Verifies that nothing the GPU must not touch has changed: the page

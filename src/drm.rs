@@ -143,6 +143,16 @@ impl Device {
         }
     }
 
+    /// Native driver over VFIO only: has the GPU try to write outside the
+    /// memory mapped for it and checks that the IOMMU stops it. See
+    /// [`Gpu::iommu_check`]. `Unsupported` when there is no IOMMU to test.
+    pub fn native_iommu_check(&self) -> io::Result<()> {
+        match &self.0.backend {
+            Backend::Native(gpu) => gpu.borrow_mut().iommu_check(),
+            Backend::I915 { .. } => Err(io::Error::new(io::ErrorKind::Unsupported, "not the native driver")),
+        }
+    }
+
     /// Stops recycling released buffers. Called when the GPU failed to finish a
     /// batch, since it may then still be using buffers we think are idle.
     pub fn stop_reuse(&self) {

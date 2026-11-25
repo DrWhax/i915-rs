@@ -44,6 +44,7 @@ const VFIO_GROUP_GET_DEVICE_FD: u64 = vfio(6);
 const VFIO_DEVICE_GET_REGION_INFO: u64 = vfio(8);
 const VFIO_DEVICE_SET_IRQS: u64 = vfio(10);
 const VFIO_IOMMU_MAP_DMA: u64 = vfio(13);
+const VFIO_IOMMU_UNMAP_DMA: u64 = vfio(14);
 const VFIO_TYPE1V2_IOMMU: usize = 3;
 const VFIO_PCI_CONFIG_REGION: u32 = 7;
 
@@ -156,6 +157,17 @@ impl Vfio {
             return Err(io::Error::last_os_error());
         }
         Ok(info)
+    }
+
+    /// Takes away the device's access to `size` bytes at bus address `iova`.
+    pub fn unmap(&self, iova: u64, size: u64) -> io::Result<()> {
+        // struct vfio_iommu_type1_dma_unmap: argsz, flags, iova, size.
+        let unmap: [u64; 3] = [24, iova, size];
+        // SAFETY: `unmap` is live and laid out as this ioctl's argument.
+        if unsafe { libc::ioctl(self.container.as_raw_fd(), VFIO_IOMMU_UNMAP_DMA as _, unmap.as_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Routes the device's interrupt (MSI) to a descriptor we can wait on.

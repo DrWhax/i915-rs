@@ -171,3 +171,22 @@ fn native_driver_confines_a_hostile_batch() {
     assert_eq!(u32::from_le_bytes(out), 0x600d_f00d);
     dev.native_self_check().unwrap();
 }
+
+/// The IOMMU, not only our page tables, must bound the GPU: a page table
+/// entry that points outside the arena gives the GPU nothing.
+#[test]
+fn native_driver_is_confined_by_the_iommu() {
+    let dev = device();
+    match dev.native_iommu_check() {
+        Ok(()) => {}
+        // i915 backend, or the native driver mapping the device directly.
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return,
+        Err(e) => panic!("{e}"),
+    }
+    // The driver still works and is intact afterwards.
+    dev.native_self_check().unwrap();
+    let ctx = dev.create_context().unwrap();
+    let batch = dev.create_bo(4096).unwrap();
+    batch.map().unwrap().write(0, &[0x0a << 23, 0u32].map(u32::to_le_bytes).concat()).unwrap();
+    ctx.exec_video(&batch, 8, &[]).unwrap();
+}
