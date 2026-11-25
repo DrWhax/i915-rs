@@ -10,7 +10,7 @@
 //! page. Page tables, the context and the ring are reachable only through the
 //! global GTT, which unprivileged batches cannot address.
 
-use super::raw::{Arena, Mmio, PAGE};
+use super::raw::{Arena, Mmio, Vfio, PAGE};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,9 @@ pub const GGTT_BASE: u64 = 0x8000_0000;
 /// linearly from here, page by page, as buffers are allocated.
 pub const VA_BASE: u64 = 1 << 32;
 
+/// Bus address the arena is mapped at when an IOMMU sits in front of the GPU.
+const IOVA_BASE: u64 = 1 << 32;
+
 const CONTEXT_PAGES: usize = 8;
 const RING_PAGES: usize = 4;
 /// Status page slots (in 32-bit words): completion marker, and the context
@@ -112,6 +115,8 @@ pub struct Gpu {
     // lock inside `mmio` is released and the next driver instance starts.
     arena: Arena,
     mmio: Mmio,
+    /// The VFIO handles, when the device is held through VFIO.
+    vfio: Option<Vfio>,
     hwsp: usize,
     context: usize,
     ring: usize,
@@ -139,8 +144,16 @@ impl Gpu {
     /// Takes over the GPU at the PCI device `sysfs`, with `arena_bytes` of
     /// pinned memory for everything it will touch.
     pub fn open(sysfs: &str, arena_bytes: usize) -> io::Result<Self> {
-        let mmio = Mmio::open(sysfs)?;
-        let arena = Arena::new(arena_bytes)?;
+        // Bound to vfio-pci, the device comes with an IOMMU that confines it to
+        // the arena. Otherwise we map it directly and it sees physical memory.
+        let through_vfio = std::fs::read_link(format!("{sysfs}/driver")).is_ok_and(|d| d.ends_with("vfio-pci"));
+        let (vfio, mmio, arena) = if through_vfio {
+            let vfio = Vfio::open(sysfs)?;
+            let (mmio, arena) = (vfio.mmio()?, vfio.arena(arena_bytes, IOVA_BASE)?);
+            (Some(vfio), mmio, arena)
+        } else {
+            (None, Mmio::open(sysfs)?, Arena::new(arena_bytes)?)
+        };
         let len = arena.len();
 
         // Carve the fixed objects out of the start of the arena.
@@ -195,6 +208,7 @@ impl Gpu {
         let mut gpu = Gpu {
             mmio,
             arena,
+            vfio,
             hwsp,
             context,
             ring,
@@ -374,6 +388,11 @@ impl Gpu {
             return bad("the completion marker was overwritten");
         }
         Ok(())
+    }
+
+    /// True if an IOMMU confines the device to the arena.
+    pub fn confined(&self) -> bool {
+        self.vfio.is_some()
     }
 
     pub fn arena_len(&self) -> usize {

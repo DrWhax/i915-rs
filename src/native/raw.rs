@@ -20,6 +20,170 @@ pub struct Mmio {
     _lock: File,
 }
 
+/// Takes the lock that makes this process the device's only driver, waiting
+/// for any other holder to finish.
+fn lock_device(sysfs: &str) -> io::Result<File> {
+    let file = File::open(format!("{sysfs}/config"))?;
+    // SAFETY: `file` is an open descriptor.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+// VFIO ioctls: _IO(';', 100 + n).
+const fn vfio(n: u64) -> u64 {
+    (b';' as u64) << 8 | (100 + n)
+}
+const VFIO_GET_API_VERSION: u64 = vfio(0);
+const VFIO_CHECK_EXTENSION: u64 = vfio(1);
+const VFIO_SET_IOMMU: u64 = vfio(2);
+const VFIO_GROUP_GET_STATUS: u64 = vfio(3);
+const VFIO_GROUP_SET_CONTAINER: u64 = vfio(4);
+const VFIO_GROUP_GET_DEVICE_FD: u64 = vfio(6);
+const VFIO_DEVICE_GET_REGION_INFO: u64 = vfio(8);
+const VFIO_IOMMU_MAP_DMA: u64 = vfio(13);
+const VFIO_TYPE1V2_IOMMU: usize = 3;
+const VFIO_PCI_CONFIG_REGION: u32 = 7;
+
+#[repr(C)]
+#[derive(Default)]
+struct VfioRegionInfo {
+    argsz: u32,
+    flags: u32,
+    index: u32,
+    cap_offset: u32,
+    size: u64,
+    offset: u64,
+}
+
+#[repr(C)]
+struct VfioDmaMap {
+    argsz: u32,
+    flags: u32,
+    vaddr: u64,
+    iova: u64,
+    size: u64,
+}
+
+/// A PCI device handed to us by the kernel's VFIO framework. The device can
+/// then reach only the memory we map for it through its IOMMU, at addresses
+/// we choose.
+pub struct Vfio {
+    container: File,
+    _group: File,
+    device: File,
+    _lock: File,
+}
+
+impl Vfio {
+    /// Opens the device at `sysfs`, which must be bound to `vfio-pci`.
+    pub fn open(sysfs: &str) -> io::Result<Self> {
+        let lock = lock_device(sysfs)?;
+        let group_link = std::fs::read_link(format!("{sysfs}/iommu_group"))?;
+        let group_id = group_link.file_name().and_then(|n| n.to_str()).ok_or_else(|| io::Error::other("no IOMMU group"))?;
+        let name = std::path::Path::new(sysfs).file_name().and_then(|n| n.to_str()).ok_or_else(out_of_range)?;
+        let name = std::ffi::CString::new(name).map_err(io::Error::other)?;
+
+        let container = OpenOptions::new().read(true).write(true).open("/dev/vfio/vfio")?;
+        let group = OpenOptions::new().read(true).write(true).open(format!("/dev/vfio/{group_id}"))?;
+        let check = |ret: libc::c_int| if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(ret) };
+        let (c, g) = (container.as_raw_fd(), group.as_raw_fd());
+        let mut status = [8u32, 0]; // argsz, flags
+        // SAFETY: each ioctl gets the argument its definition asks for: none,
+        // a plain integer, or a pointer to a live value of the right layout.
+        let device = unsafe {
+            if check(libc::ioctl(c, VFIO_GET_API_VERSION as _))? != 0
+                || check(libc::ioctl(c, VFIO_CHECK_EXTENSION as _, VFIO_TYPE1V2_IOMMU))? == 0
+            {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "VFIO type 1 IOMMU not available"));
+            }
+            check(libc::ioctl(g, VFIO_GROUP_GET_STATUS as _, status.as_mut_ptr()))?;
+            if status[1] & 1 == 0 {
+                return Err(io::Error::other("IOMMU group not viable: another device in it has a driver"));
+            }
+            check(libc::ioctl(g, VFIO_GROUP_SET_CONTAINER as _, &c as *const libc::c_int))?;
+            check(libc::ioctl(c, VFIO_SET_IOMMU as _, VFIO_TYPE1V2_IOMMU))?;
+            let fd = check(libc::ioctl(g, VFIO_GROUP_GET_DEVICE_FD as _, name.as_ptr()))?;
+            <File as std::os::fd::FromRawFd>::from_raw_fd(fd)
+        };
+        let vfio = Self { container, _group: group, device, _lock: lock };
+
+        // Memory decoding and bus mastering on.
+        let config = vfio.region(VFIO_PCI_CONFIG_REGION)?;
+        let mut command = [0u8; 2];
+        vfio.device.read_exact_at(&mut command, config.offset + 4)?;
+        command[0] |= 0b110;
+        vfio.device.write_all_at(&command, config.offset + 4)?;
+        Ok(vfio)
+    }
+
+    fn region(&self, index: u32) -> io::Result<VfioRegionInfo> {
+        let mut info = VfioRegionInfo { argsz: std::mem::size_of::<VfioRegionInfo>() as u32, index, ..Default::default() };
+        // SAFETY: `info` is a live struct of the layout this ioctl fills in.
+        if unsafe { libc::ioctl(self.device.as_raw_fd(), VFIO_DEVICE_GET_REGION_INFO as _, &mut info as *mut VfioRegionInfo) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    /// Maps the device's BAR 0.
+    pub fn mmio(&self) -> io::Result<Mmio> {
+        let bar = self.region(0)?;
+        let len = bar.size as usize;
+        // SAFETY: a fresh shared mapping of the device's BAR at a kernel-chosen address.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                self.device.as_raw_fd(),
+                bar.offset as libc::off_t,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Mmio { ptr: ptr.cast(), len, _lock: self.device.try_clone()? })
+    }
+
+    /// Reserves `bytes` of memory and maps it for the device at bus address
+    /// `iova`. That mapping is everything the device can reach.
+    pub fn arena(&self, bytes: usize, iova: u64) -> io::Result<Arena> {
+        let len = bytes.next_multiple_of(HUGE);
+        // SAFETY: a fresh anonymous mapping at a kernel-chosen address.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        // From here on, dropping `arena` unmaps the memory again.
+        let arena = Arena { ptr: ptr.cast(), len, phys: Vec::new(), linear: Some(iova) };
+        let map = VfioDmaMap {
+            argsz: std::mem::size_of::<VfioDmaMap>() as u32,
+            flags: 0b11, // device may read and write
+            vaddr: ptr as u64,
+            iova,
+            size: len as u64,
+        };
+        // SAFETY: `map` is a live struct of this ioctl's layout, describing the
+        // mapping just made; the kernel pins those pages until the container closes.
+        if unsafe { libc::ioctl(self.container.as_raw_fd(), VFIO_IOMMU_MAP_DMA as _, &map as *const VfioDmaMap) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(arena)
+    }
+}
+
 impl Mmio {
     /// Turns on memory decoding and bus mastering for the device at `sysfs`
     /// (e.g. `/sys/bus/pci/devices/0000:00:10.0`) and maps its BAR 0.
@@ -30,12 +194,8 @@ impl Mmio {
         command[0] |= 0b110; // memory space, bus master
         config.write_all_at(&command, 4)?;
 
+        let lock = lock_device(sysfs)?;
         let file = OpenOptions::new().read(true).write(true).open(format!("{sysfs}/resource0"))?;
-        // One driver at a time: wait for any other process using the device.
-        // SAFETY: `file` is an open descriptor.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
         let len = file.metadata()?.len() as usize;
         // SAFETY: a fresh shared mapping of the device's BAR at a kernel-chosen address.
         let ptr = unsafe {
@@ -44,7 +204,7 @@ impl Mmio {
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { ptr: ptr.cast(), len, _lock: file })
+        Ok(Self { ptr: ptr.cast(), len, _lock: lock })
     }
 
     pub fn len(&self) -> usize {
@@ -94,8 +254,10 @@ const HUGE: usize = 2 << 20;
 pub struct Arena {
     ptr: *mut u8,
     len: usize,
-    /// Physical address of each huge page.
+    /// Physical address of each huge page (direct mode).
     phys: Vec<u64>,
+    /// Bus address of the arena's first byte, when an IOMMU maps it linearly.
+    linear: Option<u64>,
 }
 
 impl Arena {
@@ -118,7 +280,7 @@ impl Arena {
             return Err(io::Error::last_os_error());
         }
         // From here on, dropping `arena` unmaps the memory again.
-        let mut arena = Self { ptr: ptr.cast(), len, phys: Vec::new() };
+        let mut arena = Self { ptr: ptr.cast(), len, phys: Vec::new(), linear: None };
         // SAFETY: the range is the mapping just made.
         if unsafe { libc::mlock(ptr, len) } != 0 {
             return Err(io::Error::last_os_error());
@@ -149,8 +311,12 @@ impl Arena {
         self.len == 0
     }
 
-    /// Physical address of the 4 KiB page containing `offset`.
+    /// Address the device uses for the 4 KiB page containing `offset`: a bus
+    /// address behind an IOMMU, else the physical address.
     pub fn phys(&self, offset: usize) -> io::Result<u64> {
+        if let Some(base) = self.linear {
+            return if offset < self.len { Ok(base + (offset / PAGE * PAGE) as u64) } else { Err(out_of_range()) };
+        }
         let base = self.phys.get(offset / HUGE).ok_or_else(out_of_range)?;
         Ok(base + (offset % HUGE / PAGE * PAGE) as u64)
     }
