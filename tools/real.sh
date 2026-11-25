@@ -18,7 +18,11 @@ for f in "$@"; do
   esac
   ref=$(ffmpeg -v error $sw -i "$f" -map 0:v:0 -fps_mode passthrough -pix_fmt $out -f rawvideo - 2>/dev/null | sha256sum | cut -c1-16)
   err=$(mktemp)
-  got=$(ffmpeg -v error -i "$f" -map 0:v:0 $demux - 2>/dev/null | "$VDEC" 2>"$err" | sha256sum | cut -c1-16)
+  es=$(mktemp)
+  ffmpeg -v error -y -i "$f" -map 0:v:0 $demux "$es" 2>/dev/null
+  # Some containers already hold Annex B data, which the bitstream filter rejects.
+  [ -s "$es" ] || ffmpeg -v error -y -i "$f" -map 0:v:0 -c:v copy -f h264 "$es" 2>/dev/null
+  got=$("$VDEC" < "$es" 2>"$err" | sha256sum | cut -c1-16); rm -f "$es"
   msg=$(tail -1 "$err"); rm -f "$err"
   if [ "$ref" = "$got" ]; then ok=$((ok+1)); echo "ok    $name ($codec $pix, $msg)"
   else fail=$((fail+1)); echo "FAIL  $name ($codec $pix): $msg"; fi

@@ -61,6 +61,8 @@ struct Pair {
     key: (u64, i32),
     crop: [u32; 4],
     display: (u32, u32),
+    /// Which field has been decoded.
+    field: Structure,
 }
 
 pub struct Decoder {
@@ -175,7 +177,8 @@ impl Decoder {
             self.nal(nal)?;
         }
         self.finish_picture(true)?;
-        self.flush_pair()?;
+        // A lone field at the very end is half a frame; like ffmpeg, leave it out.
+        self.pair = None;
         self.release(0, u64::MAX);
         Ok(std::mem::take(&mut self.ready))
     }
@@ -273,8 +276,18 @@ impl Decoder {
         }
     }
 
-    /// Reads a finished frame back and queues it for output.
-    fn emit(&mut self, surface: &Surface, crop: [u32; 4], display: (u32, u32), key: (u64, i32)) -> Result<()> {
+    /// Reads a finished frame back and queues it for output. `lone_field`
+    /// names the only field decoded, if the frame's other field never came:
+    /// its lines are then filled from the decoded one, so that no stale
+    /// memory is shown.
+    fn emit(
+        &mut self,
+        surface: &Surface,
+        crop: [u32; 4],
+        display: (u32, u32),
+        key: (u64, i32),
+        lone_field: Option<Structure>,
+    ) -> Result<()> {
         if std::mem::take(&mut self.recovering_frame) {
             self.output_from = Some(key);
         }
@@ -285,7 +298,23 @@ impl Decoder {
         }
         let mut bytes = vec![0u8; surface.picture.size() as usize];
         surface.picture.map()?.read(0, &mut bytes)?;
-        let nv12 = surface.layout.read_nv12(&bytes, crop, 1).ok_or(Error::Invalid("bad cropping"))?;
+        let mut nv12 = surface.layout.read_nv12(&bytes, crop, 1).ok_or(Error::Invalid("bad cropping"))?;
+        if let Some(field) = lone_field {
+            let (w, h) = (display.0 as usize, display.1 as usize);
+            let have_top = field == Structure::Top;
+            let fill = |plane: &mut [u8], rows: usize| {
+                for y in (0..rows).filter(|y| (y % 2 == 1) == have_top) {
+                    // Copy the neighbouring line of the decoded field.
+                    let from = if have_top { y - 1 } else { (y + 1).min(rows.saturating_sub(2) | 1) };
+                    if from < rows {
+                        plane.copy_within(from * w..from * w + w, y * w);
+                    }
+                }
+            };
+            let (luma, chroma) = nv12.split_at_mut(w * h);
+            fill(luma, h);
+            fill(chroma, h / 2);
+        }
         self.output.push((key, Frame { width: display.0, height: display.1, bit_depth: 8, nv12 }));
         self.release(self.reorder_depth, key.0);
         Ok(())
@@ -294,7 +323,7 @@ impl Decoder {
     /// Outputs a frame whose second field never came.
     fn flush_pair(&mut self) -> Result<()> {
         match self.pair.take() {
-            Some(p) => self.emit(&p.surface, p.crop, p.display, p.key),
+            Some(p) => self.emit(&p.surface, p.crop, p.display, p.key, Some(p.field)),
             None => Ok(()),
         }
     }
@@ -468,9 +497,16 @@ impl Decoder {
             _ => (self.sequence, current.order()),
         };
         if current.structure != Structure::Frame && !current.second_field {
-            self.pair = Some(Pair { surface: target, id, key, crop: sps.crop, display: sps.display_size() });
+            self.pair = Some(Pair {
+                surface: target,
+                id,
+                key,
+                crop: sps.crop,
+                display: sps.display_size(),
+                field: current.structure,
+            });
         } else {
-            self.emit(&target, sps.crop, sps.display_size(), key)?;
+            self.emit(&target, sps.crop, sps.display_size(), key, None)?;
         }
         if reset {
             self.sequence += 1;
