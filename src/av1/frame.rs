@@ -38,6 +38,28 @@ impl Default for GlobalMotion {
     }
 }
 
+/// Film grain synthesis parameters (film_grain_params), with offsets removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilmGrain {
+    pub seed: u16,
+    /// Scaling function points (value, scaling) for luma, then Cb and Cr.
+    pub y_points: Vec<[u8; 2]>,
+    pub chroma_scaling_from_luma: bool,
+    pub uv_points: [Vec<[u8; 2]>; 2],
+    pub scaling_shift: u8,
+    pub ar_coeff_lag: u8,
+    pub ar_coeffs_y: [i8; 24],
+    /// The last coefficient in use applies to the luma grain.
+    pub ar_coeffs_uv: [[i8; 25]; 2],
+    pub ar_coeff_shift: u8,
+    pub grain_scale_shift: u8,
+    pub uv_mult: [i32; 2],
+    pub uv_luma_mult: [i32; 2],
+    pub uv_offset: [i32; 2],
+    pub overlap: bool,
+    pub clip_to_restricted_range: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Segmentation {
     pub enabled: bool,
@@ -102,7 +124,7 @@ pub struct RefInfo {
     pub lf_deltas: LoopFilterDeltas,
     pub segmentation: Segmentation,
     pub showable_frame: bool,
-    pub film_grain: bool,
+    pub film_grain: Option<FilmGrain>,
 }
 
 #[derive(Clone, Debug)]
@@ -178,7 +200,8 @@ pub struct FrameHeader {
     pub allow_warped_motion: bool,
     pub reduced_tx_set: bool,
     pub gm: [GlobalMotion; REFS_PER_FRAME],
-    pub apply_grain: bool,
+    /// Film grain to add to the frame when it is shown.
+    pub film_grain: Option<FilmGrain>,
     /// Size of the header in bits, before byte alignment.
     pub header_bits: usize,
 }
@@ -212,7 +235,7 @@ impl FrameHeader {
             lf_deltas: self.lf_deltas,
             segmentation: self.segmentation,
             showable_frame: self.showable_frame,
-            film_grain: self.apply_grain,
+            film_grain: self.film_grain.clone(),
         }
     }
 }
@@ -457,76 +480,82 @@ fn global_motion_params(
     Ok(gm)
 }
 
-/// Skips film_grain_params(); returns apply_grain.
+/// film_grain_params().
 fn film_grain_params(
     r: &mut Reader,
     seq: &SequenceHeader,
     frame_type: FrameType,
     show: bool,
     refs: &[Option<RefInfo>; NUM_REF_FRAMES],
-) -> Result<bool> {
+) -> Result<Option<FilmGrain>> {
     if !seq.film_grain_params_present || !show {
-        return Ok(false);
+        return Ok(None);
     }
     if !r.flag()? {
-        return Ok(false);
+        return Ok(None);
     }
-    r.f(16)?; // grain_seed
+    let seed = r.f(16)? as u16;
     let update = frame_type != FrameType::Inter || r.flag()?;
     if !update {
+        // Reuse a reference's parameters with the new seed.
         let idx = r.f(3)? as usize;
-        return Ok(refs[idx].as_ref().is_some_and(|i| i.film_grain));
+        let inherited = refs[idx].as_ref().and_then(|i| i.film_grain.clone()).unwrap_or_default();
+        return Ok(Some(FilmGrain { seed, ..inherited }));
     }
-    let num_y = r.f(4)?;
-    if num_y > 14 {
-        return Err(Error::Invalid("num_y_points"));
+    let mut g = FilmGrain { seed, ..Default::default() };
+
+    // Scaling function points: x strictly increasing.
+    fn points(r: &mut Reader, max: u32, what: &'static str) -> Result<Vec<[u8; 2]>> {
+        let n = r.f(4)?;
+        if n > max {
+            return Err(Error::Invalid(what));
+        }
+        let mut out: Vec<[u8; 2]> = Vec::new();
+        for _ in 0..n {
+            let point = [r.f(8)? as u8, r.f(8)? as u8];
+            if out.last().is_some_and(|last| point[0] <= last[0]) {
+                return Err(Error::Invalid(what));
+            }
+            out.push(point);
+        }
+        Ok(out)
     }
-    r.f(16 * num_y.min(2))?;
-    for _ in 2..num_y.max(2) {
-        r.f(16)?;
+    g.y_points = points(r, 14, "film grain luma points")?;
+    g.chroma_scaling_from_luma = !seq.mono_chrome && r.flag()?;
+    let no_chroma =
+        seq.mono_chrome || g.chroma_scaling_from_luma || (seq.subsampling_x && seq.subsampling_y && g.y_points.is_empty());
+    if !no_chroma {
+        g.uv_points[0] = points(r, 10, "film grain Cb points")?;
+        g.uv_points[1] = points(r, 10, "film grain Cr points")?;
     }
-    let from_luma = !seq.mono_chrome && r.flag()?;
-    let (mut num_cb, mut num_cr) = (0, 0);
-    if !(seq.mono_chrome || from_luma || (seq.subsampling_x && seq.subsampling_y && num_y == 0)) {
-        num_cb = r.f(4)?;
-        if num_cb > 10 {
-            return Err(Error::Invalid("num_cb_points"));
-        }
-        for _ in 0..num_cb {
-            r.f(16)?;
-        }
-        num_cr = r.f(4)?;
-        if num_cr > 10 {
-            return Err(Error::Invalid("num_cr_points"));
-        }
-        for _ in 0..num_cr {
-            r.f(16)?;
+    g.scaling_shift = r.f(2)? as u8 + 8;
+    g.ar_coeff_lag = r.f(2)? as u8;
+    let num_pos_luma = 2 * g.ar_coeff_lag as usize * (g.ar_coeff_lag as usize + 1);
+    let num_pos_chroma = num_pos_luma + !g.y_points.is_empty() as usize;
+    if !g.y_points.is_empty() {
+        for c in g.ar_coeffs_y.iter_mut().take(num_pos_luma) {
+            *c = (r.f(8)? as i32 - 128) as i8;
         }
     }
-    r.f(2)?; // grain_scaling_minus_8
-    let lag = r.f(2)?;
-    let num_pos_luma = 2 * lag * (lag + 1);
-    let num_pos_chroma = if num_y > 0 { num_pos_luma + 1 } else { num_pos_luma };
-    if num_y > 0 {
-        for _ in 0..num_pos_luma {
-            r.f(8)?;
-        }
-    }
-    for present in [from_luma || num_cb > 0, from_luma || num_cr > 0] {
-        if present {
-            for _ in 0..num_pos_chroma {
-                r.f(8)?;
+    for plane in 0..2 {
+        if g.chroma_scaling_from_luma || !g.uv_points[plane].is_empty() {
+            for c in g.ar_coeffs_uv[plane].iter_mut().take(num_pos_chroma) {
+                *c = (r.f(8)? as i32 - 128) as i8;
             }
         }
     }
-    r.f(4)?; // ar_coeff_shift_minus_6, grain_scale_shift
-    for n in [num_cb, num_cr] {
-        if n > 0 {
-            r.f(25)?; // mult, luma_mult, offset
+    g.ar_coeff_shift = r.f(2)? as u8 + 6;
+    g.grain_scale_shift = r.f(2)? as u8;
+    for plane in 0..2 {
+        if !g.uv_points[plane].is_empty() {
+            g.uv_mult[plane] = r.f(8)? as i32 - 128;
+            g.uv_luma_mult[plane] = r.f(8)? as i32 - 128;
+            g.uv_offset[plane] = r.f(9)? as i32 - 256;
         }
     }
-    r.f(2)?; // overlap_flag, clip_to_restricted_range
-    Ok(true)
+    g.overlap = r.flag()?;
+    g.clip_to_restricted_range = r.flag()?;
+    Ok(Some(g))
 }
 
 /// set_frame_refs(): derives the seven references from two signalled ones (7.8).
@@ -699,7 +728,7 @@ pub fn parse_frame_header(
                 allow_warped_motion: false,
                 reduced_tx_set: false,
                 gm: shown.gm,
-                apply_grain: shown.film_grain,
+                film_grain: shown.film_grain.clone(),
                 header_bits: r.position(),
             });
         }
@@ -1023,7 +1052,7 @@ pub fn parse_frame_header(
     let reduced_tx_set = r.flag()?;
     let prev_gm = primary.map_or([GlobalMotion::default(); REFS_PER_FRAME], |p| p.gm);
     let gm = global_motion_params(r, intra, allow_high_precision_mv, &prev_gm)?;
-    let apply_grain = film_grain_params(r, seq, frame_type, show_frame || showable_frame, refs)?;
+    let film_grain = film_grain_params(r, seq, frame_type, show_frame || showable_frame, refs)?;
 
     Ok(FrameHeader {
         show_existing_frame,
@@ -1090,7 +1119,7 @@ pub fn parse_frame_header(
         allow_warped_motion,
         reduced_tx_set,
         gm,
-        apply_grain,
+        film_grain,
         header_bits: r.position(),
     })
 }

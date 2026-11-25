@@ -129,6 +129,11 @@ fn av1_front_end(file: &[u8]) {
                             assert!(tiles.iter().all(|t| t.offset + t.len <= obu.payload.len() && t.len > 0));
                         }
                     }
+                    if let Some(g) = &h.film_grain {
+                        // Grain synthesis on a small frame, for any parameters the parser lets through.
+                        let (mut y, mut u, mut v) = (vec![200u16; 70 * 37], vec![90u16; 35 * 19], vec![255u16; 35 * 19]);
+                        i915_vdec::av1::film_grain::apply(g, s.bit_depth.clamp(8, 10), 70, 37, &mut y, &mut u, &mut v);
+                    }
                     if h.show_existing_frame {
                         let shown = refs[h.frame_to_show_map_idx as usize].clone();
                         if h.refresh_frame_flags != 0 {

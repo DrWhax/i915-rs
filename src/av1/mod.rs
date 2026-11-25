@@ -3,7 +3,9 @@
 
 pub mod bits;
 pub mod dummy;
+pub mod film_grain;
 pub mod frame;
+mod gaussian;
 pub mod seq;
 
 use crate::error::{Error, Result};

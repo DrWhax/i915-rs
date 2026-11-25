@@ -1,5 +1,6 @@
 //! AV1 stream (IVF or bare OBUs) in, NV12 or P010 frames out. 4:2:0, 8 or 10 bit.
 
+use crate::av1::film_grain;
 use crate::av1::frame::{
     parse_frame_header, parse_tile_group, relative_dist, sb_dims, FrameHeader, FrameType, RefInfo, NUM_REF_FRAMES,
     PRIMARY_REF_NONE, REFS_PER_FRAME,
@@ -296,10 +297,7 @@ impl Av1Decoder {
     fn show_existing(&mut self, h: &FrameHeader) -> Result<()> {
         let idx = h.frame_to_show_map_idx as usize;
         let picture = self.slots[idx].clone().ok_or(Error::Invalid("show_existing_frame of an empty slot"))?;
-        if h.apply_grain {
-            return Err(Error::Unsupported("AV1 film grain"));
-        }
-        self.emit(&picture)?;
+        self.emit(&picture, h.film_grain.as_ref())?;
         if h.refresh_frame_flags != 0 {
             // A shown key frame takes over every reference slot.
             let info = self.ref_info[idx].clone();
@@ -311,7 +309,9 @@ impl Av1Decoder {
         Ok(())
     }
 
-    fn emit(&mut self, p: &Picture) -> Result<()> {
+    /// Reads a picture back and queues it for output, with film grain added
+    /// if the frame header asks for it.
+    fn emit(&mut self, p: &Picture, grain: Option<&crate::av1::frame::FilmGrain>) -> Result<()> {
         if !self.output_layer {
             return Ok(());
         }
@@ -320,7 +320,27 @@ impl Av1Decoder {
         let (w, h) = (p.upscaled_width, p.height);
         let bytes_per_sample = if p.bit_depth > 8 { 2 } else { 1 };
         let crop = [0, p.layout.width - w * bytes_per_sample, 0, p.layout.height - h];
-        let nv12 = p.layout.read_nv12(&bytes, crop, bytes_per_sample).ok_or(Error::Invalid("bad frame size"))?;
+        let mut nv12 = p.layout.read_nv12(&bytes, crop, bytes_per_sample).ok_or(Error::Invalid("bad frame size"))?;
+        if let Some(g) = grain {
+            // Grain works on sample values per plane; P010 keeps them in the high bits.
+            let shift = if p.bit_depth > 8 { 16 - p.bit_depth as u32 } else { 0 };
+            let samples: Vec<u16> = if p.bit_depth > 8 {
+                nv12.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c) >> shift).collect()
+            } else {
+                nv12.iter().map(|&b| b as u16).collect()
+            };
+            let (luma, chroma) = samples.split_at((w * h) as usize);
+            let mut y = luma.to_vec();
+            let mut u: Vec<u16> = chroma.iter().step_by(2).copied().collect();
+            let mut v: Vec<u16> = chroma.iter().skip(1).step_by(2).copied().collect();
+            film_grain::apply(g, p.bit_depth, w as usize, h as usize, &mut y, &mut u, &mut v);
+            let interleaved = y.into_iter().chain(u.into_iter().zip(v).flat_map(|(a, b)| [a, b]));
+            nv12 = if p.bit_depth > 8 {
+                interleaved.flat_map(|s| (s << shift).to_le_bytes()).collect()
+            } else {
+                interleaved.map(|s| s as u8).collect()
+            };
+        }
         self.output.push(Frame { width: w, height: h, bit_depth: p.bit_depth, nv12 });
         Ok(())
     }
@@ -342,9 +362,6 @@ impl Av1Decoder {
     fn decode_frame(&mut self, h: &FrameHeader, tiles: &[PendingTile]) -> Result<()> {
         let seq = self.seq.clone().ok_or(Error::Invalid("frame before sequence header"))?;
         let seq = &seq;
-        if h.apply_grain {
-            return Err(Error::Unsupported("AV1 film grain"));
-        }
         if h.frame_width < 16 || h.frame_height < 16 {
             return Err(Error::Unsupported("AV1 frames smaller than 16x16"));
         }
@@ -756,7 +773,7 @@ impl Av1Decoder {
             segmentation_enabled: seg.enabled,
         });
         if h.show_frame {
-            self.emit(&picture)?;
+            self.emit(&picture, h.film_grain.as_ref())?;
         }
         let info = h.ref_info();
         for i in 0..NUM_REF_FRAMES {
