@@ -12,7 +12,6 @@ pub(crate) const RING_TAIL: usize = VCS0 + 0x30;
 pub(crate) const RING_HEAD: usize = VCS0 + 0x34;
 pub(crate) const RING_HWS_PGA: usize = VCS0 + 0x80;
 pub(crate) const RING_MI_MODE: usize = VCS0 + 0x9c;
-pub(crate) const RING_IMR: usize = VCS0 + 0xa8;
 pub(crate) const RING_RESET_CTL: usize = VCS0 + 0xd0;
 pub(crate) const RING_MODE: usize = VCS0 + 0x29c;
 pub(crate) const RING_CONTEXT_STATUS_PTR: usize = VCS0 + 0x3a0;
@@ -40,16 +39,6 @@ pub(crate) const GFX_FLSH_CNTL: usize = 0x101008;
 pub(crate) const GLOBAL_MOCS: usize = 0x4000;
 /// Translation cache invalidation for the video decode engines; bit n is engine n.
 pub(crate) const VD_TLB_INV_CR: usize = 0xcedc;
-
-// Interrupts (the scheme introduced with generation 11).
-pub(crate) const GFX_MSTR_IRQ: usize = 0x190010;
-pub(crate) const GT_INTR_DW1: usize = 0x19001c;
-pub(crate) const VCS_VECS_INTR_ENABLE: usize = 0x190034;
-pub(crate) const INTR_IDENTITY_REG1: usize = 0x190064;
-pub(crate) const IIR_REG_SELECTOR1: usize = 0x190074;
-pub(crate) const VCS0_VCS1_INTR_MASK: usize = 0x1900a8;
-/// The engine switched contexts: raised when ours starts and when it is done.
-pub(crate) const CONTEXT_SWITCH: u32 = 1 << 8;
 
 /// Memory object control table for this generation, as i915 programs it:
 /// (index, value); every other entry gets the value of index 2. Batches
