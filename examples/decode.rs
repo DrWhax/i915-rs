@@ -43,20 +43,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     for f in &frames {
         if planar {
-            // Planar files keep each sample's value in the low bits; P010 keeps it in the high bits.
-            let wide = f.bit_depth > 8;
-            let samples: Vec<u16> = if wide {
-                f.nv12.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c) >> (16 - f.bit_depth)).collect()
-            } else {
-                f.nv12.iter().map(|&b| b as u16).collect()
-            };
-            let (luma, chroma) = samples.split_at((f.width * f.height) as usize);
-            let planes = [luma.to_vec(), chroma.iter().step_by(2).copied().collect(), chroma.iter().skip(1).step_by(2).copied().collect()];
-            for plane in planes {
-                let bytes: Vec<u8> =
-                    if wide { plane.iter().flat_map(|s| s.to_le_bytes()).collect() } else { plane.iter().map(|&s| s as u8).collect() };
-                out.write_all(&bytes)?;
-            }
+            out.write_all(&f.to_planar())?;
         } else {
             out.write_all(&f.nv12)?;
         }

@@ -26,6 +26,26 @@ pub struct Frame {
     pub nv12: Vec<u8>,
 }
 
+impl Frame {
+    /// The frame as planar Y, U, V (I420). Above 8 bits, samples are 16-bit
+    /// little-endian with the value in the low bits, as Y4M and most tools expect.
+    pub fn to_planar(&self) -> Vec<u8> {
+        let wide = self.bit_depth > 8;
+        let samples: Vec<u16> = if wide {
+            self.nv12.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c) >> (16 - self.bit_depth)).collect()
+        } else {
+            self.nv12.iter().map(|&b| b as u16).collect()
+        };
+        let (luma, chroma) = samples.split_at((self.width * self.height) as usize);
+        let planes = luma.iter().chain(chroma.iter().step_by(2)).chain(chroma.iter().skip(1).step_by(2));
+        if wide {
+            planes.flat_map(|s| s.to_le_bytes()).collect()
+        } else {
+            planes.map(|&s| s as u8).collect()
+        }
+    }
+}
+
 /// The command words of one submitted batch and the buffers it used, as
 /// (GPU address, size). For comparing against captures of other drivers.
 pub struct Trace {

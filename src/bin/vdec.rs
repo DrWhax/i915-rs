@@ -3,7 +3,11 @@
 //! as it arrives and frames are written as soon as they are due, so memory
 //! use does not grow with the length of the stream.
 //!
-//! Usage: vdec [--device /dev/dri/renderD128] [--no-sandbox] < in > out.yuv
+//! With --y4m the output is a YUV4MPEG2 stream instead, which players and
+//! ffmpeg read directly: it carries the frame size, and the frame rate given
+//! with --fps (default 30).
+//!
+//! Usage: vdec [--device /dev/dri/renderD128] [--no-sandbox] [--y4m] [--fps N[/D]] < in > out
 
 use i915_vdec::av1;
 use i915_vdec::av1dec::Av1Decoder;
@@ -31,11 +35,23 @@ fn fill(input: &mut impl Read, buf: &mut Vec<u8>, want: usize) -> Res<bool> {
 fn run() -> Res<()> {
     let mut device = String::from("/dev/dri/renderD128");
     let mut sandboxed = true;
+    let mut y4m = false;
+    let mut fps = String::from("30:1");
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--device" => device = args.next().ok_or("--device needs a path")?,
             "--no-sandbox" => sandboxed = false,
+            "--y4m" => y4m = true,
+            "--fps" => {
+                let value = args.next().ok_or("--fps needs a rate such as 25 or 30000/1001")?;
+                let (n, d) = value.split_once('/').unwrap_or((&value, "1"));
+                let valid = |s: &str| s.parse::<u32>().is_ok_and(|v| v > 0);
+                if !valid(n) || !valid(d) {
+                    return Err("--fps needs a rate such as 25 or 30000/1001".into());
+                }
+                fps = format!("{n}:{d}");
+            }
             _ => return Err(format!("unknown argument {arg}").into()),
         }
     }
@@ -53,7 +69,18 @@ fn run() -> Res<()> {
     let (mut count, mut size) = (0usize, (0, 0));
     let mut write = |frames: Vec<Frame>| -> Res<()> {
         for f in frames {
-            out.write_all(&f.nv12)?;
+            if y4m {
+                if count == 0 {
+                    let colour = if f.bit_depth > 8 { format!("420p{}", f.bit_depth) } else { "420jpeg".into() };
+                    writeln!(out, "YUV4MPEG2 W{} H{} F{fps} Ip A1:1 C{colour}", f.width, f.height)?;
+                } else if size != (f.width, f.height) {
+                    return Err("frame size changed, which a Y4M stream cannot express".into());
+                }
+                out.write_all(b"FRAME\n")?;
+                out.write_all(&f.to_planar())?;
+            } else {
+                out.write_all(&f.nv12)?;
+            }
             count += 1;
             size = (f.width, f.height);
         }
