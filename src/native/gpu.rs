@@ -47,11 +47,11 @@ const GFX_FLSH_CNTL: usize = 0x101008;
 /// Where the global GTT's entries sit in BAR 0, and where in the global
 /// address space we put our three objects (far from anything firmware set up).
 const GGTT_PTES: usize = 8 << 20;
-const GGTT_BASE: u64 = 0x8000_0000;
+pub const GGTT_BASE: u64 = 0x8000_0000;
 
 /// GPU virtual address of the arena's first byte. The arena is mapped
 /// linearly from here, page by page, as buffers are allocated.
-const VA_BASE: u64 = 1 << 32;
+pub const VA_BASE: u64 = 1 << 32;
 
 const CONTEXT_PAGES: usize = 8;
 const RING_PAGES: usize = 4;
@@ -106,6 +106,12 @@ pub struct Gpu {
     pml4: usize,
     /// Leaf page tables, one per 2 MiB of arena, consecutive.
     tables: usize,
+    /// First arena offset available to buffers; everything below is ours.
+    data_start: usize,
+    /// Where the scratch chain and upper page-table levels begin.
+    scratch_tables: usize,
+    /// A copy of the upper page-table levels as built, to check against.
+    upper_tables: Vec<u8>,
     /// Free extents of the arena as (offset, length), sorted by offset.
     free: Vec<(usize, usize)>,
     hwsp_ggtt: u32,
@@ -182,6 +188,9 @@ impl Gpu {
             scratch,
             pml4,
             tables,
+            data_start,
+            scratch_tables: 0,
+            upper_tables: Vec::new(),
             free: vec![(data_start, len - data_start)],
             hwsp_ggtt: GGTT_BASE as u32,
             context_ggtt: GGTT_BASE as u32 + PAGE as u32,
@@ -189,6 +198,11 @@ impl Gpu {
             seqno: 0,
             fresh_context: true,
         };
+        // The scratch chain, top level and directories never change after this.
+        let mut upper = vec![0u8; tables - scratch_pt];
+        gpu.arena.read(scratch_pt, &mut upper)?;
+        gpu.upper_tables = upper;
+        gpu.scratch_tables = scratch_pt;
         gpu.start()?;
         Ok(gpu)
     }
@@ -299,6 +313,45 @@ impl Gpu {
             // The engine would not reset on its own: reset the whole GT.
             Err(_) => self.start(),
         }
+    }
+
+    /// Verifies that nothing the GPU must not touch has changed: the page
+    /// tables say exactly "live buffers, else scratch", the engine still
+    /// points at our status page, and the completion marker is the one we
+    /// last asked for. Meant for tests that attack the isolation.
+    pub fn self_check(&self) -> io::Result<()> {
+        let bad = |what: &str| Err(io::Error::other(format!("GPU self-check failed: {what}")));
+        let mut upper = vec![0u8; self.upper_tables.len()];
+        self.arena.read(self.scratch_tables, &mut upper)?;
+        if upper != self.upper_tables {
+            return bad("upper page tables were modified");
+        }
+        let scratch = self.arena.phys(self.scratch)? | PTE_PRESENT_RW | PTE_CACHED;
+        let mut free = self.free.iter().peekable();
+        for page in 0..self.arena.len() / PAGE {
+            let offset = page * PAGE;
+            while free.peek().is_some_and(|&&(o, l)| o + l <= offset) {
+                free.next();
+            }
+            let is_free = free.peek().is_some_and(|&&(o, _)| o <= offset);
+            let live = offset >= self.data_start && !is_free;
+            let expected = if live { self.arena.phys(offset)? | PTE_PRESENT_RW | PTE_CACHED } else { scratch };
+            let mut entry = [0u8; 8];
+            self.arena.read(self.tables + page * 8, &mut entry)?;
+            if u64::from_le_bytes(entry) != expected {
+                return bad("a page table entry is not what we wrote");
+            }
+        }
+        if self.mmio.read32(RING_HWS_PGA) != self.hwsp_ggtt {
+            return bad("the engine's status page address changed");
+        }
+        if self.mmio.read32(PAT_INDEX + 16) != 3 {
+            return bad("the page attribute table changed");
+        }
+        if self.arena.read_u32(self.hwsp + HWSP_SEQNO * 4)? != self.seqno {
+            return bad("the completion marker was overwritten");
+        }
+        Ok(())
     }
 
     pub fn arena_len(&self) -> usize {

@@ -125,6 +125,15 @@ impl Device {
         }
     }
 
+    /// Native driver only: checks that the GPU has not altered anything
+    /// outside the buffers it was given. See [`Gpu::self_check`].
+    pub fn native_self_check(&self) -> io::Result<()> {
+        match &self.0.backend {
+            Backend::Native(gpu) => gpu.borrow().self_check(),
+            Backend::I915 { .. } => Err(io::Error::new(io::ErrorKind::Unsupported, "not the native driver")),
+        }
+    }
+
     /// Stops recycling released buffers. Called when the GPU failed to finish a
     /// batch, since it may then still be using buffers we think are idle.
     pub fn stop_reuse(&self) {

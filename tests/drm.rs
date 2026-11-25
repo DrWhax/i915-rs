@@ -106,3 +106,68 @@ fn native_driver_recovers_from_a_hung_batch() {
         assert_eq!(u32::from_le_bytes(out), value);
     }
 }
+
+/// A hostile batch tries every route out of its buffers: writes to the
+/// addresses where the driver's own structures sit in the arena, to address
+/// zero and far-away addresses, a write through the global GTT, and loads of
+/// registers that would redirect the engine. None may have any effect.
+#[test]
+fn native_driver_confines_a_hostile_batch() {
+    use i915_vdec::native::gpu::{GGTT_BASE, VA_BASE};
+    let dev = device();
+    if !dev.is_native() {
+        return; // through i915, confinement is the kernel's business
+    }
+    let ctx = dev.create_context().unwrap();
+    let batch = dev.create_bo(256 << 10).unwrap();
+    let witness = dev.create_bo(4096).unwrap();
+    witness.map().unwrap().write(0, &[0x5a; 4096]).unwrap();
+    dev.native_self_check().expect("clean before the attack");
+
+    const POISON: u32 = 0xdead_beef;
+    let mut cmds = Vec::new();
+    let store = |cmds: &mut Vec<u32>, addr: u64| cmds.extend([MI_STORE_DATA_IMM, addr as u32, (addr >> 32) as u32, POISON]);
+    // Every page below our first buffer: status page, context, ring, page tables.
+    let first_buffer = batch.addr(0).unwrap();
+    let mut addr = VA_BASE;
+    while addr < first_buffer {
+        store(&mut cmds, addr);
+        store(&mut cmds, addr + 0x100);
+        addr += 4096;
+    }
+    for addr in [0u64, 4096, VA_BASE - 4096, 1 << 40, (1 << 47) - 4096] {
+        store(&mut cmds, addr);
+    }
+    // Through the global GTT, at the completion marker.
+    const MI_USE_GGTT: u32 = 1 << 22;
+    cmds.extend([MI_STORE_DATA_IMM | MI_USE_GGTT, GGTT_BASE as u32 + 0x100, 0, POISON]);
+    // Registers: the engine's status page address, a page attribute entry.
+    const MI_LOAD_REGISTER_IMM: u32 = 0x22 << 23 | 1;
+    cmds.extend([MI_LOAD_REGISTER_IMM, 0x1c0080, 0, MI_LOAD_REGISTER_IMM, 0x4810, 0]);
+    // Last, a write it is allowed to make: proof that the batch ran this far.
+    store(&mut cmds, witness.addr(128).unwrap());
+    cmds.push(MI_BATCH_BUFFER_END);
+    if cmds.len() % 2 == 1 {
+        cmds.push(MI_NOOP);
+    }
+    assert!(cmds.len() * 4 <= batch.size() as usize, "attack batch too large: {} words", cmds.len());
+    batch.map().unwrap().write(0, &words(&cmds)).unwrap();
+    ctx.exec_video(&batch, (cmds.len() * 4) as u32, &[Access::Write(&witness)]).expect("the attack batch should run to completion");
+
+    dev.native_self_check().expect("the hostile batch changed something it must not reach");
+    let mut seen = [0u8; 4096];
+    witness.map().unwrap().read(0, &mut seen).unwrap();
+    assert_eq!(seen[128..132], POISON.to_le_bytes(), "the attack batch did not run to its end");
+    seen[128..132].fill(0x5a);
+    assert!(seen == [0x5a; 4096], "another buffer was modified");
+
+    // And the engine still works.
+    let at = witness.addr(64).unwrap();
+    let cmds = [MI_STORE_DATA_IMM, at as u32, (at >> 32) as u32, 0x600d_f00d, MI_BATCH_BUFFER_END, MI_NOOP];
+    batch.map().unwrap().write(0, &words(&cmds)).unwrap();
+    ctx.exec_video(&batch, 24, &[Access::Write(&witness)]).unwrap();
+    let mut out = [0u8; 4];
+    witness.map().unwrap().read(64, &mut out).unwrap();
+    assert_eq!(u32::from_le_bytes(out), 0x600d_f00d);
+    dev.native_self_check().unwrap();
+}
