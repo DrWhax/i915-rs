@@ -61,6 +61,9 @@ fn run() -> Res<()> {
     let mut h264 = Decoder::new(dev.clone())?;
     let mut av1dec = Av1Decoder::new(dev.clone())?;
     if sandboxed {
+        if sandbox::drop_privileges()? && std::env::var_os("VDEC_DEBUG").is_some() {
+            eprintln!("dropped root, now running as an unprivileged user");
+        }
         sandbox::enter(&dev)?;
     }
 

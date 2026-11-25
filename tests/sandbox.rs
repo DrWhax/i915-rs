@@ -9,6 +9,7 @@ const CAPTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/captures");
 fn decode_sandboxed(clip: &str, reference: &str) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_vdec"))
         .args(["--device", &i915_vdec::test_device()])
+        .env("VDEC_DEBUG", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -20,6 +21,10 @@ fn decode_sandboxed(clip: &str, reference: &str) {
     let out = child.wait_with_output().unwrap();
     writer.join().unwrap().unwrap();
     assert!(out.status.success(), "vdec failed: {:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
+    // Started as root (as the native driver must be), it has to give root up.
+    if i915_vdec::test_device().starts_with("/sys/") {
+        assert!(String::from_utf8_lossy(&out.stderr).contains("dropped root"), "vdec kept root privileges");
+    }
     assert!(out.stdout == std::fs::read(format!("{CAPTURES}/{reference}")).unwrap(), "output differs from software decode");
 }
 

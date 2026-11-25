@@ -16,6 +16,13 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+/// Gives up root, if the process has it (the native driver needs root only to
+/// take hold of the GPU). Call after the device is open; returns whether
+/// privileges were dropped.
+pub fn drop_privileges() -> io::Result<bool> {
+    crate::sys::drop_root()
+}
+
 /// Confines the calling process (which must be single-threaded). Afterwards it
 /// can read fd 0, write fds 1 and 2, use `dev`'s render node through the
 /// driver's own ioctls, manage memory, and exit. Anything else kills it.

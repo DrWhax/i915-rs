@@ -275,3 +275,28 @@ impl Drop for Mapping {
         unsafe { libc::munmap(self.ptr.cast(), self.len) };
     }
 }
+
+/// If running as root, switches for good to the unprivileged user and group
+/// `nobody` (65534) with no supplementary groups. Returns whether it did.
+/// Open files and mappings stay usable.
+pub fn drop_root() -> io::Result<bool> {
+    const NOBODY: libc::uid_t = 65534;
+    // SAFETY: plain system calls with value arguments; the null pointer is
+    // paired with a count of zero.
+    unsafe {
+        if libc::geteuid() != 0 {
+            return Ok(false);
+        }
+        if libc::setgroups(0, std::ptr::null()) != 0
+            || libc::setresgid(NOBODY, NOBODY, NOBODY) != 0
+            || libc::setresuid(NOBODY, NOBODY, NOBODY) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // Must not be able to get root back.
+        if libc::setuid(0) == 0 || libc::geteuid() == 0 {
+            return Err(io::Error::other("still root after dropping privileges"));
+        }
+    }
+    Ok(true)
+}
