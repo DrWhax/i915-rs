@@ -97,13 +97,23 @@ pub fn build_picture<'a>(
     if refs.len() > 16 {
         return Err(Error::Invalid("more than 16 reference frames"));
     }
+    // The surface state below describes the target and every reference with
+    // one geometry, and the engine writes 64 bytes of motion vectors per
+    // macroblock (rows in pairs): no buffer may be smaller than that implies.
+    let dmv_size = (sps.width_mbs * sps.height_mbs().next_multiple_of(2) * 64) as u64;
+    let pictures = std::iter::once(bufs.dest).chain(refs.iter().map(|r| r.surface));
+    let vectors = [bufs.dmv_current, bufs.dmv_unused].into_iter().chain(refs.iter().map(|r| r.dmv));
+    if pictures.into_iter().any(|p| p.size() < layout.size()) || vectors.into_iter().any(|v| v.size() < dmv_size) {
+        return Err(Error::Invalid("a buffer is too small for this picture"));
+    }
     // The engine hangs waiting for macroblocks no slice delivers, so a
     // picture that does not begin at macroblock 0 cannot be submitted.
     if first.first_mb != 0 {
         return Err(Error::Invalid("picture does not start at its first macroblock"));
     }
     if slices.windows(2).any(|w| w[1].header.first_mb <= w[0].header.first_mb) {
-        return Err(Error::Unsupported("arbitrary slice order"));
+        // Also what a duplicated or damaged slice looks like: drop the picture.
+        return Err(Error::Invalid("slices out of order"));
     }
     let bitstream_len = slices.iter().map(|s| s.offset as u64 + s.len as u64).max().unwrap_or(0);
 

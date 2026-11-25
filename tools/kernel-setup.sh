@@ -7,8 +7,16 @@
 #        kernel-setup.sh PCI_ADDRESS --node     print the render node of the device
 set -eu
 dev=$1; what=${2:-bind}
+case $dev in
+  [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) ;;
+  *) echo "not a PCI address (expected the form 0000:01:00.0): $dev" >&2; exit 1 ;;
+esac
 sys=/sys/bus/pci/devices/$dev
 [ -d "$sys" ] || { echo "no such PCI device: $dev" >&2; exit 1; }
+# Only ever an Intel display device: rebinding anything else by mistake
+# (a disk controller, a network card) would be a bad day.
+[ "$(cat "$sys/vendor")" = 0x8086 ] || { echo "not an Intel device: $dev" >&2; exit 1; }
+case $(cat "$sys/class") in 0x03*) ;; *) echo "not a display device: $dev" >&2; exit 1 ;; esac
 unbind() { [ ! -e "$sys/driver" ] || echo "$dev" > "$sys/driver/unbind"; }
 node() { for n in "$sys"/drm/renderD*; do [ -e "$n" ] && echo "/dev/dri/$(basename "$n")" && return; done; return 1; }
 case $what in

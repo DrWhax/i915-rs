@@ -53,7 +53,45 @@ fn av1_by_temporal_unit() {
             for f in decoder.push(unit).unwrap() {
                 out.extend_from_slice(&f.nv12);
             }
+            while decoder.has_backlog() {
+                for f in decoder.push(&[]).unwrap() {
+                    out.extend_from_slice(&f.nv12);
+                }
+            }
         }
         assert!(out == reference, "{clip} differs from software decode");
     }
+}
+
+/// However much input arrives at once, `push` hands out a few pictures at a
+/// time and keeps the rest of the input for later calls: output cannot pile
+/// up in memory behind a small, hostile input.
+#[test]
+fn push_hands_out_a_few_pictures_at_a_time() {
+    let stream = fs::read(format!("{CAPTURES}/p5/p5.h264")).unwrap();
+    let reference = fs::read(format!("{CAPTURES}/p5/p5.sw.yuv")).unwrap();
+    // The same pictures many times over, as one piece of input.
+    let repeated = stream.repeat(8);
+    let mut decoder = Decoder::new(device()).unwrap();
+    let mut out = Vec::new();
+    let mut calls = 0;
+    let mut most = 0;
+    let mut pending = decoder.push(&repeated).unwrap();
+    loop {
+        most = most.max(pending.len());
+        calls += 1;
+        for f in pending {
+            out.extend_from_slice(&f.nv12);
+        }
+        if !decoder.has_backlog() {
+            break;
+        }
+        pending = decoder.push(&[]).unwrap();
+    }
+    for f in decoder.flush().unwrap() {
+        out.extend_from_slice(&f.nv12);
+    }
+    assert!(most <= 24, "{most} pictures came out of a single call");
+    assert!(calls > 2, "all the input was decoded in one go");
+    assert!(out == reference.repeat(8), "output differs from software decode");
 }

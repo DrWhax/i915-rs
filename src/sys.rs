@@ -405,10 +405,38 @@ pub fn drop_root() -> io::Result<bool> {
         {
             return Err(io::Error::last_os_error());
         }
-        // Must not be able to get root back.
+        // Must not be able to get root back, and must hold no id but the new one.
         if libc::setuid(0) == 0 || libc::geteuid() == 0 {
             return Err(io::Error::other("still root after dropping privileges"));
         }
+        let (mut real, mut effective, mut saved) = (0, 0, 0);
+        let (mut real_group, mut effective_group, mut saved_group) = (0, 0, 0);
+        // SAFETY (for the two calls): each pointer is to a live local of the type asked for.
+        if libc::getresuid(&mut real, &mut effective, &mut saved) != 0
+            || libc::getresgid(&mut real_group, &mut effective_group, &mut saved_group) != 0
+            || [real, effective, saved, real_group, effective_group, saved_group] != [NOBODY; 6]
+        {
+            return Err(io::Error::other("privileges were not dropped completely"));
+        }
     }
     Ok(true)
+}
+
+/// True if the effective user is root.
+pub fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Closes every descriptor other than standard input, output and error.
+/// Call first thing: a descriptor inherited from whoever started us has no
+/// business inside a sandbox, where it could still be mapped or closed.
+pub fn close_inherited_descriptors() -> io::Result<()> {
+    // SAFETY: takes plain values; closing descriptors this process has not
+    // opened itself cannot invalidate anything Rust code relies on, as long
+    // as it happens before anything else is opened.
+    if unsafe { libc::close_range(3, libc::c_uint::MAX, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }

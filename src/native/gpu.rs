@@ -553,6 +553,16 @@ impl Gpu {
         Ok(())
     }
 
+    /// Makes the whole arena reachable for the GPU now, so that no further
+    /// IOMMU mapping (and the memory-pinning allowance it needs) is required.
+    pub fn map_whole_arena(&mut self) -> io::Result<()> {
+        if let Some(vfio) = self.vfio.as_ref().filter(|_| self.reachable < self.arena.len()) {
+            vfio.map(&self.arena, self.reachable, self.arena.len() - self.reachable)?;
+            self.reachable = self.arena.len();
+        }
+        Ok(())
+    }
+
     /// The one ioctl the driver still issues once running, and the descriptor
     /// it goes to: making more of the arena reachable through the IOMMU.
     /// None when the device is mapped directly.

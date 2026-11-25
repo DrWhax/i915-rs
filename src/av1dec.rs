@@ -16,6 +16,8 @@ use crate::mfx;
 use crate::surface::Nv12Layout;
 use std::rc::Rc;
 
+/// Frames ready for collection at which `push` pauses decoding.
+const MAX_READY: usize = 4;
 const TIMEOUT_NS: i64 = 5_000_000_000;
 const CDF_SIZE: u64 = 16384;
 /// Upper bound on the tile data of one frame.
@@ -96,6 +98,11 @@ pub struct Av1Decoder {
     output_layer: bool,
     dropped: usize,
     output: Vec<Frame>,
+    /// OBUs fed but not yet decoded, and how far into them we are. Decoding
+    /// pauses when enough frames are waiting to be collected, so that a
+    /// small input cannot pile up output without bound.
+    backlog: Vec<u8>,
+    backlog_at: usize,
     trace: Option<Vec<Trace>>,
 }
 
@@ -190,6 +197,8 @@ impl Av1Decoder {
             output_layer: true,
             dropped: 0,
             output: Vec::new(),
+            backlog: Vec::new(),
+            backlog_at: 0,
             trace: None,
         })
     }
@@ -204,11 +213,16 @@ impl Av1Decoder {
         self.trace.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
-    /// Decodes a complete stream (IVF or bare OBUs) and returns the shown frames in order.
+    /// Decodes a complete stream (IVF or bare OBUs) and returns the shown
+    /// frames in order. Everything is held in memory at once: for streams of
+    /// unknown size use [`Av1Decoder::push`].
     pub fn decode(&mut self, file: &[u8]) -> Result<Vec<Frame>> {
         let mut frames = Vec::new();
         for chunk in av1::chunks(file)? {
             frames.extend(self.push(chunk)?);
+            while self.has_backlog() {
+                frames.extend(self.push(&[])?);
+            }
         }
         if self.header.take().is_some() {
             self.dropped += 1; // the stream ended inside a frame
@@ -216,17 +230,48 @@ impl Av1Decoder {
         Ok(frames)
     }
 
-    /// Feeds whole OBUs (for instance one temporal unit) and returns the
-    /// frames they show. AV1 needs no output reordering.
+    /// Feeds whole OBUs (for instance one temporal unit) and returns frames
+    /// they show, a few at a time: while [`Av1Decoder::has_backlog`] says so,
+    /// call again (with no data) to get the rest before feeding more. AV1
+    /// needs no output reordering.
     ///
     /// A frame the stream does not let us decode (damaged, or referring to
     /// frames we never saw, as after joining midway) is dropped and counted;
     /// only failures of the device or unsupported features are errors.
     pub fn push(&mut self, obus: &[u8]) -> Result<Vec<Frame>> {
-        for obu in av1::obus(obus) {
-            let result = match obu {
-                Ok(obu) => self.obu(obu),
-                Err(e) => Err(e),
+        if !obus.is_empty() {
+            // A caller that feeds more without collecting gets everything at once.
+            self.work_off_backlog(usize::MAX)?;
+            self.backlog = obus.to_vec();
+            self.backlog_at = 0;
+        }
+        self.work_off_backlog(MAX_READY)?;
+        Ok(std::mem::take(&mut self.output))
+    }
+
+    /// True while OBUs of the last chunk are waiting to be decoded because
+    /// enough frames were ready: call `push(&[])` to continue.
+    pub fn has_backlog(&self) -> bool {
+        self.backlog_at < self.backlog.len()
+    }
+
+    /// Decodes OBUs from the backlog until `limit` frames are ready.
+    fn work_off_backlog(&mut self, limit: usize) -> Result<()> {
+        let backlog = std::mem::take(&mut self.backlog);
+        let mut at = self.backlog_at;
+        let mut outcome = Ok(());
+        while at < backlog.len() && self.output.len() < limit {
+            let result = match av1::obus(&backlog[at..]).next() {
+                Some(Ok(obu)) => {
+                    // The payload is a slice of `backlog`: its end is how far we have come.
+                    at = obu.payload.as_ptr() as usize + obu.payload.len() - backlog.as_ptr() as usize;
+                    self.obu(obu)
+                }
+                Some(Err(e)) => Err(e),
+                None => {
+                    at = backlog.len();
+                    break;
+                }
             };
             match result {
                 Err(Error::Invalid(_) | Error::Truncated) => {
@@ -235,12 +280,22 @@ impl Av1Decoder {
                     self.dropped += 1;
                     self.header = None;
                     self.tiles.clear();
-                    break;
+                    at = backlog.len();
                 }
-                other => other?,
+                Err(e) => {
+                    outcome = Err(e);
+                    at = backlog.len();
+                }
+                Ok(()) => {}
             }
         }
-        Ok(std::mem::take(&mut self.output))
+        if at < backlog.len() {
+            self.backlog = backlog;
+            self.backlog_at = at;
+        } else {
+            self.backlog_at = 0;
+        }
+        outcome
     }
 
     /// How many frames or chunks were skipped as undecodable so far.
@@ -267,6 +322,17 @@ impl Av1Decoder {
                 if let Some(why) = unsupported(&seq) {
                     return Err(Error::Unsupported(why));
                 }
+                if self.seq.as_ref().is_some_and(|current| *current != seq) {
+                    // A new coded video sequence. A frame header waiting for
+                    // its tiles was parsed under the old one, and so were the
+                    // references: nothing of either may be used any more.
+                    if self.header.take().is_some() {
+                        self.dropped += 1;
+                    }
+                    self.tiles.clear();
+                    self.ref_info = Default::default();
+                    self.slots = Default::default();
+                }
                 self.seq = Some(seq);
             }
             av1::OBU_FRAME_HEADER | av1::OBU_REDUNDANT_FRAME_HEADER | av1::OBU_FRAME => {
@@ -288,6 +354,14 @@ impl Av1Decoder {
                 }
             }
             av1::OBU_TILE_GROUP => self.tile_group(obu.payload, 0)?,
+            av1::OBU_TEMPORAL_DELIMITER => {
+                // A frame cannot span temporal units: one still waiting for
+                // tiles is lost, and must not swallow the next frame's header.
+                if self.header.take().is_some() {
+                    self.dropped += 1;
+                }
+                self.tiles.clear();
+            }
             _ => {}
         }
         Ok(())

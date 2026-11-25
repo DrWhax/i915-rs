@@ -16,6 +16,17 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+/// Closes descriptors inherited from the parent process, other than the
+/// three standard ones. Call before opening anything.
+pub fn close_inherited_descriptors() -> io::Result<()> {
+    crate::sys::close_inherited_descriptors()
+}
+
+/// True if the process runs with root's user id.
+pub fn running_as_root() -> bool {
+    crate::sys::is_root()
+}
+
 /// Gives up root, if the process has it (the native driver needs root only to
 /// take hold of the GPU). Call after the device is open; returns whether
 /// privileges were dropped.
@@ -76,24 +87,53 @@ pub fn enter(dev: &Device) -> io::Result<()> {
     }
     // Rust's standard library checks a descriptor is open before closing it.
     rules.insert(libc::SYS_fcntl, vec![rule(vec![eq(1, libc::F_GETFD as u64).map_err(other)?])?]);
-    // Memory: never executable.
-    let no_exec = || -> io::Result<Vec<SeccompRule>> {
-        Ok(vec![rule(vec![Cond::new(2, Dword, SeccompCmpOp::MaskedEq(libc::PROT_EXEC as u64), 0).map_err(other)?])?])
-    };
-    rules.insert(libc::SYS_mmap, no_exec()?);
+    // Memory: never executable. New mappings are either anonymous memory for
+    // the allocator (not locked, not pre-faulted, no huge pages: nothing
+    // that pins memory), or buffers of the DRM device.
+    let masked = |arg: u8, mask: u64, value: u64| Cond::new(arg, Dword, SeccompCmpOp::MaskedEq(mask), value).map_err(other);
+    let no_exec = || masked(2, libc::PROT_EXEC as u64, 0);
+    let pinning = (libc::MAP_LOCKED | libc::MAP_POPULATE | libc::MAP_HUGETLB) as u64;
+    let anonymous = libc::MAP_ANONYMOUS as u64;
+    let mut mmap = vec![rule(vec![no_exec()?, masked(3, anonymous | pinning, anonymous)?])?];
+    if let Some(buffers_fd) = dev.sandbox_mmap_fd() {
+        mmap.push(rule(vec![no_exec()?, eq(4, buffers_fd as u64).map_err(other)?, masked(3, pinning, 0)?])?);
+    }
+    rules.insert(libc::SYS_mmap, mmap);
+    // The allocator returns memory with these two; the other advice values
+    // reach into kernel machinery a decoder has no business with.
+    rules.insert(
+        libc::SYS_madvise,
+        [libc::MADV_DONTNEED, libc::MADV_FREE]
+            .into_iter()
+            .map(|advice| rule(vec![eq(2, advice as u64).map_err(other)?]))
+            .collect::<io::Result<_>>()?,
+    );
+    // Plain waiting and waking only (the standard library's locks), whatever
+    // the private and clock flags.
+    let futex_flags = (libc::FUTEX_PRIVATE_FLAG | libc::FUTEX_CLOCK_REALTIME) as u32;
+    rules.insert(
+        libc::SYS_futex,
+        [libc::FUTEX_WAIT, libc::FUTEX_WAKE, libc::FUTEX_WAIT_BITSET, libc::FUTEX_WAKE_BITSET]
+            .into_iter()
+            .map(|op| rule(vec![masked(1, !futex_flags as u64, op as u64)?]))
+            .collect::<io::Result<_>>()?,
+    );
     for call in [
         libc::SYS_munmap,
         libc::SYS_mremap,
         libc::SYS_brk,
-        libc::SYS_madvise,
         libc::SYS_close,
-        libc::SYS_futex,
         libc::SYS_exit,
         libc::SYS_exit_group,
         libc::SYS_rt_sigreturn,
         libc::SYS_sigaltstack,
-        // Polling the GPU for completion (the native driver has no interrupts).
+        // Polling the GPU for completion, and telling the time: usually
+        // answered without a system call, but not with every clock source.
         libc::SYS_clock_nanosleep,
+        libc::SYS_nanosleep,
+        libc::SYS_clock_gettime,
+        // Hash map seeds.
+        libc::SYS_getrandom,
         // abort() after a panic or allocation failure.
         libc::SYS_rt_sigprocmask,
         libc::SYS_getpid,

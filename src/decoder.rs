@@ -15,6 +15,9 @@ use std::rc::Rc;
 const TIMEOUT_NS: i64 = 5_000_000_000;
 /// Upper bound on the slice data of one picture.
 const MAX_PICTURE_BYTES: usize = 64 << 20;
+/// Pictures ready for collection at which `push` pauses decoding.
+const MAX_READY: usize = 4;
+const MAX_PPS_BYTES: usize = 64 << 10;
 
 /// A decoded picture: `width` x `height` luma samples followed by interleaved
 /// chroma (NV12), half the size each way, rounded up. With `bit_depth` above
@@ -105,8 +108,14 @@ pub struct Decoder {
     reorder_depth: usize,
     /// Frames whose turn has come.
     ready: Vec<Frame>,
-    /// Input not yet split into complete NAL units.
+    /// Input not yet split into complete NAL units: at most one start code,
+    /// at its very beginning.
     buffer: Vec<u8>,
+    /// Complete NAL units not yet decoded, and how far into them we are.
+    /// Decoding pauses when enough pictures are waiting to be collected, so
+    /// that a small input cannot pile up output without bound.
+    backlog: Vec<u8>,
+    backlog_at: usize,
     /// A recovery point SEI seen since the last picture: its frame count.
     recovery_sei: Option<u32>,
     /// While recovering: the frame_num at which output becomes correct.
@@ -140,6 +149,8 @@ impl Decoder {
             reorder_depth: 16,
             ready: Vec::new(),
             buffer: Vec::new(),
+            backlog: Vec::new(),
+            backlog_at: 0,
             recovery_sei: None,
             awaiting_frame_num: None,
             output_from: None,
@@ -159,7 +170,9 @@ impl Decoder {
         self.trace.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
-    /// Decodes a complete Annex B stream and returns its pictures in output order.
+    /// Decodes a complete Annex B stream and returns its pictures in output
+    /// order. Everything is held in memory at once: for streams of unknown
+    /// size use [`Decoder::push`].
     pub fn decode(&mut self, stream: &[u8]) -> Result<Vec<Frame>> {
         let mut frames = self.push(stream)?;
         frames.extend(self.flush()?);
@@ -171,27 +184,65 @@ impl Decoder {
         self.dropped
     }
 
-    /// Feeds the next bytes of an Annex B stream, cut anywhere. Returns the
-    /// pictures that are now certain to be next in output order.
+    /// Feeds the next bytes of an Annex B stream, cut anywhere. Returns
+    /// pictures that are now certain to be next in output order, a few at a
+    /// time: while [`Decoder::has_backlog`] says so, call again (with no
+    /// data) to get the rest before feeding more.
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<Frame>> {
+        // Only the new bytes can hold a start code we have not seen.
+        let from = self.buffer.len().saturating_sub(2);
         self.buffer.extend_from_slice(data);
-        if self.buffer.len() > 2 * MAX_PICTURE_BYTES {
-            return Err(Error::Invalid("NAL unit too large"));
+        if self.buffer.len() > 2 * MAX_PICTURE_BYTES || self.backlog.len() - self.backlog_at > 4 * MAX_PICTURE_BYTES {
+            return Err(Error::Invalid("NAL unit too large, or input fed without collecting the output"));
         }
         // Everything before the last start code is complete NAL units.
-        let Some(last) = self.buffer.windows(3).rposition(|w| w == [0, 0, 1]) else {
-            return Ok(Vec::new());
-        };
-        let rest = self.buffer.split_off(last);
-        let complete = std::mem::replace(&mut self.buffer, rest);
-        for nal in h264::nal_units(&complete) {
-            self.nal(nal)?;
+        if let Some(found) = self.buffer[from..].windows(3).rposition(|w| w == [0, 0, 1]) {
+            let rest = self.buffer.split_off(from + found);
+            let complete = std::mem::replace(&mut self.buffer, rest);
+            self.backlog.drain(..self.backlog_at);
+            self.backlog_at = 0;
+            self.backlog.extend_from_slice(&complete);
         }
+        self.work_off_backlog(MAX_READY)?;
         Ok(std::mem::take(&mut self.ready))
+    }
+
+    /// True while complete NAL units are waiting to be decoded because
+    /// enough pictures were ready: call `push(&[])` to continue.
+    pub fn has_backlog(&self) -> bool {
+        self.backlog_at < self.backlog.len()
+    }
+
+    /// Decodes NAL units from the backlog until `limit` pictures are ready.
+    fn work_off_backlog(&mut self, limit: usize) -> Result<()> {
+        let backlog = std::mem::take(&mut self.backlog);
+        let mut at = self.backlog_at;
+        let mut result = Ok(());
+        while at < backlog.len() && self.ready.len() < limit {
+            let Some(nal) = h264::nal_units(&backlog[at..]).next() else {
+                at = backlog.len();
+                break;
+            };
+            // The unit is a slice of `backlog`: where it ends is how far we have come.
+            let end = nal.as_ptr() as usize + nal.len() - backlog.as_ptr() as usize;
+            result = self.nal(nal);
+            at = end;
+            if result.is_err() {
+                break;
+            }
+        }
+        self.backlog = backlog;
+        self.backlog_at = at;
+        if at >= self.backlog.len() {
+            self.backlog.clear();
+            self.backlog_at = 0;
+        }
+        result
     }
 
     /// Ends the stream: decodes what is buffered and returns all remaining pictures.
     pub fn flush(&mut self) -> Result<Vec<Frame>> {
+        self.work_off_backlog(usize::MAX)?;
         let rest = std::mem::take(&mut self.buffer);
         for nal in h264::nal_units(&rest) {
             self.nal(nal)?;
@@ -236,6 +287,11 @@ impl Decoder {
             }
             h264::NAL_PPS => {
                 self.finish_picture(false)?;
+                // A picture parameter set is a few hundred bytes at most, and
+                // one with scaling lists is kept whole.
+                if nal.len() > MAX_PPS_BYTES {
+                    return Err(Error::Invalid("picture parameter set too large"));
+                }
                 let pps = Pps::parse(&nal[1..])?;
                 let id = pps.id as usize;
                 self.pps[id] = Some(pps);
@@ -399,6 +455,16 @@ impl Decoder {
                 // Its predictions need some reference; any picture will do
                 // until the refresh has replaced everything.
                 let stand_in = Stored { surface: self.acquire_surface(layout, dmv_size)?, id: self.fresh_id(), referenced_ids: Vec::new() };
+                // It is never decoded into but can be predicted from, and so
+                // reach the output: it must not show what a recycled buffer held.
+                {
+                    let blank = vec![0u8; 1 << 20];
+                    let mut map = stand_in.surface.picture.map()?;
+                    let size = stand_in.surface.picture.size() as usize;
+                    for at in (0..size).step_by(blank.len()) {
+                        map.write(at, &blank[..blank.len().min(size - at)])?;
+                    }
+                }
                 self.dpb.insert_stand_in((first.frame_num + max_frame_num - 1) % max_frame_num, stand_in);
             }
             self.awaiting_frame_num = Some((first.frame_num + count) % max_frame_num);
@@ -406,6 +472,16 @@ impl Decoder {
         if self.awaiting_frame_num == Some(first.frame_num) {
             self.awaiting_frame_num = None;
             recovers_here = true;
+        }
+        // Every surface the hardware is about to be pointed at must have the
+        // geometry it is told: the size can change only at an IDR picture,
+        // and never between the two fields of a frame.
+        if self.pair.as_ref().is_some_and(|p| p.surface.layout != layout) {
+            self.flush_pair()?;
+        }
+        let stale = |stored: &Stored| stored.surface.layout != layout || stored.surface.dmv.size() < dmv_size;
+        if !first.idr && self.dpb.refs().iter().filter_map(|r| r.data.as_ref()).any(stale) {
+            return Err(Error::Invalid("picture size changed without an IDR picture"));
         }
         let current = self.dpb.begin_picture(&sps, first)?;
         if first.idr && !current.second_field {
@@ -425,7 +501,8 @@ impl Decoder {
         }
 
         let (target, id) = match (&self.pair, current.second_field) {
-            (Some(p), true) => (p.surface.clone(), p.id),
+            (Some(p), true) if p.surface.layout == layout => (p.surface.clone(), p.id),
+            (Some(_), true) => return Err(Error::Invalid("second field of another size than the first")),
             (None, true) => return Err(Error::Invalid("second field without a first")),
             (_, false) => (self.acquire_surface(layout, dmv_size)?, self.fresh_id()),
         };

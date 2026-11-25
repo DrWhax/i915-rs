@@ -163,7 +163,8 @@ impl SliceHeader {
             }
         }
         if pps.redundant_pic_cnt_present && r.ue_max(127, "redundant_pic_cnt")? != 0 {
-            return Err(Error::Unsupported("redundant pictures"));
+            // A redundant copy of a slice we already have: skipped.
+            return Err(Error::Invalid("redundant slice"));
         }
 
         let direct_spatial_mv_pred = slice_type == SliceType::B && r.flag()?;

@@ -56,11 +56,17 @@ fn run() -> Res<()> {
         }
     }
 
+    if sandboxed {
+        sandbox::close_inherited_descriptors()?;
+    }
     // Everything that needs the filesystem happens before the first input byte is read.
     let dev = Device::open(&device)?;
     let mut h264 = Decoder::new(dev.clone())?;
     let mut av1dec = Av1Decoder::new(dev.clone())?;
     if sandboxed {
+        if sandbox::running_as_root() {
+            dev.prepare_to_drop_privileges()?;
+        }
         if sandbox::drop_privileges()? && std::env::var_os("VDEC_DEBUG").is_some() {
             eprintln!("dropped root, now running as an unprivileged user");
         }
@@ -96,6 +102,9 @@ fn run() -> Res<()> {
     if format == Format::H264 {
         loop {
             write(h264.push(&buf)?)?;
+            while h264.has_backlog() {
+                write(h264.push(&[])?)?;
+            }
             buf.clear();
             if !fill(&mut input, &mut buf, 1)? {
                 break;
@@ -121,6 +130,9 @@ fn run() -> Res<()> {
                 return Err("truncated IVF frame".into());
             }
             write(av1dec.push(&buf[12..12 + len])?)?;
+            while av1dec.has_backlog() {
+                write(av1dec.push(&[])?)?;
+            }
             buf.drain(..12 + len);
         }
     } else {
@@ -128,6 +140,9 @@ fn run() -> Res<()> {
         loop {
             let whole = av1::complete_prefix(&buf);
             write(av1dec.push(&buf[..whole])?)?;
+            while av1dec.has_backlog() {
+                write(av1dec.push(&[])?)?;
+            }
             buf.drain(..whole);
             if buf.len() > 256 << 20 {
                 return Err("OBU too large".into());

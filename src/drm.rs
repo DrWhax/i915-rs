@@ -133,6 +133,27 @@ impl Device {
         }
     }
 
+    /// The descriptor buffers are mapped from after start-up, for building a
+    /// sandbox policy: the DRM device. The native driver maps nothing later.
+    pub fn sandbox_mmap_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        match &self.0.backend {
+            Backend::I915 { file, .. } | Backend::Kernel { file } => Some(file.as_raw_fd()),
+            Backend::Native(_) => None,
+        }
+    }
+
+    /// Does now whatever the driver would later need privileges for. Call
+    /// before giving up root: over VFIO, an unprivileged process may pin only
+    /// little memory, so the whole arena is made reachable for the GPU here
+    /// instead of step by step.
+    pub fn prepare_to_drop_privileges(&self) -> io::Result<()> {
+        match &self.0.backend {
+            Backend::Native(gpu) => gpu.borrow_mut().map_whole_arena(),
+            _ => Ok(()),
+        }
+    }
+
     /// A descriptor the driver sleeps on (with `poll`) and reads while waiting
     /// for the GPU, for building a sandbox policy.
     pub fn sandbox_wait_fd(&self) -> Option<std::os::fd::RawFd> {

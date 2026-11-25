@@ -292,6 +292,18 @@ impl<T: Clone> Dpb<T> {
         // oddly. Like ffmpeg, stand the latest reference in for each missing one.
         let stand_in = if sps.gaps_in_frame_num_allowed { None } else { self.refs.last().and_then(|r| r.data.clone()) };
         let mut frame_num = (self.prev_ref_frame_num + 1) % max;
+        // Each missing frame pushes the oldest out, so only the last
+        // `capacity` of a long gap can still be there afterwards; a stream
+        // must not be able to buy tens of thousands of rounds per picture.
+        let gap = (until + max - frame_num) % max;
+        if gap > capacity as u32 {
+            let skipped = gap - capacity as u32;
+            if frame_num + skipped >= max {
+                self.prev_frame_num_offset += max as i64;
+            }
+            frame_num = (frame_num + skipped) % max;
+            self.prev_frame_num = (frame_num + max - 1) % max;
+        }
         while frame_num != until {
             while self.refs.len() >= capacity && self.remove_oldest_short(frame_num, max) {}
             let uid = self.uid();
