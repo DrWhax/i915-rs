@@ -320,6 +320,28 @@ pub struct Pps {
 }
 
 impl Pps {
+    /// A picture parameter set with every field zero or false and no scaling
+    /// lists of its own, for callers that get the parameters already parsed
+    /// (as a VA-API driver does) and fill in the public fields.
+    pub fn blank() -> Self {
+        Self {
+            id: 0,
+            sps_id: 0,
+            cabac: false,
+            bottom_field_pic_order_present: false,
+            num_ref_idx_default: [1, 1],
+            weighted_pred: false,
+            weighted_bipred_idc: 0,
+            pic_init_qp: 26,
+            chroma_qp_index_offset: [0, 0],
+            deblocking_filter_control_present: false,
+            constrained_intra_pred: false,
+            redundant_pic_cnt_present: false,
+            transform_8x8: false,
+            scaling_at: None,
+        }
+    }
+
     /// Parses a PPS NAL unit payload (after the NAL header byte).
     pub fn parse(payload: &[u8]) -> Result<Self> {
         let mut r = BitReader::new(payload);

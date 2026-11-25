@@ -27,3 +27,6 @@ replay = []
 
 [dev-dependencies]
 libc = "0.2"
+
+[workspace]
+members = ["va"]

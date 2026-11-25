@@ -391,6 +391,7 @@ impl Drop for Mapping {
 /// If running as root, switches for good to the unprivileged user and group
 /// `nobody` (65534) with no supplementary groups. Returns whether it did.
 /// Open files and mappings stay usable.
+#[cfg(feature = "sandbox")]
 pub fn drop_root() -> io::Result<bool> {
     const NOBODY: libc::uid_t = 65534;
     // SAFETY: plain system calls with value arguments; the null pointer is
@@ -423,6 +424,7 @@ pub fn drop_root() -> io::Result<bool> {
 }
 
 /// True if the effective user is root.
+#[cfg(feature = "sandbox")]
 pub fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() == 0 }
@@ -431,6 +433,7 @@ pub fn is_root() -> bool {
 /// Closes every descriptor other than standard input, output and error.
 /// Call first thing: a descriptor inherited from whoever started us has no
 /// business inside a sandbox, where it could still be mapped or closed.
+#[cfg(feature = "sandbox")]
 pub fn close_inherited_descriptors() -> io::Result<()> {
     // SAFETY: takes plain values; closing descriptors this process has not
     // opened itself cannot invalidate anything Rust code relies on, as long

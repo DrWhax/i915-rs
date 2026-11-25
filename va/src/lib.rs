@@ -1,0 +1,749 @@
+//! A VA-API driver on top of i915-vdec: lets applications that decode through
+//! libva (ffmpeg, mpv, ...) use this project's decode stack.
+//!
+//! This file is the C boundary and nothing else: each function checks the
+//! pointers libva passes, copies values in and out, and calls into
+//! [`driver::Driver`], which is safe Rust. Decoded pictures are read back as
+//! NV12 images (`vaGetImage` / `vaDeriveImage`); there is no zero-copy export.
+
+#![allow(non_upper_case_globals)]
+
+#[allow(non_upper_case_globals, non_camel_case_types, non_snake_case, dead_code, clippy::all)]
+mod ffi;
+
+mod driver;
+
+use driver::{Driver, Outcome, MAX_SIZE, PROFILES};
+use ffi::*;
+use std::ffi::{c_int, c_uint, c_void};
+use std::sync::Mutex;
+
+/// The driver's state as libva holds it. The device types inside are not
+/// `Send` (reference counts, raw mappings), but they never leave this box and
+/// are only touched with the mutex held.
+struct State(Mutex<Driver>);
+// SAFETY: see above; every access goes through the mutex, so the state is
+// used by one thread at a time, and nothing inside is tied to a thread.
+unsafe impl Send for State {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for State {}
+
+const VENDOR: &std::ffi::CStr = c"i915-vdec VA driver (Rust)";
+
+/// Runs `f` with the driver locked and turns its result into a VA status.
+/// A panic becomes an error: it must not unwind into C.
+///
+/// # Safety
+/// `ctx` must be the driver context libva passes to a driver function.
+unsafe fn with(ctx: VADriverContextP, f: impl FnOnce(&mut Driver) -> Outcome<()>) -> VAStatus {
+    // SAFETY: per the contract, `ctx` is libva's live context, whose driver
+    // data we set in `init` to a leaked `Box<State>` (or left null).
+    let state = unsafe { ctx.as_ref().and_then(|c| c.pDriverData.cast::<State>().as_ref()) };
+    let Some(state) = state else { return VA_STATUS_ERROR_INVALID_DISPLAY as VAStatus };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut driver = state.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        f(&mut driver)
+    }));
+    match outcome {
+        Ok(Ok(())) => VA_STATUS_SUCCESS as VAStatus,
+        Ok(Err(status)) => status as VAStatus,
+        Err(_) => VA_STATUS_ERROR_OPERATION_FAILED as VAStatus,
+    }
+}
+
+/// Stores `value` through a pointer from libva, if there is one.
+///
+/// # Safety
+/// `to`, if not null, must be valid for writing a `T`.
+unsafe fn put<T>(to: *mut T, value: T) -> Outcome<()> {
+    if to.is_null() {
+        return Err(VA_STATUS_ERROR_INVALID_PARAMETER);
+    }
+    // SAFETY: not null, and valid for a write per the contract.
+    unsafe { to.write(value) };
+    Ok(())
+}
+
+/// The `count` values at `list` as a vector (empty for a null list).
+///
+/// # Safety
+/// `list`, if not null, must be valid for reading `count` values.
+unsafe fn take<T: Copy>(list: *const T, count: usize) -> Vec<T> {
+    if list.is_null() || count > 1 << 16 {
+        return Vec::new();
+    }
+    // SAFETY: not null, and readable for `count` values per the contract.
+    (0..count).map(|i| unsafe { list.add(i).read() }).collect()
+}
+
+unsafe extern "C" fn terminate(ctx: VADriverContextP) -> VAStatus {
+    // SAFETY: libva's live context; the driver data is our leaked box, taken
+    // back exactly once (the pointer is cleared).
+    unsafe {
+        if let Some(c) = ctx.as_mut() {
+            let state = std::mem::replace(&mut c.pDriverData, std::ptr::null_mut()).cast::<State>();
+            if !state.is_null() {
+                drop(Box::from_raw(state));
+            }
+        }
+    }
+    VA_STATUS_SUCCESS as VAStatus
+}
+
+unsafe extern "C" fn query_config_profiles(ctx: VADriverContextP, list: *mut VAProfile, count: *mut c_int) -> VAStatus {
+    // SAFETY: libva provides room for `max_profiles` entries, which `init` set to our count.
+    unsafe {
+        with(ctx, |_| {
+            if list.is_null() {
+                return Err(VA_STATUS_ERROR_INVALID_PARAMETER);
+            }
+            for (i, profile) in PROFILES.into_iter().enumerate() {
+                list.add(i).write(profile);
+            }
+            put(count, PROFILES.len() as c_int)
+        })
+    }
+}
+
+unsafe extern "C" fn query_config_entrypoints(
+    ctx: VADriverContextP,
+    profile: VAProfile,
+    list: *mut VAEntrypoint,
+    count: *mut c_int,
+) -> VAStatus {
+    // SAFETY: libva provides room for `max_entrypoints` (at least one) entries.
+    unsafe {
+        with(ctx, |_| {
+            if !PROFILES.contains(&profile) {
+                return Err(VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
+            }
+            put(list, VAEntrypoint_VAEntrypointVLD)?;
+            put(count, 1)
+        })
+    }
+}
+
+/// The value of a configuration attribute, or "not supported".
+fn attribute(kind: VAConfigAttribType) -> u32 {
+    match kind {
+        VAConfigAttribType_VAConfigAttribRTFormat => VA_RT_FORMAT_YUV420,
+        VAConfigAttribType_VAConfigAttribDecSliceMode => VA_DEC_SLICE_MODE_NORMAL,
+        _ => VA_ATTRIB_NOT_SUPPORTED,
+    }
+}
+
+unsafe extern "C" fn get_config_attributes(
+    ctx: VADriverContextP,
+    profile: VAProfile,
+    _entrypoint: VAEntrypoint,
+    list: *mut VAConfigAttrib,
+    count: c_int,
+) -> VAStatus {
+    // SAFETY: `list` holds `count` attributes that the caller owns.
+    unsafe {
+        with(ctx, |_| {
+            if !PROFILES.contains(&profile) {
+                return Err(VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
+            }
+            if list.is_null() {
+                return Ok(());
+            }
+            for i in 0..count.clamp(0, 1 << 10) as usize {
+                let entry = list.add(i);
+                (*entry).value = attribute((*entry).type_);
+            }
+            Ok(())
+        })
+    }
+}
+
+unsafe extern "C" fn create_config(
+    ctx: VADriverContextP,
+    profile: VAProfile,
+    entrypoint: VAEntrypoint,
+    attributes: *mut VAConfigAttrib,
+    count: c_int,
+    config: *mut VAConfigID,
+) -> VAStatus {
+    // SAFETY: `attributes` holds `count` entries; `config` is an out pointer.
+    unsafe {
+        let wanted = take(attributes.cast_const(), count.max(0) as usize);
+        with(ctx, |driver| {
+            for a in &wanted {
+                if a.type_ == VAConfigAttribType_VAConfigAttribRTFormat && a.value & VA_RT_FORMAT_YUV420 == 0 {
+                    return Err(VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+                }
+            }
+            put(config, driver.create_config(profile, entrypoint)?)
+        })
+    }
+}
+
+unsafe extern "C" fn destroy_config(ctx: VADriverContextP, config: VAConfigID) -> VAStatus {
+    // SAFETY: `ctx` is libva's context.
+    unsafe { with(ctx, |driver| driver.destroy_config(config)) }
+}
+
+unsafe extern "C" fn query_config_attributes(
+    ctx: VADriverContextP,
+    config: VAConfigID,
+    profile: *mut VAProfile,
+    entrypoint: *mut VAEntrypoint,
+    list: *mut VAConfigAttrib,
+    count: *mut c_int,
+) -> VAStatus {
+    // SAFETY: out pointers from libva; `list` has room for `max_attributes` (at least one).
+    unsafe {
+        with(ctx, |driver| {
+            put(profile, driver.config(config)?)?;
+            put(entrypoint, VAEntrypoint_VAEntrypointVLD)?;
+            let kind = VAConfigAttribType_VAConfigAttribRTFormat;
+            put(list, VAConfigAttrib { type_: kind, value: attribute(kind) })?;
+            put(count, 1)
+        })
+    }
+}
+
+/// Creates `count` surfaces and writes their ids to `out`.
+///
+/// # Safety
+/// `out` must have room for `count` ids.
+unsafe fn make_surfaces(ctx: VADriverContextP, width: u32, height: u32, out: *mut VASurfaceID, count: u32) -> VAStatus {
+    // SAFETY: `out` has room for `count` ids, per the contract.
+    unsafe {
+        with(ctx, |driver| {
+            if out.is_null() || count > 1024 {
+                return Err(VA_STATUS_ERROR_INVALID_PARAMETER);
+            }
+            let mut made = Vec::new();
+            for _ in 0..count {
+                match driver.create_surface(width, height) {
+                    Ok(id) => made.push(id),
+                    Err(status) => {
+                        for id in made {
+                            let _ = driver.destroy_surface(id);
+                        }
+                        return Err(status);
+                    }
+                }
+            }
+            for (i, id) in made.into_iter().enumerate() {
+                out.add(i).write(id);
+            }
+            Ok(())
+        })
+    }
+}
+
+unsafe extern "C" fn create_surfaces(
+    ctx: VADriverContextP,
+    width: c_int,
+    height: c_int,
+    format: c_int,
+    count: c_int,
+    surfaces: *mut VASurfaceID,
+) -> VAStatus {
+    if format as u32 != VA_RT_FORMAT_YUV420 {
+        return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT as VAStatus;
+    }
+    // SAFETY: `surfaces` has room for `count` ids.
+    unsafe { make_surfaces(ctx, width.max(0) as u32, height.max(0) as u32, surfaces, count.max(0) as u32) }
+}
+
+unsafe extern "C" fn create_surfaces2(
+    ctx: VADriverContextP,
+    format: c_uint,
+    width: c_uint,
+    height: c_uint,
+    surfaces: *mut VASurfaceID,
+    count: c_uint,
+    attributes: *mut VASurfaceAttrib,
+    attribute_count: c_uint,
+) -> VAStatus {
+    if format != VA_RT_FORMAT_YUV420 {
+        return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT as VAStatus;
+    }
+    // SAFETY: `attributes` holds `attribute_count` entries; `surfaces` has room for `count` ids.
+    unsafe {
+        for a in take(attributes.cast_const(), attribute_count as usize) {
+            let settable = a.flags & VA_SURFACE_ATTRIB_SETTABLE != 0;
+            // The integer view of the value is valid for any bits.
+            let value = a.value.value.i as u32;
+            let acceptable = match a.type_ {
+                VASurfaceAttribType_VASurfaceAttribPixelFormat => value == VA_FOURCC_NV12,
+                VASurfaceAttribType_VASurfaceAttribMemoryType => value == VA_SURFACE_ATTRIB_MEM_TYPE_VA,
+                _ => true,
+            };
+            if settable && !acceptable {
+                return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE as VAStatus;
+            }
+        }
+        make_surfaces(ctx, width, height, surfaces, count)
+    }
+}
+
+unsafe extern "C" fn destroy_surfaces(ctx: VADriverContextP, list: *mut VASurfaceID, count: c_int) -> VAStatus {
+    // SAFETY: `list` holds `count` ids.
+    unsafe {
+        let ids = take(list.cast_const(), count.max(0) as usize);
+        with(ctx, |driver| {
+            for id in ids {
+                let _ = driver.destroy_surface(id);
+            }
+            Ok(())
+        })
+    }
+}
+
+unsafe extern "C" fn create_context(
+    ctx: VADriverContextP,
+    config: VAConfigID,
+    _width: c_int,
+    _height: c_int,
+    _flag: c_int,
+    _targets: *mut VASurfaceID,
+    _target_count: c_int,
+    context: *mut VAContextID,
+) -> VAStatus {
+    // SAFETY: `context` is an out pointer.
+    unsafe { with(ctx, |driver| put(context, driver.create_context(config)?)) }
+}
+
+unsafe extern "C" fn destroy_context(ctx: VADriverContextP, context: VAContextID) -> VAStatus {
+    // SAFETY: `ctx` is libva's context.
+    unsafe { with(ctx, |driver| driver.destroy_context(context)) }
+}
+
+unsafe extern "C" fn create_buffer(
+    ctx: VADriverContextP,
+    _context: VAContextID,
+    kind: VABufferType,
+    size: c_uint,
+    elements: c_uint,
+    data: *mut c_void,
+    buffer: *mut VABufferID,
+) -> VAStatus {
+    // SAFETY: `data`, if given, holds `size * elements` bytes; `buffer` is an out pointer.
+    unsafe {
+        let bytes = (size as usize).checked_mul(elements as usize).filter(|&n| n <= 64 << 20);
+        let initial = match (data.is_null(), bytes) {
+            (false, Some(n)) => Some(std::slice::from_raw_parts(data.cast::<u8>().cast_const(), n).to_vec()),
+            _ => None,
+        };
+        with(ctx, |driver| {
+            put(buffer, driver.create_buffer(kind, size as usize, elements as usize, initial.as_deref())?)
+        })
+    }
+}
+
+unsafe extern "C" fn buffer_set_num_elements(ctx: VADriverContextP, buffer: VABufferID, elements: c_uint) -> VAStatus {
+    // SAFETY: `ctx` is libva's context.
+    unsafe { with(ctx, |driver| driver.set_elements(buffer, elements as usize)) }
+}
+
+unsafe extern "C" fn map_buffer(ctx: VADriverContextP, buffer: VABufferID, out: *mut *mut c_void) -> VAStatus {
+    // SAFETY: `out` is an out pointer. The memory handed out stays allocated
+    // until the buffer is destroyed, which is the application's to sequence.
+    unsafe { with(ctx, |driver| put(out, driver.buffer(buffer)?.memory.as_ptr().cast::<c_void>())) }
+}
+
+unsafe extern "C" fn map_buffer2(ctx: VADriverContextP, buffer: VABufferID, out: *mut *mut c_void, _flags: u32) -> VAStatus {
+    // SAFETY: as for `map_buffer`.
+    unsafe { map_buffer(ctx, buffer, out) }
+}
+
+unsafe extern "C" fn unmap_buffer(ctx: VADriverContextP, buffer: VABufferID) -> VAStatus {
+    // SAFETY: `ctx` is libva's context.
+    unsafe { with(ctx, |driver| driver.buffer(buffer).map(|_| ())) }
+}
+
+unsafe extern "C" fn destroy_buffer(ctx: VADriverContextP, buffer: VABufferID) -> VAStatus {
+    // SAFETY: `ctx` is libva's context.
+    unsafe { with(ctx, |driver| driver.destroy_buffer(buffer)) }
+}
+
+unsafe extern "C" fn buffer_info(
+    ctx: VADriverContextP,
+    buffer: VABufferID,
+    kind: *mut VABufferType,
+    size: *mut c_uint,
+    elements: *mut c_uint,
+) -> VAStatus {
+    // SAFETY: out pointers from libva.
+    unsafe {
+        with(ctx, |driver| {
+            let b = driver.buffer(buffer)?;
+            put(kind, b.kind)?;
+            put(size, b.element_size as c_uint)?;
+            put(elements, b.elements as c_uint)
+        })
+    }
+}
+
+unsafe extern "C" fn begin_picture(ctx: VADriverContextP, context: VAContextID, target: VASurfaceID) -> VAStatus {
+    // SAFETY: `ctx` is libva's context.
+    unsafe { with(ctx, |driver| driver.begin_picture(context, target)) }
+}
+
+unsafe extern "C" fn render_picture(
+    ctx: VADriverContextP,
+    context: VAContextID,
+    buffers: *mut VABufferID,
+    count: c_int,
+) -> VAStatus {
+    // SAFETY: `buffers` holds `count` ids.
+    unsafe {
+        let ids = take(buffers.cast_const(), count.max(0) as usize);
+        with(ctx, |driver| driver.render_picture(context, &ids))
+    }
+}
+
+unsafe extern "C" fn end_picture(ctx: VADriverContextP, context: VAContextID) -> VAStatus {
+    // SAFETY: `ctx` is libva's context.
+    unsafe { with(ctx, |driver| driver.end_picture(context)) }
+}
+
+// Decoding is finished when `end_picture` returns, so there is nothing to wait for.
+unsafe extern "C" fn sync_surface(ctx: VADriverContextP, surface: VASurfaceID) -> VAStatus {
+    // SAFETY: `ctx` is libva's context.
+    unsafe {
+        with(ctx, |driver| if driver.has_surface(surface) { Ok(()) } else { Err(VA_STATUS_ERROR_INVALID_SURFACE) })
+    }
+}
+
+unsafe extern "C" fn sync_surface2(ctx: VADriverContextP, surface: VASurfaceID, _timeout_ns: u64) -> VAStatus {
+    // SAFETY: as for `sync_surface`.
+    unsafe { sync_surface(ctx, surface) }
+}
+
+unsafe extern "C" fn query_surface_status(ctx: VADriverContextP, surface: VASurfaceID, status: *mut VASurfaceStatus) -> VAStatus {
+    // SAFETY: `status` is an out pointer.
+    unsafe {
+        with(ctx, |driver| {
+            if !driver.has_surface(surface) {
+                return Err(VA_STATUS_ERROR_INVALID_SURFACE);
+            }
+            put(status, VASurfaceStatus_VASurfaceReady)
+        })
+    }
+}
+
+fn nv12_format() -> VAImageFormat {
+    VAImageFormat { fourcc: VA_FOURCC_NV12, byte_order: VA_LSB_FIRST, bits_per_pixel: 12, ..Default::default() }
+}
+
+unsafe extern "C" fn query_image_formats(ctx: VADriverContextP, list: *mut VAImageFormat, count: *mut c_int) -> VAStatus {
+    // SAFETY: `list` has room for `max_image_formats` (one) entries.
+    unsafe {
+        with(ctx, |_| {
+            put(list, nv12_format())?;
+            put(count, 1)
+        })
+    }
+}
+
+/// Describes a new NV12 image of `width` x `height` to the application.
+fn describe(id: u32, buffer: u32, size: usize, width: u32, height: u32) -> VAImage {
+    VAImage {
+        image_id: id,
+        format: nv12_format(),
+        buf: buffer,
+        width: width as u16,
+        height: height as u16,
+        data_size: size as u32,
+        num_planes: 2,
+        pitches: [width, 2 * width.div_ceil(2), 0],
+        offsets: [0, width * height, 0],
+        ..Default::default()
+    }
+}
+
+unsafe extern "C" fn create_image(
+    ctx: VADriverContextP,
+    format: *mut VAImageFormat,
+    width: c_int,
+    height: c_int,
+    image: *mut VAImage,
+) -> VAStatus {
+    // SAFETY: `format` points at a format, `image` is an out pointer.
+    unsafe {
+        let fourcc = format.as_ref().map(|f| f.fourcc);
+        with(ctx, |driver| {
+            if fourcc != Some(VA_FOURCC_NV12) {
+                return Err(VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
+            }
+            let (width, height) = (width.max(0) as u32, height.max(0) as u32);
+            let (id, buffer, size) = driver.create_image(width, height)?;
+            put(image, describe(id, buffer, size, width, height))
+        })
+    }
+}
+
+// A derived image is a copy taken now, not a window onto the surface: the
+// surface is tiled in GPU memory and has no linear layout to expose.
+unsafe extern "C" fn derive_image(ctx: VADriverContextP, surface: VASurfaceID, image: *mut VAImage) -> VAStatus {
+    // SAFETY: `image` is an out pointer.
+    unsafe {
+        with(ctx, |driver| {
+            let (width, height) = driver.surface_size(surface)?;
+            let (id, buffer, size) = driver.create_image(width, height)?;
+            if let Err(status) = driver.get_image(surface, id) {
+                let _ = driver.destroy_image(id);
+                return Err(status);
+            }
+            put(image, describe(id, buffer, size, width, height))
+        })
+    }
+}
+
+unsafe extern "C" fn destroy_image(ctx: VADriverContextP, image: VAImageID) -> VAStatus {
+    // SAFETY: `ctx` is libva's context.
+    unsafe { with(ctx, |driver| driver.destroy_image(image)) }
+}
+
+unsafe extern "C" fn get_image(
+    ctx: VADriverContextP,
+    surface: VASurfaceID,
+    x: c_int,
+    y: c_int,
+    _width: c_uint,
+    _height: c_uint,
+    image: VAImageID,
+) -> VAStatus {
+    // SAFETY: `ctx` is libva's context.
+    unsafe {
+        with(ctx, |driver| {
+            if x != 0 || y != 0 {
+                return Err(VA_STATUS_ERROR_INVALID_PARAMETER);
+            }
+            driver.get_image(surface, image)
+        })
+    }
+}
+
+/// Writes the surface attributes we offer to `list` (if any) and their number to `count`.
+unsafe extern "C" fn query_surface_attributes(
+    ctx: VADriverContextP,
+    config: VAConfigID,
+    list: *mut VASurfaceAttrib,
+    count: *mut c_uint,
+) -> VAStatus {
+    let integer = |kind, flags, value: u32| VASurfaceAttrib {
+        type_: kind,
+        flags,
+        value: VAGenericValue {
+            type_: VAGenericValueType_VAGenericValueTypeInteger,
+            value: _VAGenericValue__bindgen_ty_1 { i: value as i32 },
+        },
+    };
+    let both = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE;
+    let offered = [
+        integer(VASurfaceAttribType_VASurfaceAttribPixelFormat, both, VA_FOURCC_NV12),
+        integer(VASurfaceAttribType_VASurfaceAttribMinWidth, VA_SURFACE_ATTRIB_GETTABLE, 16),
+        integer(VASurfaceAttribType_VASurfaceAttribMaxWidth, VA_SURFACE_ATTRIB_GETTABLE, MAX_SIZE),
+        integer(VASurfaceAttribType_VASurfaceAttribMinHeight, VA_SURFACE_ATTRIB_GETTABLE, 16),
+        integer(VASurfaceAttribType_VASurfaceAttribMaxHeight, VA_SURFACE_ATTRIB_GETTABLE, MAX_SIZE),
+        integer(VASurfaceAttribType_VASurfaceAttribMemoryType, both, VA_SURFACE_ATTRIB_MEM_TYPE_VA),
+    ];
+    // SAFETY: `count` says how many entries `list` has room for, and receives how many there are.
+    unsafe {
+        with(ctx, |driver| {
+            driver.config(config)?;
+            let Some(room) = count.as_ref().copied() else { return Err(VA_STATUS_ERROR_INVALID_PARAMETER) };
+            count.write(offered.len() as c_uint);
+            if list.is_null() {
+                return Ok(());
+            }
+            if (room as usize) < offered.len() {
+                return Err(VA_STATUS_ERROR_MAX_NUM_EXCEEDED);
+            }
+            for (i, attribute) in offered.into_iter().enumerate() {
+                list.add(i).write(attribute);
+            }
+            Ok(())
+        })
+    }
+}
+
+// What follows is required to exist by libva but has no meaning for a
+// decode-only driver without display output.
+const UNIMPLEMENTED: VAStatus = VA_STATUS_ERROR_UNIMPLEMENTED as VAStatus;
+
+unsafe extern "C" fn put_surface(
+    _: VADriverContextP, _: VASurfaceID, _: *mut c_void, _: i16, _: i16, _: u16, _: u16, _: i16, _: i16, _: u16,
+    _: u16, _: *mut VARectangle, _: c_uint, _: c_uint,
+) -> VAStatus {
+    UNIMPLEMENTED
+}
+unsafe extern "C" fn set_image_palette(_: VADriverContextP, _: VAImageID, _: *mut u8) -> VAStatus {
+    UNIMPLEMENTED
+}
+unsafe extern "C" fn put_image(
+    _: VADriverContextP, _: VASurfaceID, _: VAImageID, _: c_int, _: c_int, _: c_uint, _: c_uint, _: c_int, _: c_int,
+    _: c_uint, _: c_uint,
+) -> VAStatus {
+    UNIMPLEMENTED
+}
+unsafe extern "C" fn query_subpicture_formats(
+    _: VADriverContextP, _: *mut VAImageFormat, _: *mut c_uint, count: *mut c_uint,
+) -> VAStatus {
+    // SAFETY: `count`, if given, is an out pointer.
+    unsafe {
+        if !count.is_null() {
+            count.write(0);
+        }
+    }
+    VA_STATUS_SUCCESS as VAStatus
+}
+unsafe extern "C" fn create_subpicture(_: VADriverContextP, _: VAImageID, _: *mut VASubpictureID) -> VAStatus {
+    UNIMPLEMENTED
+}
+unsafe extern "C" fn destroy_subpicture(_: VADriverContextP, _: VASubpictureID) -> VAStatus {
+    UNIMPLEMENTED
+}
+unsafe extern "C" fn set_subpicture_image(_: VADriverContextP, _: VASubpictureID, _: VAImageID) -> VAStatus {
+    UNIMPLEMENTED
+}
+unsafe extern "C" fn set_subpicture_chromakey(_: VADriverContextP, _: VASubpictureID, _: c_uint, _: c_uint, _: c_uint) -> VAStatus {
+    UNIMPLEMENTED
+}
+unsafe extern "C" fn set_subpicture_global_alpha(_: VADriverContextP, _: VASubpictureID, _: f32) -> VAStatus {
+    UNIMPLEMENTED
+}
+unsafe extern "C" fn associate_subpicture(
+    _: VADriverContextP, _: VASubpictureID, _: *mut VASurfaceID, _: c_int, _: i16, _: i16, _: u16, _: u16, _: i16,
+    _: i16, _: u16, _: u16, _: c_uint,
+) -> VAStatus {
+    UNIMPLEMENTED
+}
+unsafe extern "C" fn deassociate_subpicture(_: VADriverContextP, _: VASubpictureID, _: *mut VASurfaceID, _: c_int) -> VAStatus {
+    UNIMPLEMENTED
+}
+unsafe extern "C" fn query_display_attributes(_: VADriverContextP, _: *mut VADisplayAttribute, count: *mut c_int) -> VAStatus {
+    // SAFETY: `count`, if given, is an out pointer.
+    unsafe {
+        if !count.is_null() {
+            count.write(0);
+        }
+    }
+    VA_STATUS_SUCCESS as VAStatus
+}
+unsafe extern "C" fn get_display_attributes(_: VADriverContextP, _: *mut VADisplayAttribute, _: c_int) -> VAStatus {
+    UNIMPLEMENTED
+}
+unsafe extern "C" fn set_display_attributes(_: VADriverContextP, _: *mut VADisplayAttribute, _: c_int) -> VAStatus {
+    UNIMPLEMENTED
+}
+
+/// The device to drive: `VDEC_DEVICE` if set, else the DRM device libva was
+/// opened on.
+///
+/// # Safety
+/// `ctx` must be libva's live driver context.
+unsafe fn device_path(ctx: &VADriverContext) -> Option<String> {
+    if let Ok(path) = std::env::var("VDEC_DEVICE") {
+        return Some(path);
+    }
+    // SAFETY: for DRM displays libva points `drm_state` at a `drm_state`; the
+    // descriptor in it is only used to name a path, never trusted as ours.
+    let fd = unsafe { ctx.drm_state.cast::<drm_state>().as_ref() }?.fd;
+    let path = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
+    path.to_str().filter(|p| p.starts_with("/dev/dri/")).map(str::to_owned)
+}
+
+/// Driver entry point: fills in libva's context and function table.
+///
+/// # Safety
+/// Called by libva with its driver context.
+unsafe fn init(ctx: VADriverContextP) -> VAStatus {
+    // SAFETY: libva passes a live context whose `vtable` it allocated.
+    let Some(c) = (unsafe { ctx.as_mut() }) else { return VA_STATUS_ERROR_INVALID_DISPLAY as VAStatus };
+    let Some(table) = (unsafe { c.vtable.as_mut() }) else { return VA_STATUS_ERROR_INVALID_DISPLAY as VAStatus };
+    // SAFETY: `c` is libva's live context.
+    let Some(path) = (unsafe { device_path(c) }) else {
+        eprintln!("i915-vdec VA driver: no device; set VDEC_DEVICE");
+        return VA_STATUS_ERROR_INVALID_DISPLAY as VAStatus;
+    };
+    let driver = match std::panic::catch_unwind(|| Driver::new(&path)) {
+        Ok(Ok(driver)) => driver,
+        Ok(Err(why)) => {
+            eprintln!("i915-vdec VA driver: {why}");
+            return VA_STATUS_ERROR_OPERATION_FAILED as VAStatus;
+        }
+        Err(_) => return VA_STATUS_ERROR_OPERATION_FAILED as VAStatus,
+    };
+    c.pDriverData = Box::into_raw(Box::new(State(Mutex::new(driver)))).cast::<c_void>();
+    c.version_major = VA_MAJOR_VERSION as c_int;
+    c.version_minor = VA_MINOR_VERSION as c_int;
+    c.max_profiles = PROFILES.len() as c_int;
+    c.max_entrypoints = 1;
+    c.max_attributes = 2;
+    c.max_image_formats = 1;
+    c.max_subpic_formats = 1;
+    c.max_display_attributes = 1;
+    c.str_vendor = VENDOR.as_ptr();
+
+    table.vaTerminate = Some(terminate);
+    table.vaQueryConfigProfiles = Some(query_config_profiles);
+    table.vaQueryConfigEntrypoints = Some(query_config_entrypoints);
+    table.vaGetConfigAttributes = Some(get_config_attributes);
+    table.vaCreateConfig = Some(create_config);
+    table.vaDestroyConfig = Some(destroy_config);
+    table.vaQueryConfigAttributes = Some(query_config_attributes);
+    table.vaCreateSurfaces = Some(create_surfaces);
+    table.vaCreateSurfaces2 = Some(create_surfaces2);
+    table.vaDestroySurfaces = Some(destroy_surfaces);
+    table.vaCreateContext = Some(create_context);
+    table.vaDestroyContext = Some(destroy_context);
+    table.vaCreateBuffer = Some(create_buffer);
+    table.vaBufferSetNumElements = Some(buffer_set_num_elements);
+    table.vaMapBuffer = Some(map_buffer);
+    table.vaMapBuffer2 = Some(map_buffer2);
+    table.vaUnmapBuffer = Some(unmap_buffer);
+    table.vaDestroyBuffer = Some(destroy_buffer);
+    table.vaBufferInfo = Some(buffer_info);
+    table.vaBeginPicture = Some(begin_picture);
+    table.vaRenderPicture = Some(render_picture);
+    table.vaEndPicture = Some(end_picture);
+    table.vaSyncSurface = Some(sync_surface);
+    table.vaSyncSurface2 = Some(sync_surface2);
+    table.vaQuerySurfaceStatus = Some(query_surface_status);
+    table.vaQuerySurfaceAttributes = Some(query_surface_attributes);
+    table.vaQueryImageFormats = Some(query_image_formats);
+    table.vaCreateImage = Some(create_image);
+    table.vaDeriveImage = Some(derive_image);
+    table.vaDestroyImage = Some(destroy_image);
+    table.vaGetImage = Some(get_image);
+    table.vaPutSurface = Some(put_surface);
+    table.vaSetImagePalette = Some(set_image_palette);
+    table.vaPutImage = Some(put_image);
+    table.vaQuerySubpictureFormats = Some(query_subpicture_formats);
+    table.vaCreateSubpicture = Some(create_subpicture);
+    table.vaDestroySubpicture = Some(destroy_subpicture);
+    table.vaSetSubpictureImage = Some(set_subpicture_image);
+    table.vaSetSubpictureChromakey = Some(set_subpicture_chromakey);
+    table.vaSetSubpictureGlobalAlpha = Some(set_subpicture_global_alpha);
+    table.vaAssociateSubpicture = Some(associate_subpicture);
+    table.vaDeassociateSubpicture = Some(deassociate_subpicture);
+    table.vaQueryDisplayAttributes = Some(query_display_attributes);
+    table.vaGetDisplayAttributes = Some(get_display_attributes);
+    table.vaSetDisplayAttributes = Some(set_display_attributes);
+    VA_STATUS_SUCCESS as VAStatus
+}
+
+// libva looks the entry point up by the interface version it was built for.
+macro_rules! entry_points {
+    ($($name:ident),*) => {$(
+        /// # Safety
+        /// Called by libva with its driver context.
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(ctx: VADriverContextP) -> VAStatus {
+            // SAFETY: passed straight on.
+            unsafe { init(ctx) }
+        }
+    )*};
+}
+entry_points!(
+    __vaDriverInit_1_0, __vaDriverInit_1_16, __vaDriverInit_1_17, __vaDriverInit_1_18, __vaDriverInit_1_19,
+    __vaDriverInit_1_20, __vaDriverInit_1_21, __vaDriverInit_1_22
+);
