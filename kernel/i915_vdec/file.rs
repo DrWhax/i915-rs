@@ -88,11 +88,20 @@ impl File {
         _dev: &VdecDevice<Registered>,
         reg: &RegData<'_>,
         req: &mut uapi::drm_i915_vdec_getparam,
-        _file: &DrmFile,
+        file: &DrmFile,
     ) -> Result<u32> {
         req.value = match req.param as u32 {
             uapi::I915_VDEC_PARAM_CHIPSET_ID => reg.pdev.device_id().into(),
             uapi::I915_VDEC_PARAM_VA_SIZE => (VA_PAGES as u64) << 12,
+            uapi::I915_VDEC_PARAM_SELF_CHECK => {
+                // With the engine idle, so that nothing changes underneath.
+                let engine = reg.engine.lock();
+                engine.self_check()?;
+                if let Some(vm) = &*file.inner().vm.lock() {
+                    vm.self_check(reg.pdev.as_ref())?;
+                }
+                0
+            }
             _ => return Err(EINVAL),
         };
         Ok(0)

@@ -15,6 +15,12 @@ extern "C" {
 /* drm_i915_vdec_getparam.param */
 #define I915_VDEC_PARAM_CHIPSET_ID	0x0	/* PCI device id of the GPU */
 #define I915_VDEC_PARAM_VA_SIZE		0x1	/* bytes of GPU address space per client */
+/*
+ * Has the driver verify that the caller's page tables and the engine's
+ * registers are exactly as it set them; fails with EIO if not. For tests
+ * that attack the isolation. The value is 0.
+ */
+#define I915_VDEC_PARAM_SELF_CHECK	0x2
 
 struct drm_i915_vdec_getparam {
 	__u64 param;

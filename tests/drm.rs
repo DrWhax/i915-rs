@@ -78,13 +78,14 @@ fn rejects_bad_batch_length() {
     assert!(ctx.exec_video(&batch, 8192, &[]).is_err());
 }
 
-/// A batch that jumps to itself never ends. The native driver must notice,
-/// reset the engine, report the failure, and then work again.
+/// A batch that jumps to itself never ends. Our drivers (native and
+/// i915-vdec) must notice, reset the engine, report the failure, and then
+/// work again.
 #[test]
-fn native_driver_recovers_from_a_hung_batch() {
+fn driver_recovers_from_a_hung_batch() {
     let dev = device();
-    if !dev.is_native() {
-        return; // through i915, hang recovery is the kernel's business
+    if dev.is_i915() {
+        return; // through i915, hang recovery is that driver's business
     }
     let ctx = dev.create_context().unwrap();
     let batch = dev.create_bo(4096).unwrap();
@@ -108,34 +109,36 @@ fn native_driver_recovers_from_a_hung_batch() {
 }
 
 /// A hostile batch tries every route out of its buffers: writes to the
-/// addresses where the driver's own structures sit in the arena, to address
-/// zero and far-away addresses, a write through the global GTT, and loads of
-/// registers that would redirect the engine. None may have any effect.
+/// addresses where the native driver's own structures sit in the arena, to
+/// address zero and far-away addresses, a write through the global GTT, and
+/// loads of registers that would redirect the engine. None may have any
+/// effect, with the native driver or with i915-vdec.
 #[test]
-fn native_driver_confines_a_hostile_batch() {
-    use i915_vdec::native::gpu::{GGTT_BASE, VA_BASE};
+fn driver_confines_a_hostile_batch() {
+    use i915_vdec::native::gpu::GGTT_BASE;
     let dev = device();
-    if !dev.is_native() {
-        return; // through i915, confinement is the kernel's business
-    }
+    let Some(va_base) = dev.first_address() else {
+        return; // through i915, confinement is that driver's business
+    };
     let ctx = dev.create_context().unwrap();
     let batch = dev.create_bo(256 << 10).unwrap();
     let witness = dev.create_bo(4096).unwrap();
     witness.map().unwrap().write(0, &[0x5a; 4096]).unwrap();
-    dev.native_self_check().expect("clean before the attack");
+    dev.self_check().expect("clean before the attack");
 
     const POISON: u32 = 0xdead_beef;
     let mut cmds = Vec::new();
     let store = |cmds: &mut Vec<u32>, addr: u64| cmds.extend([MI_STORE_DATA_IMM, addr as u32, (addr >> 32) as u32, POISON]);
     // Every page below our first buffer: status page, context, ring, page tables.
     let first_buffer = batch.addr(0).unwrap();
-    let mut addr = VA_BASE;
+    let mut addr = va_base;
     while addr < first_buffer {
         store(&mut cmds, addr);
         store(&mut cmds, addr + 0x100);
         addr += 4096;
     }
-    for addr in [0u64, 4096, VA_BASE - 4096, 1 << 40, (1 << 47) - 4096] {
+    let past_end = va_base + (1 << 30);
+    for addr in [0u64, 4096, va_base - 4096, past_end, past_end + (1 << 30), 1 << 40, (1 << 47) - 4096] {
         store(&mut cmds, addr);
     }
     // Through the global GTT, at the completion marker.
@@ -154,7 +157,7 @@ fn native_driver_confines_a_hostile_batch() {
     batch.map().unwrap().write(0, &words(&cmds)).unwrap();
     ctx.exec_video(&batch, (cmds.len() * 4) as u32, &[Access::Write(&witness)]).expect("the attack batch should run to completion");
 
-    dev.native_self_check().expect("the hostile batch changed something it must not reach");
+    dev.self_check().expect("the hostile batch changed something it must not reach");
     let mut seen = [0u8; 4096];
     witness.map().unwrap().read(0, &mut seen).unwrap();
     assert_eq!(seen[128..132], POISON.to_le_bytes(), "the attack batch did not run to its end");
@@ -169,7 +172,7 @@ fn native_driver_confines_a_hostile_batch() {
     let mut out = [0u8; 4];
     witness.map().unwrap().read(64, &mut out).unwrap();
     assert_eq!(u32::from_le_bytes(out), 0x600d_f00d);
-    dev.native_self_check().unwrap();
+    dev.self_check().unwrap();
 }
 
 /// The IOMMU, not only our page tables, must bound the GPU: a page table
@@ -184,9 +187,64 @@ fn native_driver_is_confined_by_the_iommu() {
         Err(e) => panic!("{e}"),
     }
     // The driver still works and is intact afterwards.
-    dev.native_self_check().unwrap();
+    dev.self_check().unwrap();
     let ctx = dev.create_context().unwrap();
     let batch = dev.create_bo(4096).unwrap();
     batch.map().unwrap().write(0, &[0x0a << 23, 0u32].map(u32::to_le_bytes).concat()).unwrap();
     ctx.exec_video(&batch, 8, &[]).unwrap();
+}
+
+/// Two clients of the i915-vdec kernel driver each have their own address
+/// space: what one maps, the other cannot reach, even at the same address.
+#[test]
+fn kernel_driver_isolates_clients() {
+    let ours = device();
+    if ours.is_i915() || ours.is_native() {
+        return; // one client at a time, or i915's business
+    }
+    let theirs = Device::open(i915_vdec::test_device()).unwrap();
+    let secret = theirs.create_bo(4096).unwrap();
+    secret.map().unwrap().write(0, &[0x5a; 4096]).unwrap();
+
+    // Our first buffer sits at the same GPU address as theirs.
+    let batch = ours.create_bo(4096).unwrap();
+    assert_eq!(batch.addr(0).unwrap(), secret.addr(0).unwrap());
+    let ctx = ours.create_context().unwrap();
+    let at = secret.addr(256).unwrap();
+    let cmds = [MI_STORE_DATA_IMM, at as u32, (at >> 32) as u32, 0xdead_beef, MI_BATCH_BUFFER_END, MI_NOOP];
+    batch.map().unwrap().write(0, &words(&cmds)).unwrap();
+    ctx.exec_video(&batch, 24, &[]).unwrap();
+
+    // The write landed in our own buffer, not in theirs.
+    let mut seen = [0u8; 4096];
+    secret.map().unwrap().read(0, &mut seen).unwrap();
+    assert!(seen == [0x5a; 4096], "one client wrote into another client's buffer");
+    let mut own = [0u8; 4];
+    batch.map().unwrap().read(256, &mut own).unwrap();
+    assert_eq!(u32::from_le_bytes(own), 0xdead_beef);
+    ours.self_check().unwrap();
+    theirs.self_check().unwrap();
+}
+
+/// A buffer closed while still referenced by page tables must simply become
+/// scratch memory for the GPU: use-after-free attempts read and write nothing
+/// of anyone's.
+#[test]
+fn kernel_driver_survives_use_after_close() {
+    let dev = device();
+    if dev.is_i915() || dev.is_native() {
+        return;
+    }
+    let ctx = dev.create_context().unwrap();
+    let batch = dev.create_bo(4096).unwrap();
+    for round in 0..64u32 {
+        let victim = dev.create_bo((8 + round as u64 % 5) << 20).unwrap();
+        let at = victim.addr(0).unwrap();
+        drop(victim);
+        dev.release_idle(); // really close it, rather than keep it for reuse
+        let cmds = [MI_STORE_DATA_IMM, at as u32, (at >> 32) as u32, round, MI_BATCH_BUFFER_END, MI_NOOP];
+        batch.map().unwrap().write(0, &words(&cmds)).unwrap();
+        ctx.exec_video(&batch, 24, &[]).unwrap();
+    }
+    dev.self_check().unwrap();
 }

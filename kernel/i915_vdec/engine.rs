@@ -299,6 +299,19 @@ impl<'bound> Engine<'bound> {
         Ok(())
     }
 
+    /// Verifies that the engine still uses the driver's status page and
+    /// settings, and that the completion marker is the one last asked for.
+    /// `EIO` if not.
+    pub(crate) fn self_check(&self) -> Result {
+        if self.dead {
+            return Err(ENODEV);
+        }
+        let intact = self.rd(RING_HWS_PGA)? == HWSP_GGTT
+            && self.rd(PAT_INDEX + 16)? == PAT[4]
+            && io_read!(self.hwsp, [try: HWSP_SEQNO]) == self.seqno;
+        if intact { Ok(()) } else { Err(EIO) }
+    }
+
     /// Last resort when the GPU cannot be reset: forbid it all memory access,
     /// so that nothing it still does can reach memory we release later.
     fn wedge(&mut self) {
@@ -333,9 +346,5 @@ impl<'bound> Engine<'bound> {
             self.dead = false;
             self.wedge();
         }
-    }
-
-    pub(crate) fn pdev(&self) -> &'bound pci::Device<Bound> {
-        self.pdev
     }
 }

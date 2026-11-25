@@ -117,6 +117,93 @@ pub const IOCTL_REQUESTS: [u32; 8] = [
     iowr::<GemMmapOffset>(DRM_COMMAND_BASE + 0x24),
 ];
 
+// The i915-vdec kernel driver (kernel/i915_vdec_drm.h).
+#[repr(C)]
+struct VdecGetparam {
+    param: u64,
+    value: u64,
+}
+#[repr(C)]
+struct VdecGemCreate {
+    size: u64,
+    handle: u32,
+    pad: u32,
+    gpu_addr: u64,
+    mmap_offset: u64,
+}
+#[repr(C)]
+struct VdecExec {
+    handle: u32,
+    batch_len: u32,
+    timeout_ms: u32,
+    pad: u32,
+}
+/// struct drm_version, with the pointers as the kernel sees them.
+#[repr(C)]
+struct DrmVersion {
+    major: i32,
+    minor: i32,
+    patchlevel: i32,
+    name_len: usize,
+    name: *mut u8,
+    date_len: usize,
+    date: *mut u8,
+    desc_len: usize,
+    desc: *mut u8,
+}
+
+pub const VDEC_PARAM_CHIPSET_ID: u64 = 0;
+pub const VDEC_PARAM_SELF_CHECK: u64 = 2;
+
+/// Every ioctl request issued to the i915-vdec kernel driver.
+pub const VDEC_IOCTL_REQUESTS: [u32; 4] = [
+    iowr::<VdecGetparam>(DRM_COMMAND_BASE),
+    iowr::<VdecGemCreate>(DRM_COMMAND_BASE + 1),
+    iow::<VdecExec>(DRM_COMMAND_BASE + 2),
+    iow::<GemClose>(0x09),
+];
+
+/// Name of the kernel driver behind a DRM device, for example `i915`.
+pub fn driver_name(fd: BorrowedFd) -> io::Result<String> {
+    let mut name = [0u8; 64];
+    let mut arg = DrmVersion {
+        major: 0,
+        minor: 0,
+        patchlevel: 0,
+        name_len: name.len(),
+        name: name.as_mut_ptr(),
+        date_len: 0,
+        date: std::ptr::null_mut(),
+        desc_len: 0,
+        desc: std::ptr::null_mut(),
+    };
+    // The kernel writes at most `name_len` bytes to `name`, which is a live
+    // buffer of that length; the other strings are not asked for.
+    ioctl(fd, iowr::<DrmVersion>(0x00), &mut arg)?;
+    let len = arg.name_len.min(name.len());
+    Ok(String::from_utf8_lossy(&name[..len]).into_owned())
+}
+
+pub fn vdec_getparam(fd: BorrowedFd, param: u64) -> io::Result<u64> {
+    let mut arg = VdecGetparam { param, value: 0 };
+    ioctl(fd, VDEC_IOCTL_REQUESTS[0], &mut arg)?;
+    Ok(arg.value)
+}
+
+/// Creates a buffer; returns its handle, its GPU address and the offset to
+/// map it at.
+pub fn vdec_gem_create(fd: BorrowedFd, size: u64) -> io::Result<(u32, u64, u64)> {
+    let mut arg = VdecGemCreate { size, handle: 0, pad: 0, gpu_addr: 0, mmap_offset: 0 };
+    ioctl(fd, VDEC_IOCTL_REQUESTS[1], &mut arg)?;
+    Ok((arg.handle, arg.gpu_addr, arg.mmap_offset))
+}
+
+/// Runs a batch and waits for it; `TimedOut` if the GPU did not finish.
+pub fn vdec_exec(fd: BorrowedFd, handle: u32, batch_len: u32, timeout_ms: u32) -> io::Result<()> {
+    let mut arg = VdecExec { handle, batch_len, timeout_ms, pad: 0 };
+    ioctl(fd, VDEC_IOCTL_REQUESTS[2], &mut arg)
+}
+
 fn ioctl<T>(fd: BorrowedFd, request: u32, arg: &mut T) -> io::Result<()> {
     loop {
         // SAFETY: `arg` is a live, exclusively borrowed `#[repr(C)]` struct whose
@@ -230,6 +317,11 @@ impl Mapping {
             arg = GemMmapOffset { handle, pad: 0, offset: 0, flags: MMAP_OFFSET_WC, extensions: 0 };
             ioctl(fd, iowr::<GemMmapOffset>(DRM_COMMAND_BASE + 0x24), &mut arg)?;
         }
+        Self::at_offset(fd, arg.offset, len)
+    }
+
+    /// Maps `len` bytes of the device at `offset`, as a buffer's ioctl gave it.
+    pub fn at_offset(fd: BorrowedFd, offset: u64, len: usize) -> io::Result<Self> {
         // SAFETY: a fresh shared mapping at a kernel-chosen address; aliases nothing.
         let ptr = unsafe {
             libc::mmap(
@@ -238,7 +330,7 @@ impl Mapping {
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 fd.as_raw_fd(),
-                arg.offset as libc::off_t,
+                offset as libc::off_t,
             )
         };
         if ptr == libc::MAP_FAILED {

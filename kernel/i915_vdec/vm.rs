@@ -14,7 +14,10 @@ use kernel::{
         Device, //
     },
     dma::Coherent,
-    io::io_write,
+    io::{
+        io_read,
+        io_write, //
+    },
     prelude::*,
     sync::aref::ARef, //
 };
@@ -217,6 +220,54 @@ impl Vm {
         while let Some(binding) = self.retired.pop() {
             self.unreserve(binding.page, binding.pages);
         }
+    }
+
+    fn read(&self, page: usize, index: usize) -> Result<u64> {
+        Ok(io_read!(self.tables, [try: page * ENTRIES + index]))
+    }
+
+    /// Verifies that the tables are exactly what this code wrote: the fixed
+    /// upper levels, and at the lowest level each bound buffer's pages and
+    /// the scratch page everywhere else. `EIO` if anything differs.
+    pub(crate) fn self_check(&self, dev: &Device<Bound>) -> Result {
+        let expect = |page: usize, index: usize, value: u64| -> Result {
+            if self.read(page, index)? == value { Ok(()) } else { Err(EIO) }
+        };
+        let first_directory = (VA_BASE >> 30) as usize;
+        for index in 0..ENTRIES {
+            expect(SCRATCH_PT, index, self.scratch_pte())?;
+            expect(SCRATCH_PD, index, self.table_entry(SCRATCH_PT))?;
+            expect(SCRATCH_PDP, index, self.table_entry(SCRATCH_PD))?;
+            expect(PML4, index, self.table_entry(if index == 0 { PDP } else { SCRATCH_PDP }))?;
+            expect(PDP, index, self.table_entry(if index == first_directory { PD } else { SCRATCH_PD }))?;
+            expect(PD, index, self.table_entry(TABLES + index))?;
+        }
+        // Lowest level: walk the address space in order of the bound buffers.
+        let mut index = 0usize;
+        loop {
+            let next = self.bound.iter().filter(|b| b.page as usize >= index).min_by_key(|b| b.page);
+            let gap_end = next.map_or(VA_PAGES as usize, |b| b.page as usize);
+            while index < gap_end {
+                expect(TABLES, index, self.scratch_pte())?;
+                index += 1;
+            }
+            let Some(binding) = next else { break };
+            let end = (binding.page + binding.pages) as usize;
+            for entry in binding.bo.sg_table(dev)?.iter() {
+                let mut address = entry.dma_address();
+                let mut left = entry.dma_len();
+                while left >= PAGE as u64 && index < end {
+                    expect(TABLES, index, address | PTE_PRESENT_RW | PTE_CACHED)?;
+                    address += PAGE as u64;
+                    left -= PAGE as u64;
+                    index += 1;
+                }
+            }
+            if index != end {
+                return Err(EIO);
+            }
+        }
+        Ok(())
     }
 
     /// The buffer bound at `page`.
