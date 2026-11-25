@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MIT
+
+//! Registers and layouts of the Gen12 video engine, from Intel's public
+//! documentation and the i915 driver.
+
+/// Size of BAR 0: registers in the lower half, the global GTT in the upper.
+pub(crate) const BAR_SIZE: usize = 16 << 20;
+
+/// Video decode engine 0.
+pub(crate) const VCS0: usize = 0x1c0000;
+pub(crate) const RING_TAIL: usize = VCS0 + 0x30;
+pub(crate) const RING_HEAD: usize = VCS0 + 0x34;
+pub(crate) const RING_HWS_PGA: usize = VCS0 + 0x80;
+pub(crate) const RING_MI_MODE: usize = VCS0 + 0x9c;
+pub(crate) const RING_IMR: usize = VCS0 + 0xa8;
+pub(crate) const RING_RESET_CTL: usize = VCS0 + 0xd0;
+pub(crate) const RING_MODE: usize = VCS0 + 0x29c;
+pub(crate) const RING_CONTEXT_STATUS_PTR: usize = VCS0 + 0x3a0;
+pub(crate) const RING_EXECLIST_SQ_CONTENTS: usize = VCS0 + 0x510;
+pub(crate) const RING_EXECLIST_CONTROL: usize = VCS0 + 0x550;
+/// Clock gating control of the video engine; bit 22 keeps one unit's clock on.
+pub(crate) const VDBOX_CGCTL3F10: usize = VCS0 + 0x3f10;
+pub(crate) const STOP_RING: u32 = 1 << 8;
+
+pub(crate) const FORCEWAKE_GT: usize = 0xa188;
+pub(crate) const FORCEWAKE_ACK_GT: usize = 0x130044;
+pub(crate) const FORCEWAKE_MEDIA_VDBOX0: usize = 0xa540;
+pub(crate) const FORCEWAKE_ACK_MEDIA_VDBOX0: usize = 0xd50;
+pub(crate) const RC_CONTROL: usize = 0xa090;
+/// Frequency: software request, control, and the capability register.
+pub(crate) const RPNSWREQ: usize = 0xa008;
+pub(crate) const RP_CONTROL: usize = 0xa024;
+pub(crate) const RP_IDLE_HYSTERESIS: usize = 0xa070;
+pub(crate) const RP_STATE_CAP: usize = 0x145998;
+pub(crate) const GDRST: usize = 0x941c;
+pub(crate) const GRDOM_FULL: u32 = 1 << 0;
+pub(crate) const GRDOM_MEDIA: u32 = 1 << 5;
+pub(crate) const PAT_INDEX: usize = 0x4800;
+pub(crate) const GFX_FLSH_CNTL: usize = 0x101008;
+pub(crate) const GLOBAL_MOCS: usize = 0x4000;
+/// Translation cache invalidation for the video decode engines; bit n is engine n.
+pub(crate) const VD_TLB_INV_CR: usize = 0xcedc;
+
+// Interrupts (the scheme introduced with generation 11).
+pub(crate) const GFX_MSTR_IRQ: usize = 0x190010;
+pub(crate) const GT_INTR_DW1: usize = 0x19001c;
+pub(crate) const VCS_VECS_INTR_ENABLE: usize = 0x190034;
+pub(crate) const INTR_IDENTITY_REG1: usize = 0x190064;
+pub(crate) const IIR_REG_SELECTOR1: usize = 0x190074;
+pub(crate) const VCS0_VCS1_INTR_MASK: usize = 0x1900a8;
+/// The engine switched contexts: raised when ours starts and when it is done.
+pub(crate) const CONTEXT_SWITCH: u32 = 1 << 8;
+
+/// Memory object control table for this generation, as i915 programs it:
+/// (index, value); every other entry gets the value of index 2. Batches
+/// select an entry per buffer through the "attribute" words of their commands.
+pub(crate) const MOCS: [(usize, u32); 30] = [
+    (2, 0x37), (3, 0x05), (4, 0x05), (5, 0x37), (6, 0x17), (7, 0x17), (8, 0x27), (9, 0x27),
+    (10, 0x77), (11, 0x77), (12, 0x57), (13, 0x57), (14, 0x67), (15, 0x67), (16, 0x4005),
+    (17, 0x4005), (18, 0x60037), (19, 0x737), (20, 0x337), (21, 0x137), (22, 0x3b7), (23, 0x7b7),
+    (48, 0x37), (49, 0x05), (50, 0x37), (51, 0x05), (60, 0x37), (61, 0x05), (62, 0x37), (63, 0x37),
+];
+/// The value of MOCS index 2, used for every index not listed.
+pub(crate) const MOCS_UNUSED: u32 = 0x37;
+
+/// Page attribute table as i915 programs it for this generation.
+pub(crate) const PAT: [u32; 8] = [3, 1, 2, 0, 3, 3, 3, 3];
+
+/// Where the global GTT's entries sit in BAR 0, and where in the global
+/// address space the driver puts its three objects (far from anything
+/// firmware set up).
+pub(crate) const GGTT_PTES: usize = 8 << 20;
+pub(crate) const GGTT_BASE: u32 = 0x8000_0000;
+
+pub(crate) const PAGE: usize = 4096;
+pub(crate) const CONTEXT_PAGES: usize = 8;
+pub(crate) const RING_PAGES: usize = 4;
+
+/// Status page slots (in 32-bit words): completion marker, and the context
+/// status buffer with its write index.
+pub(crate) const HWSP_SEQNO: usize = 0x40;
+pub(crate) const HWSP_CSB: usize = 0x10;
+pub(crate) const HWSP_CSB_WRITE: usize = 0x2f;
+pub(crate) const CSB_ENTRIES: u32 = 12;
+
+pub(crate) const PTE_PRESENT_RW: u64 = 0b11;
+/// Page attribute index 4: write-back.
+pub(crate) const PTE_CACHED: u64 = 1 << 7;
+
+/// Value for a "masked" register that sets `bit`: the upper half selects
+/// which of the lower bits the write changes.
+pub(crate) const fn masked_enable(bit: u32) -> u32 {
+    bit << 16 | bit
+}
+
+/// Value for a "masked" register that clears `bit`.
+pub(crate) const fn masked_disable(bit: u32) -> u32 {
+    bit << 16
+}

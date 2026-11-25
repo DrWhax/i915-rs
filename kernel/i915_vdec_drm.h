@@ -24,7 +24,8 @@ struct drm_i915_vdec_getparam {
 /*
  * Creates a zeroed buffer of @size bytes (rounded up to whole pages) and maps
  * it for the GPU at @gpu_addr in the calling client's address space. mmap()
- * the device at @mmap_offset to reach it from the CPU.
+ * the device at @mmap_offset to reach it from the CPU. Closing the handle
+ * (DRM_IOCTL_GEM_CLOSE) takes the buffer away from the GPU again.
  */
 struct drm_i915_vdec_gem_create {
 	__u64 size;
@@ -32,12 +33,6 @@ struct drm_i915_vdec_gem_create {
 	__u32 pad;
 	__u64 gpu_addr;
 	__u64 mmap_offset;
-};
-
-/* Removes a buffer from the GPU's address space and closes its handle. */
-struct drm_i915_vdec_gem_free {
-	__u32 handle;
-	__u32 pad;
 };
 
 /*
@@ -54,16 +49,13 @@ struct drm_i915_vdec_exec {
 
 #define DRM_I915_VDEC_GETPARAM		0x00
 #define DRM_I915_VDEC_GEM_CREATE	0x01
-#define DRM_I915_VDEC_GEM_FREE		0x02
-#define DRM_I915_VDEC_EXEC		0x03
+#define DRM_I915_VDEC_EXEC		0x02
 
 enum {
 	DRM_IOCTL_I915_VDEC_GETPARAM	= DRM_IOWR(DRM_COMMAND_BASE + DRM_I915_VDEC_GETPARAM,
 						   struct drm_i915_vdec_getparam),
 	DRM_IOCTL_I915_VDEC_GEM_CREATE	= DRM_IOWR(DRM_COMMAND_BASE + DRM_I915_VDEC_GEM_CREATE,
 						   struct drm_i915_vdec_gem_create),
-	DRM_IOCTL_I915_VDEC_GEM_FREE	= DRM_IOW(DRM_COMMAND_BASE + DRM_I915_VDEC_GEM_FREE,
-						  struct drm_i915_vdec_gem_free),
 	DRM_IOCTL_I915_VDEC_EXEC	= DRM_IOW(DRM_COMMAND_BASE + DRM_I915_VDEC_EXEC,
 						  struct drm_i915_vdec_exec),
 };
