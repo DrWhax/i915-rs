@@ -72,9 +72,10 @@ impl pci::Driver for VdecPciDriver {
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         pdev.enable_device_mem()?;
         pdev.set_master();
-        // SAFETY: nothing has allocated or mapped DMA memory for this device
-        // yet, as the setter requires: this is the first thing probe does
-        // with DMA, and no other code can reach the device before probe returns.
+        // SAFETY: the setter must not race with DMA allocation or mapping for
+        // this device. This binding has done none yet and nothing can reach
+        // it before probe returns. Files left open from an earlier binding
+        // can at most still be freeing memory, which does not consult the mask.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::new::<39>())? };
 
         let bar = pdev.iomap_region_sized::<BAR_SIZE>(0, c"i915_vdec")?;

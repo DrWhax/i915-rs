@@ -17,6 +17,9 @@ pub(crate) const RING_MODE: usize = VCS0 + 0x29c;
 pub(crate) const RING_CONTEXT_STATUS_PTR: usize = VCS0 + 0x3a0;
 pub(crate) const RING_EXECLIST_SQ_CONTENTS: usize = VCS0 + 0x510;
 pub(crate) const RING_EXECLIST_CONTROL: usize = VCS0 + 0x550;
+/// Twelve slots naming registers that unprivileged batches may write.
+pub(crate) const RING_FORCE_TO_NONPRIV: usize = VCS0 + 0x4d0;
+pub(crate) const NONPRIV_SLOTS: usize = 12;
 /// Clock gating control of the video engine; bit 22 keeps one unit's clock on.
 pub(crate) const VDBOX_CGCTL3F10: usize = VCS0 + 0x3f10;
 pub(crate) const STOP_RING: u32 = 1 << 8;
@@ -60,6 +63,8 @@ pub(crate) const PAT: [u32; 8] = [3, 1, 2, 0, 3, 3, 3, 3];
 /// firmware set up).
 pub(crate) const GGTT_PTES: usize = 8 << 20;
 pub(crate) const GGTT_BASE: u32 = 0x8000_0000;
+/// Entries in the global GTT: the upper half of BAR 0, eight bytes each.
+pub(crate) const GGTT_ENTRIES: usize = (BAR_SIZE - GGTT_PTES) / 8;
 
 pub(crate) const PAGE: usize = 4096;
 pub(crate) const CONTEXT_PAGES: usize = 8;

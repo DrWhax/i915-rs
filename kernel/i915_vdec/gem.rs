@@ -50,7 +50,7 @@ impl gem::DriverObject for BoData {
     /// The client closed its handle: the GPU loses the buffer.
     fn close(obj: &Bo, file: &gem::DriverFile<Self>) {
         if file.inner().id() == obj.owner {
-            file.inner().unbind(obj.page);
+            file.inner().unbind(obj);
         }
     }
 }

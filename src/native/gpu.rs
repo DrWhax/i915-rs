@@ -44,6 +44,8 @@ const GRDOM_MEDIA: u32 = 1 << 5;
 const PAT_INDEX: usize = 0x4800;
 const GFX_FLSH_CNTL: usize = 0x101008;
 const GLOBAL_MOCS: usize = 0x4000;
+/// Translation cache invalidation for the video decode engines; bit n is engine n.
+const VD_TLB_INV_CR: usize = 0xcedc;
 // Interrupts (the scheme introduced with generation 11).
 const GFX_MSTR_IRQ: usize = 0x190010;
 const GT_INTR_DW1: usize = 0x19001c;
@@ -71,6 +73,10 @@ const MOCS: [(usize, u32); 30] = [
 /// address space we put our three objects (far from anything firmware set up).
 const GGTT_PTES: usize = 8 << 20;
 pub const GGTT_BASE: u64 = 0x8000_0000;
+/// Entries in the global GTT: the upper 8 MiB of BAR 0, eight bytes each.
+const GGTT_ENTRIES: usize = (8 << 20) / 8;
+/// Twelve slots naming registers that unprivileged batches may write.
+const RING_FORCE_TO_NONPRIV: usize = VCS0 + 0x4d0;
 
 /// GPU virtual address of the arena's first byte. The arena is mapped
 /// linearly from here, page by page, as buffers are allocated.
@@ -158,6 +164,11 @@ pub struct Gpu {
     upper_tables: Vec<u8>,
     /// Free extents of the arena as (offset, length), sorted by offset.
     free: Vec<(usize, usize)>,
+    /// Extents handed out by `alloc` and not yet released: offset to length.
+    live: std::collections::BTreeMap<usize, usize>,
+    /// Set when the engine could not be brought back after a hang. Nothing
+    /// runs after that.
+    dead: bool,
     hwsp_ggtt: u32,
     context_ggtt: u32,
     ring_ggtt: u32,
@@ -272,6 +283,8 @@ impl Gpu {
             scratch_tables: 0,
             upper_tables: Vec::new(),
             free: vec![(data_start, len - data_start)],
+            live: std::collections::BTreeMap::new(),
+            dead: false,
             hwsp_ggtt: GGTT_BASE as u32,
             context_ggtt: GGTT_BASE as u32 + PAGE as u32,
             ring_ggtt: GGTT_BASE as u32 + ((1 + CONTEXT_PAGES) * PAGE) as u32,
@@ -328,6 +341,16 @@ impl Gpu {
             self.mmio.write32(GLOBAL_MOCS + 4 * i, value);
         }
 
+        // Without an IOMMU, the global GTT's leftover entries (from firmware
+        // or an earlier driver) point at physical memory that now belongs to
+        // others. Nothing unprivileged can reach the global GTT, but nothing
+        // should be there to reach either.
+        if self.vfio.is_none() {
+            for index in 0..GGTT_ENTRIES {
+                self.mmio.write64(GGTT_PTES + index * 8, 0);
+            }
+        }
+
         // Global GTT: status page, context, ring.
         let objects = [(self.hwsp, 1), (self.context, CONTEXT_PAGES), (self.ring, RING_PAGES)];
         let mut index = (GGTT_BASE >> 12) as usize;
@@ -355,6 +378,10 @@ impl Gpu {
         // in the video engine running that its gating logic stops wrongly.
         self.mmio.write32(VDBOX_CGCTL3F10, self.mmio.read32(VDBOX_CGCTL3F10) | 1 << 22);
 
+        // No register is open to unprivileged batches.
+        for slot in 0..12 {
+            self.mmio.write32(RING_FORCE_TO_NONPRIV + 4 * slot, 0);
+        }
         self.mmio.write32(RING_MODE, masked_enable(1 << 3));
         self.mmio.write32(RING_MI_MODE, masked_disable(STOP_RING));
         self.mmio.write32(RING_HWS_PGA, self.hwsp_ggtt);
@@ -583,11 +610,19 @@ impl Gpu {
         }
         self.arena.zero(offset, len)?;
         self.set_ptes(offset, len, true)?;
+        self.live.insert(offset, len);
         Ok(offset)
     }
 
-    /// Returns memory from `alloc`; the GPU can no longer reach it.
+    /// Returns memory from `alloc`: its page table entries go back to the
+    /// scratch page, and the engine's cached translations are dropped before
+    /// the next batch. Anything that is not exactly an extent `alloc` handed
+    /// out is ignored.
     pub fn release(&mut self, offset: usize, len: usize) {
+        if self.live.get(&offset) != Some(&len) {
+            return;
+        }
+        self.live.remove(&offset);
         let _ = self.set_ptes(offset, len, false);
         let at = self.free.partition_point(|&(o, _)| o < offset);
         self.free.insert(at, (offset, len));
@@ -602,12 +637,37 @@ impl Gpu {
         }
     }
 
+    /// Fails unless `offset..offset + len` lies inside one extent that
+    /// `alloc` handed out: the driver's own structures (page tables, context,
+    /// ring) share the arena and must stay out of reach of buffer access.
+    fn check_live(&self, offset: usize, len: usize) -> io::Result<()> {
+        let inside = self
+            .live
+            .range(..=offset)
+            .next_back()
+            .is_some_and(|(&start, &extent)| offset.checked_add(len).is_some_and(|end| end <= start + extent));
+        if inside {
+            Ok(())
+        } else {
+            Err(io::Error::new(io::ErrorKind::InvalidInput, "access outside an allocated extent"))
+        }
+    }
+
     pub fn write(&self, offset: usize, data: &[u8]) -> io::Result<()> {
+        self.check_live(offset, data.len())?;
         self.arena.write(offset, data)
     }
 
     pub fn read(&self, offset: usize, out: &mut [u8]) -> io::Result<()> {
+        self.check_live(offset, out.len())?;
         self.arena.read(offset, out)
+    }
+
+    /// Makes the engine forget every address translation it has cached, so
+    /// that page table changes since the last batch take effect.
+    fn invalidate_tlb(&self) -> io::Result<()> {
+        self.mmio.write32(VD_TLB_INV_CR, masked_enable(1));
+        wait_for(Duration::from_millis(4), "translation cache invalidation", || self.mmio.read32(VD_TLB_INV_CR) & 1 == 0)
     }
 
     /// True once the engine has switched our context out and saved it.
@@ -621,6 +681,16 @@ impl Gpu {
     /// Runs the batch at GPU address `batch` on the video engine and waits
     /// for it. On a hang the engine is reset and an error returned.
     pub fn execute(&mut self, batch: u64, limit: Duration) -> io::Result<()> {
+        if self.dead {
+            return Err(io::Error::other("the GPU did not reset after a hang and is no longer used"));
+        }
+        // A batch starts inside a buffer we handed out, never in our own structures.
+        let start = batch.checked_sub(VA_BASE).and_then(|o| usize::try_from(o).ok());
+        match start {
+            Some(offset) => self.check_live(offset, 8)?,
+            None => return Err(io::Error::new(io::ErrorKind::InvalidInput, "batch address outside the arena")),
+        }
+        self.invalidate_tlb()?;
         self.seqno = self.seqno.wrapping_add(1);
         // The ring: enter the batch without privileges, then leave a
         // completion marker in the status page.
@@ -646,6 +716,10 @@ impl Gpu {
         reg(0x07, (ring.len() * 4) as u32)?;
         reg(0x09, self.ring_ggtt)?;
         reg(0x0b, ((RING_PAGES - 1) * PAGE) as u32 | 1)?;
+        // The page table root, afresh each time rather than as last saved.
+        let pml4 = self.arena.phys(self.pml4)?;
+        reg(0x31, (pml4 >> 32) as u32)?;
+        reg(0x33, pml4 as u32)?;
 
         // Context descriptor: valid, privileged ring, 4-level tables, force a
         // restore (so page table changes are seen); context id 1 on video class 0.
@@ -684,7 +758,11 @@ impl Gpu {
                 self.mmio.read32(RING_TAIL),
                 self.mmio.read32(RING_MI_MODE)
             );
-            self.recover()?;
+            if let Err(reset) = self.recover() {
+                // An engine in an unknown state must not be given more work.
+                self.dead = true;
+                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{detail}; and the GPU did not reset: {reset}")));
+            }
             return Err(io::Error::new(io::ErrorKind::TimedOut, detail));
         }
         self.fresh_context = false;
@@ -692,5 +770,23 @@ impl Gpu {
             eprintln!("GT frequency while decoding: {} MHz", (self.mmio.read32(RPSTAT) >> 23) * 50 / 3);
         }
         Ok(())
+    }
+}
+
+impl Drop for Gpu {
+    /// Stops the GPU before the memory it uses goes away: a full reset, then
+    /// our global GTT entries cleared. Without this, an engine caught in the
+    /// middle of a batch would go on reading page tables and writing pictures
+    /// in memory that has been returned to the system (direct mode; behind an
+    /// IOMMU the kernel revokes the device's access when our handles close).
+    /// A process that is killed gets no chance to do this.
+    fn drop(&mut self) {
+        self.mmio.write32(GDRST, GRDOM_FULL);
+        let _ = wait_for(Duration::from_millis(500), "GT reset", || self.mmio.read32(GDRST) & GRDOM_FULL == 0);
+        let first = (GGTT_BASE >> 12) as usize;
+        for index in first..first + 1 + CONTEXT_PAGES + RING_PAGES {
+            self.mmio.write64(GGTT_PTES + index * 8, 0);
+        }
+        self.mmio.write32(GFX_FLSH_CNTL, 1);
     }
 }

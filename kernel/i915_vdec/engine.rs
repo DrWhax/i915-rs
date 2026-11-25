@@ -43,6 +43,12 @@ pub(crate) struct Engine<'bound> {
     hwsp: Coherent<[u32]>,
     context: Coherent<[u32]>,
     ring: Coherent<[u32]>,
+    /// What every global GTT entry other than ours points at.
+    ggtt_scratch: Coherent<[u32]>,
+    /// The client whose batch ran last: the context image carries its state.
+    last_client: u64,
+    /// Batches that did not finish, for rationing the log.
+    hangs: u64,
     seqno: u32,
     /// True until the context has run once: there is no saved state to restore.
     fresh_context: bool,
@@ -62,6 +68,9 @@ impl<'bound> Engine<'bound> {
             hwsp: words(1)?,
             context: words(CONTEXT_PAGES)?,
             ring: words(RING_PAGES)?,
+            ggtt_scratch: words(1)?,
+            last_client: 0,
+            hangs: 0,
             seqno: 0,
             fresh_context: true,
             dead: false,
@@ -121,6 +130,15 @@ impl<'bound> Engine<'bound> {
             self.wr(GLOBAL_MOCS + 4 * i, value)?;
         }
 
+        // The global GTT still holds whatever firmware and earlier drivers
+        // mapped, by now pointing at memory that belongs to others. Nothing
+        // unprivileged can reach it, but nothing should be there to reach
+        // either: every entry goes to a page of ours.
+        let scratch = self.ggtt_scratch.dma_address() | 1;
+        for index in 0..GGTT_ENTRIES {
+            self.bar.try_write64(scratch, GGTT_PTES + index * 8)?;
+        }
+
         // Global GTT: status page, context, ring, in that order from GGTT_BASE.
         let objects = [
             (self.hwsp.dma_address(), 1),
@@ -136,6 +154,13 @@ impl<'bound> Engine<'bound> {
             }
         }
         self.flush_ggtt()?;
+        // The table must really reach as far as we assume it does.
+        let last = (GGTT_BASE >> 12) as usize + GGTT_PAGES - 1;
+        let expected = (self.ring.dma_address() + ((RING_PAGES - 1) * PAGE) as u64) | 1;
+        if self.bar.try_read64(GGTT_PTES + last * 8)? != expected {
+            dev_err!(self.pdev, "the global GTT is smaller than this driver assumes\n");
+            return Err(ENODEV);
+        }
 
         self.start_engine()
     }
@@ -173,9 +198,18 @@ impl<'bound> Engine<'bound> {
         self.wr(RING_HWS_PGA, HWSP_GGTT)?;
         self.rd(RING_HWS_PGA)?;
         self.wr(RING_CONTEXT_STATUS_PTR, 0xffff << 16 | reset_index << 8 | reset_index)?;
+        // No register is open to unprivileged batches.
+        for slot in 0..NONPRIV_SLOTS {
+            self.wr(RING_FORCE_TO_NONPRIV + 4 * slot, 0)?;
+        }
+        self.init_context()
+    }
 
-        // The context image: a per-process status page, then register state
-        // in the layout the engine saves and restores.
+    /// Writes a pristine context image: a per-process status page, then
+    /// register state in the layout the engine saves and restores. Done at
+    /// start and whenever the client changes, so that no engine state set by
+    /// one client's batches is restored for another.
+    fn init_context(&mut self) -> Result {
         Self::zero(&self.context)?;
         let load_registers = |count: u32| 0x22 << 23 | (2 * count - 1) | 1 << 12 | 1 << 19;
         self.context_reg(1, load_registers(13))?;
@@ -239,11 +273,15 @@ impl<'bound> Engine<'bound> {
     /// top-level page table is at bus address `pml4`, and waits for it.
     /// `ETIMEDOUT` if it did not finish within `limit`; the engine has then
     /// been reset.
-    pub(crate) fn execute(&mut self, pml4: u64, batch: u64, limit: Delta) -> Result {
+    pub(crate) fn execute(&mut self, client: u64, pml4: u64, batch: u64, limit: Delta) -> Result {
         if self.dead {
             return Err(ENODEV);
         }
         self.invalidate_tlb()?;
+        if client != self.last_client {
+            self.init_context()?;
+            self.last_client = client;
+        }
         self.seqno = self.seqno.wrapping_add(1);
         // The ring: enter the batch without privileges, then leave a
         // completion marker in the status page.
@@ -283,13 +321,17 @@ impl<'bound> Engine<'bound> {
         let seqno = self.seqno;
         let done = read_poll_timeout(|| self.finished(seqno), |&done| done, Delta::from_micros(50), limit);
         if let Err(e) = done {
-            dev_warn!(
-                self.pdev,
-                "batch did not finish ({:?}): head {:#x} tail {:#x}, resetting the engine\n",
-                e,
-                self.rd(RING_HEAD).unwrap_or(0),
-                self.rd(RING_TAIL).unwrap_or(0)
-            );
+            self.hangs += 1;
+            // Any client can cause this at will: do not let it fill the log.
+            if self.hangs <= 8 || self.hangs.is_power_of_two() {
+                dev_warn!(
+                    self.pdev,
+                    "batch did not finish ({:?}): head {:#x} tail {:#x}, resetting the engine\n",
+                    e,
+                    self.rd(RING_HEAD).unwrap_or(0),
+                    self.rd(RING_TAIL).unwrap_or(0)
+                );
+            }
             if self.recover().is_err() {
                 self.wedge();
             }
@@ -316,6 +358,9 @@ impl<'bound> Engine<'bound> {
     /// so that nothing it still does can reach memory we release later.
     fn wedge(&mut self) {
         self.dead = true;
+        // Whatever the bus-master switch below achieves, nothing the GPU
+        // could reach is freed from now on.
+        crate::vm::set_wedged();
         let config = self.pdev.config_space();
         const COMMAND: usize = 4;
         const BUS_MASTER: u16 = 1 << 2;
@@ -334,9 +379,9 @@ impl<'bound> Engine<'bound> {
         let stopped = (|| -> Result {
             self.wr(GDRST, GRDOM_FULL)?;
             self.wait_reg(GDRST, GRDOM_FULL, 0, Delta::from_millis(500))?;
-            // Our global GTT entries must not outlive the memory behind them.
-            for index in 0..GGTT_PAGES {
-                self.bar.try_write64(0, GGTT_PTES + ((GGTT_BASE >> 12) as usize + index) * 8)?;
+            // No global GTT entry may outlive the memory behind it.
+            for index in 0..GGTT_ENTRIES {
+                self.bar.try_write64(0, GGTT_PTES + index * 8)?;
             }
             self.flush_ggtt()?;
             self.wr(FORCEWAKE_MEDIA_VDBOX0, masked_disable(1))?;
@@ -346,5 +391,14 @@ impl<'bound> Engine<'bound> {
             self.dead = false;
             self.wedge();
         }
+    }
+}
+
+impl Drop for Engine<'_> {
+    /// Unbinding stops the GPU explicitly; this covers every other way the
+    /// engine can go away (a probe that fails after bring-up, for one), so
+    /// that the hardware never keeps pointers to memory that is being freed.
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }

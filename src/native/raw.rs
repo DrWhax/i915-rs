@@ -169,9 +169,10 @@ impl Vfio {
     /// Takes away the device's access to `size` bytes at bus address `iova`.
     pub fn unmap(&self, iova: u64, size: u64) -> io::Result<()> {
         // struct vfio_iommu_type1_dma_unmap: argsz, flags, iova, size.
-        let unmap: [u64; 3] = [24, iova, size];
-        // SAFETY: `unmap` is live and laid out as this ioctl's argument.
-        if unsafe { libc::ioctl(self.container.as_raw_fd(), VFIO_IOMMU_UNMAP_DMA as _, unmap.as_ptr()) } < 0 {
+        let mut unmap: [u64; 3] = [24, iova, size];
+        // SAFETY: `unmap` is live, exclusively ours and laid out as this
+        // ioctl's argument; the kernel writes the unmapped size back into it.
+        if unsafe { libc::ioctl(self.container.as_raw_fd(), VFIO_IOMMU_UNMAP_DMA as _, unmap.as_mut_ptr()) } < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())

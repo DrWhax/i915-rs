@@ -248,3 +248,70 @@ fn kernel_driver_survives_use_after_close() {
     }
     dev.self_check().unwrap();
 }
+
+/// An unprivileged batch must not be able to continue executing from the
+/// global GTT, where the driver's ring and context live (and, after another
+/// driver, possibly stale mappings of anything). The batch plants an "end of
+/// batch" in its scratch page, then jumps to the ring's global address with
+/// the address-space bit asking for the global GTT. If the hardware honours
+/// that bit, it re-runs the ring, which re-enters the batch for ever; if it
+/// stays in the client's address space, it finds the planted end and stops.
+#[test]
+fn unprivileged_batch_cannot_jump_into_the_global_gtt() {
+    use i915_vdec::native::gpu::GGTT_BASE;
+    let dev = device();
+    if dev.is_i915() {
+        return;
+    }
+    let ctx = dev.create_context().unwrap();
+    let batch = dev.create_bo(4096).unwrap();
+    let witness = dev.create_bo(4096).unwrap();
+    // Status page, eight context pages, then the ring.
+    let ring = GGTT_BASE + 9 * 4096;
+    let seen = witness.addr(0).unwrap();
+    const MI_BATCH_BUFFER_START_GGTT: u32 = 0x31 << 23 | 1; // bit 8 clear: global GTT
+    let cmds = [
+        // Lands in the scratch page, which every unmapped address shares.
+        MI_STORE_DATA_IMM, ring as u32, 0, MI_BATCH_BUFFER_END,
+        MI_STORE_DATA_IMM, seen as u32, (seen >> 32) as u32, 0x0b5e_55ed,
+        MI_BATCH_BUFFER_START_GGTT, ring as u32, 0,
+        MI_BATCH_BUFFER_END,
+    ];
+    batch.map().unwrap().write(0, &words(&cmds)).unwrap();
+    ctx.exec_video(&batch, (cmds.len() * 4) as u32, &[Access::Write(&witness)])
+        .expect("the batch hung: the jump into the global GTT was honoured");
+    let mut out = [0u8; 4];
+    witness.map().unwrap().read(0, &mut out).unwrap();
+    assert_eq!(u32::from_le_bytes(out), 0x0b5e_55ed, "the batch did not run");
+    dev.self_check().unwrap();
+}
+
+/// The DRM core can put buffers into a client's handle table that are not
+/// the kernel driver's own objects ("dumb" buffers on the card node). The
+/// driver must refuse to run them, not mistake them for its own.
+#[test]
+fn kernel_driver_rejects_handles_it_did_not_create() {
+    let render = device();
+    if render.is_i915() || render.is_native() {
+        return;
+    }
+    // Dumb buffers need the card node that belongs to the render node.
+    let node = i915_vdec::test_device();
+    let name = node.rsplit('/').next().unwrap();
+    let cards = std::fs::read_dir(format!("/sys/class/drm/{name}/device/drm")).unwrap();
+    let card = cards.filter_map(|e| e.ok()).map(|e| e.file_name().into_string().unwrap()).find(|n| n.starts_with("card"));
+    let Some(card) = card else { return };
+    let Ok(dev) = Device::open(format!("/dev/dri/{card}")) else {
+        return; // no access to the card node
+    };
+    // Give the driver records to confuse the foreign buffer with.
+    let _own = dev.create_bo(4096).unwrap();
+    match dev.exec_foreign_buffer() {
+        Ok(ran) => {
+            let err = ran.expect_err("a buffer the driver did not create ran as a batch");
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        }
+        Err(e) => eprintln!("could not create a dumb buffer ({e}); nothing to test"),
+    }
+    dev.self_check().unwrap();
+}

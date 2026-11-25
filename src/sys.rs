@@ -184,6 +184,26 @@ pub fn driver_name(fd: BorrowedFd) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&name[..len]).into_owned())
 }
 
+/// struct drm_mode_create_dumb.
+#[repr(C)]
+struct CreateDumb {
+    height: u32,
+    width: u32,
+    bpp: u32,
+    flags: u32,
+    handle: u32,
+    pitch: u32,
+    size: u64,
+}
+
+/// Creates a "dumb" buffer through the DRM core and returns its handle. For
+/// tests: such a buffer is not one of the driver's own objects.
+pub fn dumb_create(fd: BorrowedFd, width: u32, height: u32) -> io::Result<u32> {
+    let mut arg = CreateDumb { height, width, bpp: 32, flags: 0, handle: 0, pitch: 0, size: 0 };
+    ioctl(fd, iowr::<CreateDumb>(0xb2), &mut arg)?;
+    Ok(arg.handle)
+}
+
 pub fn vdec_getparam(fd: BorrowedFd, param: u64) -> io::Result<u64> {
     let mut arg = VdecGetparam { param, value: 0 };
     ioctl(fd, VDEC_IOCTL_REQUESTS[0], &mut arg)?;

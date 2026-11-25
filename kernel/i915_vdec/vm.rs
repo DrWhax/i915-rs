@@ -19,7 +19,13 @@ use kernel::{
         io_write, //
     },
     prelude::*,
-    sync::aref::ARef, //
+    sync::{
+        aref::ARef,
+        atomic::{
+            ordering::Relaxed,
+            AtomicFlag, //
+        }, //
+    }, //
 };
 
 use crate::{
@@ -46,8 +52,33 @@ const TABLE_COUNT: usize = VA_PAGES as usize / ENTRIES;
 
 struct Binding {
     bo: ARef<Bo>,
+    /// The client's handle for the buffer, once it has one. Batches are
+    /// submitted by handle, and only handles recorded here are accepted: the
+    /// DRM core can put objects that are not ours into a file's handle table
+    /// (dumb buffers, imported dma-bufs), and those must never be taken for
+    /// one of our buffers.
+    handle: Option<u32>,
     page: u32,
     pages: u32,
+}
+
+/// Most buffers a client can have bound at a time. Bounds the bookkeeping
+/// (linear scans) and the kernel memory it takes.
+pub(crate) const MAX_BUFFERS: usize = 4096;
+
+/// Set when a GPU could not be reset and may still be running: from then on
+/// no memory it could reach is ever released (see [`wedged`]).
+static WEDGED: AtomicFlag = AtomicFlag::new(false);
+
+/// Records that a GPU may be running out of control.
+pub(crate) fn set_wedged() {
+    WEDGED.store(true, Relaxed);
+}
+
+/// True once a GPU could not be reset. Buffers and page tables are then
+/// leaked instead of freed: a GPU that still runs must not find them reused.
+pub(crate) fn wedged() -> bool {
+    WEDGED.load(Relaxed)
 }
 
 pub(crate) struct Vm {
@@ -60,7 +91,7 @@ pub(crate) struct Vm {
 
 impl Vm {
     pub(crate) fn new(dev: &Device<Bound>) -> Result<Self> {
-        let tables = Coherent::<u64>::zeroed_slice(dev, (TABLES + TABLE_COUNT) * ENTRIES, GFP_KERNEL)?;
+        let tables = Coherent::<u64>::zeroed_slice(dev, (TABLES + TABLE_COUNT) * ENTRIES, GFP_KERNEL_ACCOUNT)?;
         let mut free = KVec::new();
         free.push((0, VA_PAGES), GFP_KERNEL)?;
         let vm = Self { tables, free, bound: KVec::new(), retired: KVec::new() };
@@ -167,6 +198,9 @@ impl Vm {
         if page.checked_add(pages).is_none_or(|end| end > VA_PAGES) {
             return Err(EINVAL);
         }
+        if self.bound.len() >= MAX_BUFFERS {
+            return Err(ENOSPC);
+        }
         self.bound.reserve(1, GFP_KERNEL)?;
         // Room to retire every bound buffer later without allocating.
         self.retired.reserve(self.bound.len() + 1, GFP_KERNEL)?;
@@ -186,28 +220,65 @@ impl Vm {
             // The buffer must cover its whole range.
             if index == end { Ok(()) } else { Err(EINVAL) }
         })();
+        let binding = Binding { bo, handle: None, page, pages };
         if let Err(e) = mapped {
+            // Some entries may have been written, and a batch of this client
+            // may be running: the buffer has to wait for the next reap like
+            // any other that is taken away.
             self.set_scratch(page, pages);
+            self.retire(binding);
             return Err(e);
         }
         // Cannot fail: capacity was reserved above.
-        self.bound.push(Binding { bo, page, pages }, GFP_KERNEL)?;
+        if let Err(unpushed) = self.bound.push_within_capacity(binding) {
+            self.retire(unpushed.0);
+            return Err(ENOMEM);
+        }
         Ok(())
     }
 
-    /// Takes the buffer bound at `page` away from the GPU. Its memory stays
-    /// allocated until [`Vm::reap`], because the engine may still hold
-    /// translations to it.
-    pub(crate) fn unbind(&mut self, page: u32) {
-        let Some(slot) = self.bound.iter().position(|b| b.page == page) else { return };
-        let Ok(binding) = self.bound.remove(slot) else { return };
-        self.set_scratch(binding.page, binding.pages);
+    fn retire(&mut self, binding: Binding) {
         // Room was reserved when the buffer was bound. Should that ever not
         // hold, leak the buffer: releasing it now could leave the engine with
         // a translation to freed memory.
         if let Err(unpushed) = self.retired.push_within_capacity(binding) {
             core::mem::forget(unpushed);
         }
+    }
+
+    /// Records the handle the client got for the buffer bound at `page`.
+    pub(crate) fn set_handle(&mut self, page: u32, handle: u32) {
+        if let Some(binding) = self.bound.iter_mut().find(|b| b.page == page) {
+            binding.handle = Some(handle);
+        }
+    }
+
+    /// GPU address and size in bytes of the buffer this client holds as
+    /// `handle`, if it is one of ours and still bound.
+    pub(crate) fn lookup(&self, handle: u32) -> Option<(u64, usize)> {
+        self.bound
+            .iter()
+            .find(|b| b.handle == Some(handle))
+            .map(|b| (Self::address(b.page), b.pages as usize * PAGE))
+    }
+
+    /// Takes the buffer bound at `page` away from the GPU. Its memory stays
+    /// allocated until [`Vm::reap`], because the engine may still hold
+    /// translations to it.
+    pub(crate) fn unbind(&mut self, bo: &Bo) {
+        // By identity: the same address range may since have gone to another buffer.
+        let Some(slot) = self.bound.iter().position(|b| core::ptr::eq(&*b.bo, bo)) else { return };
+        let Ok(binding) = self.bound.remove(slot) else { return };
+        self.set_scratch(binding.page, binding.pages);
+        self.retire(binding);
+    }
+
+    /// Like [`Vm::unbind`], for a buffer that has no handle yet.
+    pub(crate) fn unbind_page(&mut self, page: u32) {
+        let Some(slot) = self.bound.iter().position(|b| b.page == page && b.handle.is_none()) else { return };
+        let Ok(binding) = self.bound.remove(slot) else { return };
+        self.set_scratch(binding.page, binding.pages);
+        self.retire(binding);
     }
 
     pub(crate) fn has_retired(&self) -> bool {
@@ -217,9 +288,18 @@ impl Vm {
     /// Releases unbound buffers. The caller guarantees that the engine is
     /// idle and that its translation cache was invalidated since.
     pub(crate) fn reap(&mut self) {
+        if wedged() {
+            return;
+        }
         while let Some(binding) = self.retired.pop() {
             self.unreserve(binding.page, binding.pages);
         }
+    }
+
+    /// Gives up every buffer and the page tables without freeing them. For
+    /// when a GPU that could not be reset may still be using them.
+    pub(crate) fn leak(self) {
+        core::mem::forget(self);
     }
 
     fn read(&self, page: usize, index: usize) -> Result<u64> {
@@ -273,10 +353,5 @@ impl Vm {
     /// The buffer bound at `page`.
     pub(crate) fn bound_object(&self, page: u32) -> Option<ARef<Bo>> {
         self.bound.iter().find(|b| b.page == page).map(|b| b.bo.clone())
-    }
-
-    /// True if a buffer is bound at `page`.
-    pub(crate) fn is_bound(&self, page: u32) -> bool {
-        self.bound.iter().any(|b| b.page == page)
     }
 }

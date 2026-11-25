@@ -38,17 +38,20 @@ use crate::{
     regs::PAGE,
     vm::{
         Vm,
+        wedged,
         VA_PAGES, //
     },
 };
 
 static NEXT_CLIENT: Atomic<u64> = Atomic::new(1);
 
-/// Longest a batch may run, whatever the client asks for.
-const MAX_TIMEOUT_MS: u32 = 10_000;
+/// Longest a batch may run, whatever the client asks for. The engine is
+/// shared and the wait cannot be interrupted, so this is also how long one
+/// client can hold everyone else up with a batch that never ends.
+const MAX_TIMEOUT_MS: u32 = 2_000;
 
 /// One open file: a client with its own GPU address space.
-#[pin_data]
+#[pin_data(PinnedDrop)]
 pub(crate) struct File {
     id: u64,
     /// Created on first use, when the device is known to be bound.
@@ -72,15 +75,29 @@ impl drm::file::DriverFile for File {
     }
 }
 
+#[pinned_drop]
+impl PinnedDrop for File {
+    fn drop(self: Pin<&mut Self>) {
+        // No batch of this client is running: a running EXEC holds the file
+        // open. So its buffers and page tables can go, unless a GPU is out
+        // of control, in which case nothing it might reach is ever freed.
+        if wedged() {
+            if let Some(vm) = self.vm.lock().take() {
+                vm.leak();
+            }
+        }
+    }
+}
+
 impl File {
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
 
-    /// Takes the buffer at `page` of this client's address space away from the GPU.
-    pub(crate) fn unbind(&self, page: u32) {
+    /// Takes `bo` away from the GPU, if it is bound in this client's address space.
+    pub(crate) fn unbind(&self, bo: &Bo) {
         if let Some(vm) = &mut *self.vm.lock() {
-            vm.unbind(page);
+            vm.unbind(bo);
         }
     }
 
@@ -157,11 +174,16 @@ impl File {
         // `BoData::close`, which takes the vm lock.
         match bo.create_handle(file) {
             Ok(handle) => {
+                if let Some(vm) = &mut *this.vm.lock() {
+                    vm.set_handle(first, handle);
+                }
                 req.handle = handle;
                 Ok(0)
             }
             Err(e) => {
-                this.unbind(first);
+                if let Some(vm) = &mut *this.vm.lock() {
+                    vm.unbind_page(first);
+                }
                 Err(e)
             }
         }
@@ -173,34 +195,30 @@ impl File {
         req: &mut uapi::drm_i915_vdec_exec,
         file: &DrmFile,
     ) -> Result<u32> {
-        let bo = Bo::lookup_handle(file, req.handle)?;
         let this = file.inner();
-        if bo.owner != this.id {
-            return Err(EACCES);
-        }
         let len = req.batch_len as usize;
-        if len == 0 || len % 8 != 0 || len > bo.size() {
-            return Err(EINVAL);
-        }
         let limit = Delta::from_millis(req.timeout_ms.clamp(1, MAX_TIMEOUT_MS).into());
 
         // One batch at a time: the engine is ours until the batch is done.
         let mut engine = reg.engine.lock();
-        let pml4 = {
+        let (pml4, batch) = {
             let mut guard = this.vm.lock();
-            let vm = (*guard).as_mut().ok_or(EINVAL)?;
-            if !vm.is_bound(bo.page) {
-                return Err(ENOENT);
+            let vm = (*guard).as_mut().ok_or(ENOENT)?;
+            // The handle is looked up in our own records, never in the DRM
+            // handle table, which can hold objects that are not ours.
+            let (address, size) = vm.lookup(req.handle).ok_or(ENOENT)?;
+            if len == 0 || len % 8 != 0 || len > size {
+                return Err(EINVAL);
             }
             // The engine is idle. Invalidate its translations, then release
             // what the client unbound earlier.
             engine.invalidate_tlb()?;
             vm.reap();
-            vm.pml4()
+            (vm.pml4(), address)
         };
         // Without the vm lock, so that the client can close handles
         // meanwhile; those buffers only become scratch for the GPU.
-        engine.execute(pml4, Vm::address(bo.page), limit)?;
+        engine.execute(this.id, pml4, batch, limit)?;
         Ok(0)
     }
 }

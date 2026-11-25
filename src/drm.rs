@@ -163,6 +163,20 @@ impl Device {
         }
     }
 
+    /// For tests of the i915-vdec kernel driver: asks the DRM core for a
+    /// buffer that is not one of the driver's own and tries to run it as a
+    /// batch. Returns the two results (creation, execution).
+    #[doc(hidden)]
+    pub fn exec_foreign_buffer(&self) -> io::Result<io::Result<()>> {
+        let Backend::Kernel { file } = &self.0.backend else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "not the i915-vdec driver"));
+        };
+        let handle = sys::dumb_create(file.as_fd(), 64, 64)?;
+        let ran = sys::vdec_exec(file.as_fd(), handle, 8, 100);
+        let _ = sys::gem_close(file.as_fd(), handle);
+        Ok(ran)
+    }
+
     /// True through i915, which shares the GPU and does its own hang
     /// recovery and confinement; false when this project's own driver
     /// (native or i915-vdec) is in charge.
