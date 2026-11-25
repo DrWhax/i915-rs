@@ -272,7 +272,17 @@ impl Vfio {
         // range inside the arena's own mapping (checked above); the kernel
         // pins those pages until the container closes.
         if unsafe { libc::ioctl(self.container.as_raw_fd(), VFIO_IOMMU_MAP_DMA as _, &map as *const VfioDmaMap) } < 0 {
-            return Err(io::Error::last_os_error());
+            let e = io::Error::last_os_error();
+            return Err(if e.raw_os_error() == Some(libc::ENOMEM) {
+                // The kernel counts this memory against the locked-memory limit.
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "could not pin memory for the GPU: the locked-memory limit (ulimit -l) is too low; \
+                     tools/native-setup.sh raises it for new login sessions",
+                )
+            } else {
+                e
+            });
         }
         Ok(())
     }
