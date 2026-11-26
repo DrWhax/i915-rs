@@ -29,6 +29,10 @@ use kernel::{
     prelude::*,
     sync::{
         aref::ARef,
+        atomic::{
+            ordering::Relaxed,
+            Atomic, //
+        },
         Arc,
         Mutex, //
     },
@@ -78,6 +82,9 @@ struct Layout {
     /// Engine class in the context descriptor.
     class: u64,
 }
+
+/// The engines in the order of [`LAYOUTS`] (and of the lanes).
+const LAYOUTS_WHICH: [Which; 3] = [Which::Video, Which::Enhance, Which::Render];
 
 const LAYOUTS: [Layout; 3] = [
     Layout {
@@ -220,15 +227,50 @@ pub(crate) struct Job {
     /// Set if the job is not to run: it then fails with this error when
     /// its turn comes, so that fences still signal in order.
     pub(crate) error: Option<Error>,
+    /// The job's number: jobs of one engine run in the order of their numbers.
+    pub(crate) number: u64,
+    /// Per engine, the number of the last job there that has to be done
+    /// before this one starts: jobs that wrote what this one reads, or
+    /// that use what this one writes.
+    pub(crate) after: [u64; 3],
 }
 
-/// The job the GPU is working on.
-struct Running {
+/// A job the hardware has been given.
+struct Flight {
     job: Job,
-    which: Which,
+    /// What the engine leaves in its status page when the job is done.
     seqno: u32,
-    started: Instant<Monotonic>,
 }
+
+/// The work of one engine. The engines run side by side; a job waits for
+/// jobs on other engines only where they share a buffer (see `Job::after`).
+struct Lane {
+    /// Jobs accepted and not yet given to the hardware, oldest first.
+    queue: KVec<Job>,
+    /// Jobs the hardware has, oldest first: the first is being worked on,
+    /// the others follow it in the ring without the driver's doing. They
+    /// are all of one context.
+    flying: KVec<Flight>,
+    /// Words of the ring used by the jobs in flight.
+    tail: usize,
+    /// When the engine got to the oldest job in flight.
+    started: Instant<Monotonic>,
+    /// Names the sequence of this engine's fences.
+    fences: u64,
+    /// Number of the last job of this engine that is done.
+    done: u64,
+}
+
+/// Numbers jobs, across engines and bindings of the driver: buffers
+/// remember the numbers of the jobs that use them.
+static NUMBER: Atomic<i64> = Atomic::new(0);
+
+/// Most jobs given to the hardware ahead of time, and the room in the ring
+/// a job may need.
+const MAX_FLYING: usize = 16;
+const JOB_WORDS: usize = 64;
+/// Words of the ring that jobs may fill before it must drain.
+const RING_WORDS: usize = RING_PAGES * PAGE / 4 - 2 * JOB_WORDS;
 
 /// Longest a batch may run before the engine is reset under it.
 const BATCH_TIMEOUT: Delta = Delta::from_millis(2_000);
@@ -244,14 +286,10 @@ pub(crate) struct Engine<'bound> {
     /// Set when the GPU could not be brought back after a hang, or the
     /// driver is being unbound. Nothing runs after that.
     dead: bool,
-    /// Jobs accepted and not yet started, oldest first. One job runs at a
-    /// time, in the order of acceptance, whichever engines they are for:
-    /// a job can thus count on every earlier one being done.
-    queue: KVec<Job>,
-    running: Option<Running>,
-    /// Names the sequence of this device's fences; `fence_seqno` numbers them.
-    fence_context: u64,
-    fence_seqno: u64,
+    lanes: [Lane; 3],
+    /// Address spaces with enough given-up buffers that the engines are
+    /// brought to a halt to release them (see `Engine::reap`).
+    reap: KVec<Arc<Mutex<Vm>>>,
     /// Whether the engines are to raise interrupts (set once a handler listens).
     interrupts: bool,
     /// Whether the power wells are being held awake.
@@ -290,8 +328,17 @@ impl<'bound> Engine<'bound> {
                 seqno: 0,
             })
         };
+        let lane = || Lane {
+            queue: KVec::new(),
+            flying: KVec::new(),
+            tail: 0,
+            started: Instant::now(),
+            fences: Fence::new_context(),
+            // Every job numbered so far is done (or will never run).
+            done: NUMBER.load(Relaxed) as u64,
+        };
         let mut engine =
-            Self { pdev, bar, rings: [ring(0)?, ring(1)?, ring(2)?], ggtt_scratch: words(1)?, hangs: 0, dead: false, defaults: [None, None, None], queue: KVec::new(), running: None, fence_context: Fence::new_context(), fence_seqno: 0, interrupts: false, woken: false, subslices: 0, units: 0 };
+            Self { pdev, bar, rings: [ring(0)?, ring(1)?, ring(2)?], ggtt_scratch: words(1)?, hangs: 0, dead: false, defaults: [None, None, None], lanes: [lane(), lane(), lane()], reap: KVec::new(), interrupts: false, woken: false, subslices: 0, units: 0 };
         engine.start()?;
         engine.rest();
         // The GPU has just been reset and answers: whatever an earlier
@@ -342,15 +389,17 @@ impl<'bound> Engine<'bound> {
     }
 
     /// Lets the power wells sleep again when the hardware finds them idle,
-    /// except those of the engine a job is running on.
+    /// except those of engines that have jobs.
     fn rest(&mut self) {
-        let keep = self.running.as_ref().map(|running| running.which as usize);
-        for (i, layout) in LAYOUTS.iter().enumerate() {
-            if keep != Some(i) {
+        let mut busy = false;
+        for (layout, lane) in LAYOUTS.iter().zip(&self.lanes) {
+            if lane.flying.is_empty() {
                 let _ = self.wr(layout.forcewake, masked_disable(1));
+            } else {
+                busy = true;
             }
         }
-        if keep.is_none() {
+        if !busy {
             let _ = self.wr(FORCEWAKE_GT, masked_disable(1));
             self.woken = false;
         }
@@ -585,86 +634,159 @@ impl<'bound> Engine<'bound> {
     }
 
     /// Makes room for one more job, so that accepting it cannot fail.
-    pub(crate) fn reserve(&mut self) -> Result {
+    pub(crate) fn reserve(&mut self, which: Which) -> Result {
         if self.dead {
             return Err(ENODEV);
         }
-        self.queue.reserve(1, GFP_KERNEL)?;
+        // Either list can come to hold every job of the engine.
+        let lane = &mut self.lanes[which as usize];
+        let jobs = lane.queue.len() + lane.flying.len();
+        lane.queue.reserve(jobs + 1 - lane.queue.len(), GFP_KERNEL)?;
+        lane.flying.reserve(jobs + 1 - lane.flying.len(), GFP_KERNEL)?;
         Ok(())
     }
 
-    /// A fence for the next job to be accepted.
-    pub(crate) fn new_fence(&mut self) -> Result<Fence> {
-        self.fence_seqno += 1;
-        Fence::new(self.fence_context, self.fence_seqno)
+    /// A number and a fence for the next job of an engine.
+    pub(crate) fn new_fence(&mut self, which: Which) -> Result<(Fence, u64)> {
+        let number = (NUMBER.fetch_add(1, Relaxed) + 1) as u64;
+        Ok((Fence::new(self.lanes[which as usize].fences, number)?, number))
     }
 
-    /// The sequence all fences of this device belong to.
-    pub(crate) fn fence_context(&self) -> u64 {
-        self.fence_context
+    /// The sequences the fences of the three engines belong to.
+    pub(crate) fn fence_contexts(&self) -> [u64; 3] {
+        [self.lanes[0].fences, self.lanes[1].fences, self.lanes[2].fences]
     }
 
-    /// Accepts a job (after [`Engine::reserve`]): it runs once every job
-    /// accepted before it is done, and its fence signals when it is.
-    pub(crate) fn submit(&mut self, job: Job) {
-        if let Err(refused) = self.queue.push_within_capacity(job) {
-            self.fail(refused.0, ENOMEM);
+    /// Accepts a job (after [`Engine::reserve`]). Its fence signals when it
+    /// is done.
+    pub(crate) fn submit(&mut self, which: Which, job: Job) {
+        if let Err(refused) = self.lanes[which as usize].queue.push_within_capacity(job) {
+            self.fail(which as usize, refused.0, ENOMEM);
         }
         self.pump();
     }
 
-    /// Moves the work along: completes the running job if the GPU is done
-    /// with it (or has been at it for too long), and starts the next one.
-    /// Called when a job is accepted, when the GPU interrupts, and by those
-    /// who wait for a job.
+    /// Moves the work along: completes jobs the GPU is done with (or has
+    /// been at for too long) and gives it more. Called when a job is
+    /// accepted, when the GPU interrupts, and by those who wait for a job.
     pub(crate) fn pump(&mut self) {
         loop {
-            let state = self.running.as_ref().map(|running| {
-                let done = Self::finished(&self.rings[running.which as usize], running.seqno);
-                (done, running.started.elapsed().as_nanos() < BATCH_TIMEOUT.as_nanos())
-            });
-            match state {
-                Some((Ok(true), _)) => self.finish(None),
-                Some((Ok(false), true)) => return,
-                Some(_) => self.hang(),
-                None if self.queue.is_empty() => return,
-                None => {
-                    if let Ok(job) = self.queue.remove(0) {
-                        self.begin(job);
-                    }
-                }
+            let mut progress = false;
+            for lane in 0..self.lanes.len() {
+                progress |= self.land(lane);
+            }
+            progress |= self.reap();
+            for lane in 0..self.lanes.len() {
+                progress |= self.feed(lane);
+            }
+            if !progress {
+                return;
             }
         }
     }
 
-    /// Starts `job` on its engine. No job is running.
-    fn begin(&mut self, job: Job) {
-        let which = job.image.lock().which;
-        let started = (|| -> Result<(Which, u32)> {
-            if self.dead {
-                return Err(ENODEV);
+    /// Completes the jobs in flight that the engine is done with.
+    fn land(&mut self, lane: usize) -> bool {
+        let mut progress = false;
+        loop {
+            let Some(head) = self.lanes[lane].flying.first() else { return progress };
+            let ring = &self.rings[lane];
+            // Done when the engine has left the job's marker (or a later
+            // one) in its status page; the last job only once the engine
+            // has also saved the context and gone idle.
+            let last = self.lanes[lane].flying.len() == 1;
+            let seqno = head.seqno;
+            let done = (|| -> Result<bool> {
+                let reached = io_read!(ring.hwsp, [try: HWSP_SEQNO]);
+                Ok((reached.wrapping_sub(seqno) as i32) >= 0 && (!last || Self::idle(ring)?))
+            })();
+            match done {
+                Ok(true) => self.complete(lane, None),
+                Ok(false) if self.lanes[lane].started.elapsed().as_nanos() < BATCH_TIMEOUT.as_nanos() => return progress,
+                _ => self.hang(lane),
             }
+            progress = true;
+        }
+    }
+
+    /// Gives the hardware the next job of an engine, if it can take it now.
+    fn feed(&mut self, lane: usize) -> bool {
+        // (Nothing starts while the engines are being brought to a halt.)
+        if self.dead || !self.reap.is_empty() {
+            return false;
+        }
+        let Some(job) = self.lanes[lane].queue.first() else { return false };
+        // Jobs on other engines that this one is to follow.
+        if (0..self.lanes.len()).any(|other| other != lane && self.lanes[other].done < job.after[other]) {
+            return false;
+        }
+        let flying = !self.lanes[lane].flying.is_empty();
+        // A job that is not to run fails when its turn has come: when the
+        // jobs before it are done. So does that of a client whose batches
+        // keep hanging (it has had its share of everyone's time) or which
+        // has closed the device (nobody is left to care).
+        let doomed = job.error.or_else(|| {
+            let vm = job.vm.lock();
+            if vm.banned() {
+                Some(EIO)
+            } else if vm.abandoned() {
+                Some(ECANCELED)
+            } else {
+                None
+            }
+        });
+        if let Some(error) = doomed {
+            if flying {
+                return false;
+            }
+            if let Ok(job) = self.lanes[lane].queue.remove(0) {
+                self.fail(lane, job, error);
+            }
+            return true;
+        }
+        if !flying {
+            if let Ok(job) = self.lanes[lane].queue.remove(0) {
+                self.begin(lane, job);
+            }
+            return true;
+        }
+        // The engine is at work. A job of the same context can follow in
+        // the ring: the engine then goes from one to the next by itself.
+        let same = self.lanes[lane].flying.last().is_some_and(|last| Arc::ptr_eq(&last.job.image, &job.image));
+        let room = self.lanes[lane].tail + JOB_WORDS <= RING_WORDS && self.lanes[lane].flying.len() < MAX_FLYING;
+        if !same || !room {
+            return false;
+        }
+        let Ok(job) = self.lanes[lane].queue.remove(0) else { return false };
+        match self.follow(lane, &job) {
+            Ok(seqno) => {
+                // (Room for it was made when the job was accepted.)
+                if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight { job, seqno }) {
+                    core::mem::forget(refused);
+                }
+                true
+            }
+            Err(_) => {
+                // Nothing was handed over: the job waits for the engine to be free.
+                let _ = self.lanes[lane].queue.insert_within_capacity(0, job);
+                false
+            }
+        }
+    }
+
+    /// Starts `job` on an engine that has nothing in flight.
+    fn begin(&mut self, lane: usize, job: Job) {
+        let which = LAYOUTS_WHICH[lane];
+        let idle = self.lanes.iter().all(|lane| lane.flying.is_empty());
+        let started = (|| -> Result<(u32, usize)> {
             let pml4 = {
                 let mut vm = job.vm.lock();
-                if vm.has_retired() {
+                if idle && vm.has_retired() {
                     // Every engine is idle. With their translations gone,
                     // the buffers the client gave up can be released.
                     self.forcewake(None)?;
                     self.flush_translations(None)?;
                     vm.reap();
-                }
-                if let Some(error) = job.error {
-                    return Err(error);
-                }
-                // A client whose batches keep hanging has had its share of
-                // everyone's time.
-                if vm.banned() {
-                    return Err(EIO);
-                }
-                // Nobody is left to care about the work of a client that
-                // has closed the device.
-                if vm.abandoned() {
-                    return Err(ECANCELED);
                 }
                 vm.pml4()
             };
@@ -674,20 +796,23 @@ impl<'bound> Engine<'bound> {
             // recorded when the engine was brought up, not from whatever
             // the context before it left in the engine: clients assume a
             // clean start, and are not to see each other's state.
-            if let (true, Some(default)) = (image.fresh, &self.defaults[which as usize]) {
+            if let (true, Some(default)) = (image.fresh, &self.defaults[lane]) {
                 for i in 0..default.memory.len() {
                     let word = io_read!(default.memory, [try: i]);
                     io_write!(image.memory, [try: i], word);
                 }
                 image.fresh = false;
             }
-            let seqno = self.launch(&mut image, pml4, Some(job.batch))?;
-            Ok((which, seqno))
+            self.launch(&mut image, pml4, Some(job.batch))
         })();
         match started {
-            Ok((which, seqno)) => {
-                self.running = Some(Running { job, which, seqno, started: Instant::now() });
-                // Only the engine that runs stays awake.
+            Ok((seqno, words)) => {
+                self.lanes[lane].tail = words;
+                self.lanes[lane].started = Instant::now();
+                if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight { job, seqno }) {
+                    core::mem::forget(refused);
+                }
+                // Only engines with jobs stay awake.
                 self.rest();
             }
             Err(e) => {
@@ -697,14 +822,35 @@ impl<'bound> Engine<'bound> {
                     let _ = self.map_context(which, None);
                 }
                 self.rest();
-                self.fail(job, e);
+                self.fail(lane, job, e);
             }
         }
     }
 
-    /// Ends a job that will not run (any more) with `error`.
-    fn fail(&mut self, job: Job, error: Error) {
+    /// Has `job` follow the jobs in flight, which are of its context: its
+    /// commands go into the ring behind theirs, and the engine is told
+    /// that the ring has grown.
+    fn follow(&mut self, lane: usize, job: &Job) -> Result<u32> {
+        let which = LAYOUTS_WHICH[lane];
+        let (words, count, seqno) = self.commands(which, None, Some(job.batch))?;
+        let at = self.lanes[lane].tail;
+        let ring = &self.rings[lane];
+        for (i, word) in words[..count].iter().enumerate() {
+            io_write!(ring.ring, [try: at + i], *word);
+        }
+        // The engine reads the end of the ring from the context image when
+        // the context is submitted again; it never writes it.
+        job.image.lock().reg(0x07, ((at + count) * 4) as u32)?;
+        self.submit_context(which)?;
+        self.lanes[lane].tail = at + count;
+        Ok(seqno)
+    }
+
+    /// Ends a job that will not run (any more) with `error`. It is the
+    /// oldest of its engine.
+    fn fail(&mut self, lane: usize, job: Job, error: Error) {
         job.vm.lock().job_done();
+        self.lanes[lane].done = job.number;
         job.fence.signal(Some(error));
         Self::discard(job);
     }
@@ -717,36 +863,87 @@ impl<'bound> Engine<'bound> {
         }
     }
 
-    /// Completes the running job, as failed if `error` is given.
-    fn finish(&mut self, error: Option<Error>) {
-        let Some(running) = self.running.take() else { return };
-        {
-            let mut image = running.job.image.lock();
-            // After a failure, what the engine saved is not to be trusted.
-            image.fresh = error.is_some();
-            if error.is_some() {
-                image.hung += 1;
-            }
-        }
+    /// Completes the oldest job in flight, as failed if `error` is given.
+    fn complete(&mut self, lane: usize, error: Option<Error>) {
+        let Ok(flight) = self.lanes[lane].flying.remove(0) else { return };
+        let job = flight.job;
+        let ended = self.lanes[lane].flying.is_empty();
         if error.is_some() {
-            running.job.vm.lock().note_hang();
+            let mut image = job.image.lock();
+            // After a failure, what the engine saved is not to be trusted.
+            image.fresh = true;
+            image.hung += 1;
         }
-        if !self.dead {
-            // The image belongs to its context again, which may free it.
-            let _ = self.map_context(running.which, None);
+        if ended {
+            if !self.dead {
+                // The image belongs to its context again, which may free it.
+                let _ = self.map_context(LAYOUTS_WHICH[lane], None);
+            }
+            self.lanes[lane].tail = 0;
+        } else {
+            self.lanes[lane].started = Instant::now();
         }
-        // Buffers the client closed while the job was pending go now, with
-        // the engines idle, and before anyone learns that the job is done.
-        running.job.vm.lock().job_done();
-        self.rest();
-        running.job.fence.signal(error);
-        Self::discard(running.job);
+        // Buffers the client closed while the job was pending go now, and
+        // before anyone learns that the job is done.
+        let crowded = {
+            let mut vm = job.vm.lock();
+            if error.is_some() {
+                vm.note_hang();
+            }
+            vm.job_done();
+            vm.wants_reap()
+        };
+        if crowded && self.reap.push(job.vm.clone(), GFP_KERNEL).is_err() {
+            // (Then its buffers wait for a moment when everything is idle.)
+            job.vm.lock().reaped();
+        }
+        self.lanes[lane].done = job.number;
+        if ended {
+            self.rest();
+        }
+        job.fence.signal(error);
+        Self::discard(job);
     }
 
-    /// Stops the running job, which has been at it for too long.
-    fn hang(&mut self) {
-        let Some(running) = self.running.take() else { return };
-        let layout = &LAYOUTS[running.which as usize];
+    /// Releases the buffers that clients have given up, for the address
+    /// spaces that have gathered many: possible only with every engine
+    /// idle, so nothing new starts until they are (see `feed`).
+    fn reap(&mut self) -> bool {
+        if self.reap.is_empty() || self.lanes.iter().any(|lane| !lane.flying.is_empty()) {
+            return false;
+        }
+        let flushed = self.dead || self.awake(None, |engine| engine.flush_translations(None)).is_ok();
+        while let Some(vm) = self.reap.pop() {
+            let mut vm = vm.lock();
+            if flushed {
+                vm.reap();
+            }
+            vm.reaped();
+        }
+        true
+    }
+
+    /// Puts the jobs in flight back at the head of the queue, in order:
+    /// the engine is about to forget them.
+    fn recall(&mut self, lane: usize) {
+        while let Some(flight) = self.lanes[lane].flying.pop() {
+            // (Either list has room for every job of the engine.)
+            if let Err(refused) = self.lanes[lane].queue.insert_within_capacity(0, flight.job) {
+                core::mem::forget(refused);
+            }
+        }
+        self.lanes[lane].tail = 0;
+    }
+
+    /// Stops the oldest job in flight on an engine, which has been at it
+    /// for too long (or has made the engine stop).
+    fn hang(&mut self, lane: usize) {
+        let which = LAYOUTS_WHICH[lane];
+        if self.lanes[lane].flying.is_empty() {
+            return;
+        }
+        let Ok(flight) = self.lanes[lane].flying.remove(0) else { return };
+        let layout = &LAYOUTS[lane];
         self.hangs += 1;
         // Any client can cause this at will: do not let it fill the log.
         if self.hangs <= 8 || self.hangs.is_power_of_two() {
@@ -758,20 +955,35 @@ impl<'bound> Engine<'bound> {
                 self.rd(layout.base + RING_TAIL).unwrap_or(0)
             );
         }
-        if self.forcewake(None).and_then(|()| self.recover(running.which)).is_err() {
+        // The jobs behind it start over once the engine is back. Only the
+        // video engine can be reset alone; otherwise all engines forget
+        // what they were given.
+        for other in 0..self.lanes.len() {
+            if other == lane || which != Which::Video {
+                self.recall(other);
+            }
+        }
+        if self.forcewake(None).and_then(|()| self.recover(which)).is_err() {
             self.wedge();
         }
-        self.running = Some(running);
-        self.finish(Some(EIO));
+        // The culprit goes back as the only one in flight, to be completed
+        // as failed.
+        if let Err(refused) = self.lanes[lane].flying.insert_within_capacity(0, flight) {
+            core::mem::forget(refused);
+        }
+        self.complete(lane, Some(EIO));
     }
 
-    /// Ends every job, running or waiting, with `error`.
+    /// Ends every job, in flight or waiting, with `error`.
     fn fail_all(&mut self, error: Error) {
-        if let Some(running) = self.running.take() {
-            self.fail(running.job, error);
+        for lane in 0..self.lanes.len() {
+            self.recall(lane);
+            while let Ok(job) = self.lanes[lane].queue.remove(0) {
+                self.fail(lane, job, error);
+            }
         }
-        while let Ok(job) = self.queue.remove(0) {
-            self.fail(job, error);
+        while let Some(vm) = self.reap.pop() {
+            vm.lock().reaped();
         }
     }
 
@@ -783,15 +995,15 @@ impl<'bound> Engine<'bound> {
     }
 
     fn program_interrupts(&self) -> Result {
+        const EVENTS: u32 = CONTEXT_SWITCH | JOB_DONE | WATCHDOG | COMMAND_ERROR;
         for layout in &LAYOUTS {
-            self.wr(layout.base + RING_IMR, !(CONTEXT_SWITCH | WATCHDOG | COMMAND_ERROR))?;
+            self.wr(layout.base + RING_IMR, !EVENTS)?;
             // Report invalid instructions (and nothing else) as errors.
             self.wr(layout.base + RING_EIR, !0)?;
             self.wr(layout.base + RING_EMR, !1)?;
         }
         // One enable and one mask register per pair of engine classes; the
         // first engine of each pair has the upper half.
-        const EVENTS: u32 = CONTEXT_SWITCH | WATCHDOG | COMMAND_ERROR;
         self.wr(RENDER_COPY_INTR_ENABLE, EVENTS << 16)?;
         self.wr(VCS_VECS_INTR_ENABLE, EVENTS << 16 | EVENTS)?;
         for mask in [RCS0_INTR_MASK, VCS0_INTR_MASK, VECS0_INTR_MASK] {
@@ -805,27 +1017,35 @@ impl<'bound> Engine<'bound> {
         if self.dead {
             return;
         }
-        let raised = self.acknowledge().unwrap_or(0);
+        let raised = self.acknowledge().unwrap_or([0; 3]);
         // Complete what is done before looking at the rest: a watchdog may
         // have gone off for a job that then finished, and must not be held
         // against the job after it.
         self.pump();
-        let Some(running) = &self.running else { return };
-        let overdue = running.started.elapsed().as_nanos() >= BATCH_TIMEOUT.as_nanos() / 10 * 9;
-        // An engine that met an invalid instruction has stopped for good
-        // (and with it its watchdog): there is nothing to wait for.
-        let stopped = raised & COMMAND_ERROR != 0
-            && self.rd(LAYOUTS[running.which as usize].base + RING_EIR).is_ok_and(|errors| errors & 1 != 0);
-        if (raised & WATCHDOG != 0 && overdue) || stopped {
-            self.hang();
+        let mut stopped = false;
+        for lane in 0..self.lanes.len() {
+            if self.lanes[lane].flying.is_empty() {
+                continue;
+            }
+            let overdue = self.lanes[lane].started.elapsed().as_nanos() >= BATCH_TIMEOUT.as_nanos() / 10 * 9;
+            // An engine that met an invalid instruction has stopped for good
+            // (and with it its watchdog): there is nothing to wait for.
+            let halted = raised[lane] & COMMAND_ERROR != 0
+                && self.rd(LAYOUTS[lane].base + RING_EIR).is_ok_and(|errors| errors & 1 != 0);
+            if (raised[lane] & WATCHDOG != 0 && overdue) || halted {
+                self.hang(lane);
+                stopped = true;
+            }
+        }
+        if stopped {
             self.pump();
         }
     }
 
     /// Clears what the GPU has raised so that it can interrupt again, and
-    /// returns the events its engines reported (of all engines together).
-    fn acknowledge(&self) -> Result<u32> {
-        let mut raised = 0;
+    /// returns the events each engine reported.
+    fn acknowledge(&self) -> Result<[u32; 3]> {
+        let mut raised = [0; 3];
         self.wr(GFX_MSTR_IRQ, 0)?;
         for group in 0..2 {
             let pending = self.rd(GT_INTR_DW + 4 * group)?;
@@ -839,7 +1059,12 @@ impl<'bound> Engine<'bound> {
                     100,
                 );
                 if let Ok(identity) = identity {
-                    raised |= identity & 0xffff;
+                    // The low half says what happened, bits 16 to 18 on
+                    // which class of engine.
+                    let class = (identity >> 16 & 7) as u64;
+                    if let Some(lane) = LAYOUTS.iter().position(|layout| layout.class == class) {
+                        raised[lane] |= identity & 0xffff;
+                    }
                     self.wr(INTR_IDENTITY_REG + 4 * group, identity)?;
                 }
             }
@@ -873,7 +1098,7 @@ impl<'bound> Engine<'bound> {
     /// than `limit`; the engine is then left as it is.
     fn run(&mut self, image: &mut ContextImage, pml4: u64, batch: Option<u64>, limit: Delta) -> Result {
         let which = image.which;
-        let seqno = self.launch(image, pml4, batch)?;
+        let (seqno, _) = self.launch(image, pml4, batch)?;
         let ring = &self.rings[which as usize];
         // Most batches finish within tens of microseconds, less than a sleep
         // takes: look without sleeping for that long first.
@@ -885,31 +1110,19 @@ impl<'bound> Engine<'bound> {
         self.map_context(which, None)
     }
 
-    /// Hands `batch` (or nothing) to the engine `image` is for, to run in
-    /// context `image` and the address space whose top-level page table is
-    /// at bus address `pml4`. Returns the number the engine will leave in
-    /// its status page when it is done. The engine must be awake.
-    fn launch(&mut self, image: &mut ContextImage, pml4: u64, batch: Option<u64>) -> Result<u32> {
-        let which = image.which;
-        // Only this engine is known to be awake. The others invalidate
-        // their own translations before they next run.
-        self.flush_translations(Some(which))?;
-        self.map_context(which, Some(image))?;
-        // A render context that starts without state (the one the default
-        // state is recorded from) gets the settings every render context
-        // must have (see `render_context_settings`).
-        let settings = if which == Which::Render && image.fresh { Some(self.render_context_settings()?) } else { None };
+    /// The commands for one job, which run with privileges: enter the
+    /// batch without privileges, then leave a completion marker in the
+    /// status page and interrupt. Returns them with their number and the
+    /// marker. Around a render batch go the cache invalidations and flushes
+    /// that i915 emits there and that Mesa's drivers count on: without the
+    /// flush, what a batch drew can still sit in the GPU's caches when the
+    /// next reader looks at the buffer.
+    fn commands(&mut self, which: Which, settings: Option<[(u32, u32); 6]>, batch: Option<u64>) -> Result<([u32; JOB_WORDS], usize, u32)> {
         let layout = &LAYOUTS[which as usize];
         let ring = &mut self.rings[which as usize];
         ring.seqno = ring.seqno.wrapping_add(1);
         let seqno = ring.seqno;
-        // The ring, which runs with privileges: load those settings, enter
-        // the batch without privileges, then leave a completion marker in
-        // the status page. Around a render batch go the cache invalidations
-        // and flushes that i915 emits there and that Mesa's drivers count
-        // on: without the flush, what a batch drew can still sit in the
-        // GPU's caches when the next reader looks at the buffer.
-        let mut words = [0u32; 64];
+        let mut words = [0u32; JOB_WORDS];
         let mut count = 0;
         let mut emit = |chunk: &[u32]| {
             words[count..count + chunk.len()].copy_from_slice(chunk);
@@ -935,6 +1148,12 @@ impl<'bound> Engine<'bound> {
             // compression data, and wait until it has.
             emit(&[0x22 << 23 | 1 << 17 | 1, CCS_AUX_INV, 1]);
             emit(&[0x1c << 23 | 1 << 16 | 1 << 15 | 4 << 12 | 3, 0, CCS_AUX_INV, 0, 0]);
+        } else {
+            // The media engines' flush: forget cached translations (the
+            // client may have placed buffers since the job before), noting
+            // completion in the same scratch slot.
+            let video = if which == Which::Video { 1 << 7 } else { 0 };
+            emit(&[0x26 << 23 | 1 << 21 | TLB_INVALIDATE | 1 << 14 | video | 2, 0x34 * 4, 0, 0]);
         }
         if let Some(batch) = batch {
             // The engine's watchdog runs while the batch does, and
@@ -952,6 +1171,46 @@ impl<'bound> Engine<'bound> {
             emit(&[PIPE_CONTROL | 1 << 9, flush | CS_STALL | TLB_INVALIDATE, 0, 0, 0, 0]);
         }
         emit(&[0x20 << 23 | 1 << 22 | 2, ring.ggtt + (HWSP_SEQNO * 4) as u32, 0, seqno]);
+        // The job is done: interrupt.
+        emit(&[0x02 << 23, 0]);
+        Ok((words, count, seqno))
+    }
+
+    /// Submits the context whose image is in the engine's context window:
+    /// to run it, or, if it is running, to have the engine read the end of
+    /// its ring again.
+    fn submit_context(&self, which: Which) -> Result {
+        let layout = &LAYOUTS[which as usize];
+        let ring = &self.rings[which as usize];
+        // Context descriptor: valid, privileged ring, 4-level tables, force a
+        // restore (so the page tables are loaded afresh); context id 1; the
+        // engine's class.
+        let descriptor = ring.context_ggtt() as u64 | 1 | 1 << 2 | 3 << 3 | 1 << 8 | 1u64 << 37 | layout.class << 61;
+        let base = layout.base;
+        self.wr(base + RING_EXECLIST_SQ_CONTENTS + 8, 0)?;
+        self.wr(base + RING_EXECLIST_SQ_CONTENTS + 12, 0)?;
+        self.wr(base + RING_EXECLIST_SQ_CONTENTS, descriptor as u32)?;
+        self.wr(base + RING_EXECLIST_SQ_CONTENTS + 4, (descriptor >> 32) as u32)?;
+        self.wr(base + RING_EXECLIST_CONTROL, 1)
+    }
+
+    /// Hands `batch` (or nothing) to the engine `image` is for, which has
+    /// nothing to do, to run in context `image` and the address space whose
+    /// top-level page table is at bus address `pml4`. Returns the number
+    /// the engine will leave in its status page when it is done, and how
+    /// much of the ring is used. The engine must be awake.
+    fn launch(&mut self, image: &mut ContextImage, pml4: u64, batch: Option<u64>) -> Result<(u32, usize)> {
+        let which = image.which;
+        // Only this engine is known to be awake. The others invalidate
+        // their own translations before they next run.
+        self.flush_translations(Some(which))?;
+        self.map_context(which, Some(image))?;
+        // A render context that starts without state (the one the default
+        // state is recorded from) gets the settings every render context
+        // must have (see `render_context_settings`).
+        let settings = if which == Which::Render && image.fresh { Some(self.render_context_settings()?) } else { None };
+        let (words, count, seqno) = self.commands(which, settings, batch)?;
+        let ring = &self.rings[which as usize];
         for (i, word) in words[..count].iter().enumerate() {
             io_write!(ring.ring, [try: i], *word);
         }
@@ -964,19 +1223,8 @@ impl<'bound> Engine<'bound> {
         image.reg(0x0b, ((RING_PAGES - 1) * PAGE) as u32 | 1)?;
         image.reg(0x31, (pml4 >> 32) as u32)?;
         image.reg(0x33, pml4 as u32)?;
-
-        // Context descriptor: valid, privileged ring, 4-level tables, force a
-        // restore (so the page tables are loaded afresh); context id 1; the
-        // engine's class.
-        let descriptor = ring.context_ggtt() as u64 | 1 | 1 << 2 | 3 << 3 | 1 << 8 | 1u64 << 37 | layout.class << 61;
-        let base = layout.base;
-        self.wr(base + RING_EXECLIST_SQ_CONTENTS + 8, 0)?;
-        self.wr(base + RING_EXECLIST_SQ_CONTENTS + 12, 0)?;
-        self.wr(base + RING_EXECLIST_SQ_CONTENTS, descriptor as u32)?;
-        self.wr(base + RING_EXECLIST_SQ_CONTENTS + 4, (descriptor >> 32) as u32)?;
-        self.wr(base + RING_EXECLIST_CONTROL, 1)?;
-
-        Ok(seqno)
+        self.submit_context(which)?;
+        Ok((seqno, count))
     }
 
     /// The frequency the GPU is running at, in MHz.
@@ -1104,11 +1352,10 @@ impl<'bound> Engine<'bound> {
 
     fn check(&self) -> Result {
         let mut intact = self.rd(PAT_INDEX + 16)? == PAT[4];
-        let busy = self.running.as_ref().map(|running| running.which as usize);
-        for (i, (layout, ring)) in LAYOUTS.iter().zip(&self.rings).enumerate() {
+        for ((layout, ring), lane) in LAYOUTS.iter().zip(&self.rings).zip(&self.lanes) {
             intact &= self.rd(layout.base + RING_HWS_PGA)? == ring.ggtt;
-            // (An engine at work has not left its completion marker yet.)
-            intact &= busy == Some(i) || io_read!(ring.hwsp, [try: HWSP_SEQNO]) == ring.seqno;
+            // (An engine at work has not left its last completion marker yet.)
+            intact &= !lane.flying.is_empty() || io_read!(ring.hwsp, [try: HWSP_SEQNO]) == ring.seqno;
         }
         if intact { Ok(()) } else { Err(EIO) }
     }

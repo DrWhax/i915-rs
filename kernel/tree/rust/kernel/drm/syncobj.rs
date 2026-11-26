@@ -104,3 +104,25 @@ pub fn wait_unless<T: drm::file::DriverFile>(file: &drm::File<T>, handle: u32, c
         _ => Ok(()),
     }
 }
+
+/// The sequence and the number in it of the fence that sync object `handle`
+/// of `file` holds: for a driver to tell its own jobs from others'. `None`
+/// if the sync object holds no fence.
+pub fn fence_of<T: drm::file::DriverFile>(file: &drm::File<T>, handle: u32) -> Result<Option<(u64, u64)>> {
+    let mut fence = core::ptr::null_mut();
+    // SAFETY: `file` wraps a valid `struct drm_file`; `fence` is a valid out pointer.
+    let found = unsafe { bindings::drm_syncobj_find_fence(file.as_raw().cast(), handle, 0, 0, &mut fence) };
+    if found == -(bindings::EINVAL as i32) {
+        // Per the C side: the sync object exists but holds no fence.
+        return Ok(None);
+    }
+    to_result(found)?;
+    // SAFETY: on success `fence` is a valid fence of which we hold a
+    // reference, dropped once the two fields, which never change, are read.
+    let id = unsafe {
+        let id = ((*fence).context, (*fence).seqno);
+        bindings::dma_fence_put(fence);
+        id
+    };
+    Ok(Some(id))
+}

@@ -15,6 +15,7 @@ use kernel::{
         Device, //
     },
     dma::Coherent,
+    drm::gem::BaseObject,
     io::io_write,
     prelude::*,
     rbtree::RBTree,
@@ -139,6 +140,10 @@ pub(crate) struct Vm {
     hangs: u32,
     /// Set when the client has closed the device.
     abandoned: bool,
+    /// Pages of the buffers in `retired`, and whether the engine has been
+    /// asked to stop for their release.
+    retired_pages: usize,
+    listed: bool,
 }
 
 fn key(bo: &Bo) -> usize {
@@ -157,7 +162,7 @@ impl Vm {
             io_write!(scratch[3], [try: i], scratch[2].dma_address() | PTE_PRESENT_RW);
         }
         let root = Table::new(dev, scratch[3].dma_address() | PTE_PRESENT_RW, false)?;
-        Ok(Self { root, scratch, bound: RBTree::new(), count: 0, tables: 0, retired: KVec::new(), submitted: 0, completed: 0, closing: KVec::new(), hangs: 0, abandoned: false })
+        Ok(Self { root, scratch, bound: RBTree::new(), count: 0, tables: 0, retired: KVec::new(), submitted: 0, completed: 0, closing: KVec::new(), hangs: 0, abandoned: false, retired_pages: 0, listed: false })
     }
 
     /// The entry every slot of a table at `level` starts out with
@@ -354,6 +359,7 @@ impl Vm {
         // Room was reserved when the buffer was first bound. Should that
         // ever not hold, leak the buffer: releasing it now could leave an
         // engine with a translation to freed memory.
+        self.retired_pages += binding.bo.size() / PAGE;
         if let Err(unpushed) = self.retired.push_within_capacity(binding.bo) {
             core::mem::forget(unpushed);
         }
@@ -370,5 +376,21 @@ impl Vm {
             return;
         }
         self.retired.clear();
+        self.retired_pages = 0;
+    }
+
+    /// True, once, when so many buffers (or so much memory) wait for their
+    /// release that the engines should stop for it. They are otherwise
+    /// released when the engines happen to be idle.
+    pub(crate) fn wants_reap(&mut self) -> bool {
+        let crowded = self.retired.len() >= 64 || self.retired_pages >= (64 << 20) / PAGE;
+        let ask = crowded && !self.listed;
+        self.listed |= ask;
+        ask
+    }
+
+    /// The engines have stopped for this address space (or will not).
+    pub(crate) fn reaped(&mut self) {
+        self.listed = false;
     }
 }

@@ -30,8 +30,7 @@ use kernel::{
     },
     time::{
         delay::{
-            fsleep,
-            udelay, //
+            fsleep, //
         },
         msecs_to_jiffies,
         Delta, //
@@ -542,17 +541,8 @@ impl File {
                 fences.push((handle, what), GFP_KERNEL)?;
             }
         }
-        // A sync object to wait for holds the fence of an earlier job. Jobs
-        // of this device run in the order they are accepted, so only jobs
-        // of other devices need waiting for.
-        for &(handle, what) in fences.iter() {
-            if what & uapi::I915_EXEC_FENCE_WAIT != 0 {
-                syncobj::wait_unless(file, handle, reg.fence_context, msecs_to_jiffies(10_000))?;
-            }
-        }
-
         let context_id = req.rsvd1 as u32;
-        let (image, vm) = {
+        let (image, vm, which) = {
             let mut state = this.state.lock();
             let state = &mut *state;
             let context = state.contexts.get_mut(&context_id).ok_or(ENOENT)?;
@@ -581,8 +571,26 @@ impl File {
                     slot.insert(image).clone()
                 }
             };
-            (image, vm)
+            (image, vm, which)
         };
+        let lane = which as usize;
+
+        // A sync object to wait for holds the fence of an earlier job. If
+        // that is a job of this device, the new job is made to follow it
+        // (jobs of one engine run in order anyway); a job of another device
+        // is waited for here.
+        let mut after = [0u64; 3];
+        for &(handle, what) in fences.iter() {
+            if what & uapi::I915_EXEC_FENCE_WAIT == 0 {
+                continue;
+            }
+            let Some((context, number)) = syncobj::fence_of(file, handle)? else { continue };
+            match reg.fence_contexts.iter().position(|&ours| ours == context) {
+                Some(other) if other != lane => after[other] = after[other].max(number),
+                Some(_) => {}
+                None => syncobj::wait(file, handle, msecs_to_jiffies(10_000))?,
+            }
+        }
 
         // A client that submits faster than the GPU works waits here, so
         // that what it has pending (and the memory that pins) stays bounded.
@@ -636,8 +644,8 @@ impl File {
         let batch_address = batch_base + start;
 
         let mut engine = reg.engine.lock();
-        engine.reserve()?;
-        let fence = engine.new_fence()?;
+        engine.reserve(which)?;
+        let (fence, number) = engine.new_fence(which)?;
         // Whoever waits for one of the buffers, or for a sync object the
         // client named, from now on waits for this job.
         let announced = (|| -> Result {
@@ -654,22 +662,22 @@ impl File {
         // If that failed half-way, some already wait for the fence. It must
         // not signal before the fences of earlier jobs do, so the job goes
         // into the queue all the same, to fail when its turn comes.
+        // The jobs on other engines that this one has to follow because of
+        // the buffers it shares with them.
+        for (bo, write) in objects.iter() {
+            bo.schedule(lane, number, *write, &mut after);
+        }
         vm.lock().job_submitted();
-        engine.submit(Job { image, vm, batch: batch_address, objects: kept, fence, error: announced.err() });
+        engine.submit(which, Job { image, vm, batch: batch_address, objects: kept, fence, error: announced.err(), number, after });
         announced.map(|()| 0)
     }
 
     /// Waits until no job uses `bo`, for at most `millis` (forever if
     /// negative). `ETIME` if the time runs out.
     fn wait_idle(reg: &RegData<'_>, bo: &Bo, millis: i64) -> Result {
-        // Short jobs are done before a sleep would return: look a few times
-        // first, moving the work along each time.
-        for _ in 0..20 {
-            reg.engine.lock().pump();
-            if !fence::busy(bo) {
-                return Ok(());
-            }
-            udelay(Delta::from_micros(5));
+        reg.engine.lock().pump();
+        if !fence::busy(bo) {
+            return Ok(());
         }
         let mut left = if millis < 0 { i64::MAX } else { millis };
         loop {

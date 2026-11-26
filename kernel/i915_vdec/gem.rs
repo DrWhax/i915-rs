@@ -54,9 +54,29 @@ pub(crate) fn give(pages: usize) {
 pub(crate) struct BoData {
     /// The pages this buffer has taken from the budget; 0 until it is pinned.
     pinned: Atomic<i64>,
+    /// Per engine, the number of the last job that writes the buffer, and of
+    /// the last that only reads it (see `schedule`).
+    written: [Atomic<i64>; 3],
+    read: [Atomic<i64>; 3],
 }
 
 impl BoData {
+    /// Records that job `number` of engine `lane` uses the buffer, writing
+    /// it if `write`, and raises `after` to the jobs on other engines that
+    /// it therefore has to follow: a reader follows the writers, a writer
+    /// follows everyone. (Jobs of one engine run in order anyway.) Called
+    /// with the engines' lock held, which orders the calls.
+    pub(crate) fn schedule(&self, lane: usize, number: u64, write: bool, after: &mut [u64; 3]) {
+        for other in (0..3).filter(|&other| other != lane) {
+            after[other] = after[other].max(self.written[other].load(Relaxed) as u64);
+            if write {
+                after[other] = after[other].max(self.read[other].load(Relaxed) as u64);
+            }
+        }
+        let record = if write { &self.written[lane] } else { &self.read[lane] };
+        record.store(number as i64, Relaxed);
+    }
+
     /// Counts a buffer of `pages` pages as pinned, before its memory is.
     /// `ENOMEM` if the budget does not have them.
     pub(crate) fn pin(&self, pages: usize) -> Result {
@@ -84,7 +104,11 @@ impl gem::DriverObject for BoData {
     type Args = ();
 
     fn new(_dev: &VdecDevice, _size: usize, _args: ()) -> impl PinInit<Self, Error> {
-        try_pin_init!(Self { pinned: Atomic::new(0) })
+        try_pin_init!(Self {
+            pinned: Atomic::new(0),
+            written: [Atomic::new(0), Atomic::new(0), Atomic::new(0)],
+            read: [Atomic::new(0), Atomic::new(0), Atomic::new(0)],
+        })
     }
 
     /// The client closed a handle to the buffer: the GPU loses it in that

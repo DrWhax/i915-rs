@@ -124,6 +124,8 @@ pub(crate) const fn masked_disable(bit: u32) -> u32 {
 /// at a time is selected, identified and acknowledged.
 pub(crate) const RING_IMR: usize = 0xa8;
 pub(crate) const CONTEXT_SWITCH: u32 = 1 << 8;
+/// Raised by a command that the driver puts behind every job.
+pub(crate) const JOB_DONE: u32 = 1 << 0;
 pub(crate) const GFX_MSTR_IRQ: usize = 0x190010;
 pub(crate) const GT_INTR_DW: usize = 0x190018;
 pub(crate) const RENDER_COPY_INTR_ENABLE: usize = 0x190030;
