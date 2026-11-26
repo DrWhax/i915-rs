@@ -133,3 +133,13 @@ pub(crate) const IIR_REG_SELECTOR: usize = 0x190070;
 pub(crate) const RCS0_INTR_MASK: usize = 0x190090;
 pub(crate) const VCS0_INTR_MASK: usize = 0x1900a8;
 pub(crate) const VECS0_INTR_MASK: usize = 0x1900d0;
+
+/// Each engine's watchdog: a counter that runs while the engine executes
+/// and raises an interrupt when it reaches the threshold. Writing 0 to the
+/// control register starts it, writing 1 stops it.
+pub(crate) const RING_WATCHDOG_CONTROL: usize = 0x178;
+pub(crate) const RING_WATCHDOG_THRESHOLD: usize = 0x17c;
+pub(crate) const WATCHDOG: u32 = 1 << 6;
+/// Ticks per second of the watchdog counters: an eighth of the engines'
+/// 19.2 MHz timestamp clock (measured: 7.2 million ticks in three seconds).
+pub(crate) const WATCHDOG_HZ: u32 = 2_400_000;

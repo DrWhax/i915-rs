@@ -728,14 +728,15 @@ impl<'bound> Engine<'bound> {
 
     fn program_interrupts(&self) -> Result {
         for layout in &LAYOUTS {
-            self.wr(layout.base + RING_IMR, !CONTEXT_SWITCH)?;
+            self.wr(layout.base + RING_IMR, !(CONTEXT_SWITCH | WATCHDOG))?;
         }
         // One enable and one mask register per pair of engine classes; the
         // first engine of each pair has the upper half.
-        self.wr(RENDER_COPY_INTR_ENABLE, CONTEXT_SWITCH << 16)?;
-        self.wr(VCS_VECS_INTR_ENABLE, CONTEXT_SWITCH << 16 | CONTEXT_SWITCH)?;
+        const EVENTS: u32 = CONTEXT_SWITCH | WATCHDOG;
+        self.wr(RENDER_COPY_INTR_ENABLE, EVENTS << 16)?;
+        self.wr(VCS_VECS_INTR_ENABLE, EVENTS << 16 | EVENTS)?;
         for mask in [RCS0_INTR_MASK, VCS0_INTR_MASK, VECS0_INTR_MASK] {
-            self.wr(mask, !(CONTEXT_SWITCH << 16))?;
+            self.wr(mask, !(EVENTS << 16))?;
         }
         self.wr(GFX_MSTR_IRQ, 1 << 31)
     }
@@ -745,12 +746,18 @@ impl<'bound> Engine<'bound> {
         if self.dead {
             return;
         }
-        let _ = self.acknowledge();
+        // A watchdog went off: the running batch has had its time. (Its
+        // engine is the only one with a watchdog running.)
+        if self.acknowledge().unwrap_or(false) && self.running.is_some() {
+            self.hang();
+        }
         self.pump();
     }
 
-    /// Clears what the GPU has raised so that it can interrupt again.
-    fn acknowledge(&self) -> Result {
+    /// Clears what the GPU has raised so that it can interrupt again. True
+    /// if a watchdog was among it.
+    fn acknowledge(&self) -> Result<bool> {
+        let mut watchdog = false;
         self.wr(GFX_MSTR_IRQ, 0)?;
         for group in 0..2 {
             let pending = self.rd(GT_INTR_DW + 4 * group)?;
@@ -764,6 +771,7 @@ impl<'bound> Engine<'bound> {
                     100,
                 );
                 if let Ok(identity) = identity {
+                    watchdog |= identity & WATCHDOG != 0;
                     self.wr(INTR_IDENTITY_REG + 4 * group, identity)?;
                 }
             }
@@ -771,7 +779,8 @@ impl<'bound> Engine<'bound> {
                 self.wr(GT_INTR_DW + 4 * group, pending)?;
             }
         }
-        self.wr(GFX_MSTR_IRQ, 1 << 31)
+        self.wr(GFX_MSTR_IRQ, 1 << 31)?;
+        Ok(watchdog)
     }
 
     /// Records the state new render contexts start from: that of a context
@@ -856,7 +865,14 @@ impl<'bound> Engine<'bound> {
             emit(&[0x1c << 23 | 1 << 16 | 1 << 15 | 4 << 12 | 3, 0, CCS_AUX_INV, 0, 0]);
         }
         if let Some(batch) = batch {
+            // The engine's watchdog runs while the batch does, and
+            // interrupts if the batch is still at it after the time allowed
+            // (see `Engine::interrupt`). Batches cannot reach its registers.
+            let base = layout.base as u32;
+            let ticks = (BATCH_TIMEOUT.as_millis() as u32) * (WATCHDOG_HZ / 1000);
+            emit(&[0x22 << 23 | 3, base + RING_WATCHDOG_THRESHOLD as u32, ticks, base + RING_WATCHDOG_CONTROL as u32, 0, 0]);
             emit(&[0x31 << 23 | 1 << 8 | 1, batch as u32, (batch >> 32) as u32, 0]);
+            emit(&[0x22 << 23 | 1, base + RING_WATCHDOG_CONTROL as u32, 1, 0]);
         }
         if which == Which::Render {
             // Flush the tile, render target, depth and data caches.
