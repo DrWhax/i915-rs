@@ -743,7 +743,7 @@ impl Driver {
             return Err(ffi::VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
         }
         let buffer = self.buffers.get(&buffer).ok_or(ffi::VA_STATUS_ERROR_INVALID_BUFFER)?;
-        let out = lay_out(&pixels, have_width, have_height, wanted, width, height, width * wanted);
+        let out = lay_out(pixels, have_width, have_height, wanted, width, height, width * wanted);
         buffer.memory.fill(&out);
         Ok(())
     }
@@ -758,7 +758,7 @@ impl Driver {
             return Err(ffi::VA_STATUS_ERROR_OPERATION_FAILED);
         }
         let (width, height) = (target.width as usize, target.height as usize);
-        let out = lay_out(&pixels, have_width, have_height, wanted, width, height, export.pitch);
+        let out = lay_out(pixels, have_width, have_height, wanted, width, height, export.pitch);
         let written = export.buffer.map().and_then(|mut map| map.write(0, &out));
         written.map_err(|e| {
             log("export copy", &e);
@@ -815,14 +815,30 @@ impl Driver {
 /// Lays a picture (rows of luma, then rows of interleaved chroma, `sample`
 /// bytes per sample) out at another size and row pitch: cut where the target
 /// is smaller, black where it is larger.
-fn lay_out(pixels: &[u8], have_width: usize, have_height: usize, sample: usize, width: usize, height: usize, pitch: usize) -> Vec<u8> {
+fn lay_out(
+    pixels: Vec<u8>,
+    have_width: usize,
+    have_height: usize,
+    sample: usize,
+    width: usize,
+    height: usize,
+    pitch: usize,
+) -> Vec<u8> {
     let chroma_width = |w: usize| 2 * w.div_ceil(2);
     let chroma_rows = height.div_ceil(2);
+    // The usual case, every frame of a playing video: the picture already
+    // has the wanted shape, and there is nothing to do.
+    if have_width == width && have_height == height && pitch == width * sample && chroma_width(width) == width {
+        return pixels;
+    }
     let mut out = vec![0u8; pitch * (height + chroma_rows)];
     // Chroma starts out neutral, so that whatever the picture does not cover is black, not green.
-    let neutral: &[u8] = if sample == 2 { &[0, 0x80] } else { &[0x80] };
-    for (i, byte) in out[pitch * height..].iter_mut().enumerate() {
-        *byte = neutral[i % sample];
+    if sample == 2 {
+        for pair in out[pitch * height..].as_chunks_mut::<2>().0 {
+            pair[1] = 0x80;
+        }
+    } else {
+        out[pitch * height..].fill(0x80);
     }
     let planes = [
         (0, 0, have_width, width, have_height.min(height)),
