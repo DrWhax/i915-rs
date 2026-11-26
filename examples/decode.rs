@@ -25,9 +25,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let default = i915_vdec::test_device();
     let node = args.get(3).map_or(default.as_str(), String::as_str);
     let stream = std::fs::read(&args[1])?;
-    let h264 = i915_vdec::sniff(&stream) == i915_vdec::Format::H264;
     let dev = Device::open(node)?;
-    let frames = if h264 { Decoder::new(dev)?.decode(&stream)? } else { Av1Decoder::new(dev)?.decode(&stream)? };
+    let frames = match i915_vdec::sniff(&stream) {
+        i915_vdec::Format::H264 => Decoder::new(dev)?.decode(&stream)?,
+        i915_vdec::Format::Vp9Ivf => i915_vdec::vp9dec::Vp9Decoder::new(dev)?.decode(&stream)?,
+        _ => Av1Decoder::new(dev)?.decode(&stream)?,
+    };
     let mut out = std::io::BufWriter::new(std::fs::File::create(&args[2])?);
     if std::env::var_os("VDEC_SIZES").is_some() {
         // One line per run of equally sized frames.

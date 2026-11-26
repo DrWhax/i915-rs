@@ -14,6 +14,7 @@ use i915_vdec::av1dec::Av1Decoder;
 use i915_vdec::decoder::{Decoder, Frame};
 use i915_vdec::drm::Device;
 use i915_vdec::sandbox;
+use i915_vdec::vp9dec::Vp9Decoder;
 use i915_vdec::Format;
 use std::io::{Read, Write};
 
@@ -67,6 +68,8 @@ fn run() -> Res<()> {
     // while the last one is read back.
     h264.set_pipelined(true);
     av1dec.set_pipelined(true);
+    let mut vp9dec = Vp9Decoder::new(dev.clone())?;
+    vp9dec.set_pipelined(true);
     if sandboxed {
         if sandbox::running_as_root() {
             dev.prepare_to_drop_privileges()?;
@@ -105,7 +108,8 @@ fn run() -> Res<()> {
     // pictures decoded up to there are still written.)
     let decoded = (|| -> Res<()> {
         let mut buf = Vec::new();
-        fill(&mut input, &mut buf, 4)?;
+        // (Enough to see what an IVF container holds.)
+        fill(&mut input, &mut buf, 12)?;
         let format = i915_vdec::sniff(&buf);
         if format == Format::H264 {
             loop {
@@ -125,8 +129,8 @@ fn run() -> Res<()> {
             for f in write(h264.flush()?)? {
                 h264.recycle(f);
             }
-        } else if format == Format::Av1Ivf {
-            // AV1 in IVF: a file header, then frames with 12-byte headers.
+        } else if format == Format::Av1Ivf || format == Format::Vp9Ivf {
+            // IVF: a file header, then frames with 12-byte headers.
             if !fill(&mut input, &mut buf, 8)? {
                 return Err("truncated IVF header".into());
             }
@@ -142,6 +146,13 @@ fn run() -> Res<()> {
                 }
                 if !fill(&mut input, &mut buf, 12 + len)? {
                     return Err("truncated IVF frame".into());
+                }
+                if format == Format::Vp9Ivf {
+                    for f in write(vp9dec.push(&buf[12..12 + len])?)? {
+                        vp9dec.recycle(f);
+                    }
+                    buf.drain(..12 + len);
+                    continue;
                 }
                 for f in write(av1dec.push(&buf[12..12 + len])?)? {
                     av1dec.recycle(f);
@@ -183,13 +194,15 @@ fn run() -> Res<()> {
     if let Err(e) = decoded {
         write(h264.salvage())?;
         write(av1dec.salvage())?;
+        write(vp9dec.salvage())?;
         return Err(e);
     }
     for f in write(av1dec.flush()?)? {
         av1dec.recycle(f);
     }
+    write(vp9dec.flush()?)?;
     out.flush()?;
-    let dropped = h264.dropped() + av1dec.dropped();
+    let dropped = h264.dropped() + av1dec.dropped() + vp9dec.dropped();
     if dropped > 0 {
         eprintln!("{dropped} damaged or undecodable pictures skipped");
     }

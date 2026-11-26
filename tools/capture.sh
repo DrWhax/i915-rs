@@ -4,13 +4,16 @@
 # layout the capture tests read. Run on the machine with the GPU.
 # Usage: capture.sh CLIP OUTDIR
 # H.264 elementary streams (any extension) are the default; .ivf/.obu/.mkv/.mp4
-# files are probed by ffmpeg, so AV1 works too.
+# files are probed by ffmpeg, so AV1 and VP9 work too.
 set -eu
 clip=$1; out=$2; name=$(basename "$out")
 here=$(cd "$(dirname "$0")" && pwd)
 [ -f "$here/ihd-dump/ihd-dump.so" ] || gcc -O1 -Wall -shared -fPIC $(pkg-config --cflags libdrm) -o "$here/ihd-dump/ihd-dump.so" "$here/ihd-dump/dump.c" -ldl
 case "$clip" in
-  *.ivf|*.obu|*.mkv|*.mp4|*.webm) fmt=""; ext=${clip##*.}; swdec="-c:v libdav1d";;
+  *.ivf|*.obu|*.mkv|*.mp4|*.webm)
+    fmt=""; ext=${clip##*.}; swdec=""
+    # AV1 by dav1d; other codecs (VP9, HEVC) by ffmpeg's own decoders.
+    [ "$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$clip")" = av1 ] && swdec="-c:v libdav1d";;
   *) fmt="-f h264"; ext=h264; swdec="";;
 esac
 raw=$(mktemp -d); mkdir -p "$out"

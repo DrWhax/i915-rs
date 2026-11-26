@@ -140,3 +140,28 @@ fn pipelined_decoding_gives_the_same_frames() {
         assert!(out == reference, "{clip} decoded pipelined differs from software decode");
     }
 }
+
+/// VP9: plain and pipelined decoding both give what software decoding gives.
+#[test]
+fn vp9_matches_software() {
+    for clip in ["vp9a", "vp9odd"] {
+        let file = fs::read(format!("{CAPTURES}/{clip}/{clip}.ivf")).unwrap();
+        let reference = fs::read(format!("{CAPTURES}/{clip}/{clip}.sw.yuv")).unwrap();
+        for pipelined in [false, true] {
+            let mut decoder = i915_vdec::vp9dec::Vp9Decoder::new(device()).unwrap();
+            decoder.set_pipelined(pipelined);
+            let mut out = Vec::new();
+            for chunk in av1::chunks(&file).unwrap() {
+                for f in decoder.push(chunk).unwrap() {
+                    out.extend_from_slice(&f.nv12);
+                    decoder.recycle(f);
+                }
+            }
+            for f in decoder.flush().unwrap() {
+                out.extend_from_slice(&f.nv12);
+            }
+            assert!(out == reference, "{clip} (pipelined: {pipelined}) differs from software decode");
+            assert_eq!(decoder.dropped(), 0);
+        }
+    }
+}

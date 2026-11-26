@@ -17,6 +17,7 @@ pub mod dpb;
 pub mod drm;
 pub mod error;
 pub mod h264;
+pub mod hcp;
 pub mod mfx;
 pub mod native;
 #[cfg(feature = "sandbox")]
@@ -24,6 +25,8 @@ pub mod sandbox;
 pub mod sfc;
 pub mod stateless;
 pub mod surface;
+pub mod vp9;
+pub mod vp9dec;
 #[allow(unsafe_code)]
 mod sys;
 
@@ -38,11 +41,16 @@ pub enum Format {
     Av1Ivf,
     /// AV1 as bare OBUs with size fields.
     Av1Obu,
+    /// VP9 in an IVF container.
+    Vp9Ivf,
 }
 
-/// Guesses the format from the first bytes of a stream (two are enough).
+/// Guesses the format from the first bytes of a stream (two are enough,
+/// twelve to tell what an IVF container holds: AV1 is assumed with fewer).
 pub fn sniff(start: &[u8]) -> Format {
-    if start.starts_with(b"DKIF") {
+    if vp9::is_ivf(start) {
+        Format::Vp9Ivf
+    } else if start.starts_with(b"DKIF") {
         Format::Av1Ivf
     } else if start.starts_with(&[0x12, 0x00]) {
         // A temporal delimiter OBU, which opens every AV1 temporal unit.
