@@ -223,7 +223,8 @@ impl File {
                 0
             }
             // Performance counters and frequency hints: not offered.
-            uapi::I915_PARAM_PERF_REVISION | uapi::I915_PARAM_HAS_CONTEXT_FREQ_HINT => return Err(ENODEV),
+            // (58 is the state of protected content, which has no name in every header.)
+            uapi::I915_PARAM_PERF_REVISION | uapi::I915_PARAM_HAS_CONTEXT_FREQ_HINT | 58 => return Err(ENODEV),
             _ if req.param == PARAM_FREQUENCY => reg.engine.lock().frequency()? as i32,
             _ => return Err(unknown(reg, "parameter", req.param as u64)),
         };

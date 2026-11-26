@@ -37,6 +37,11 @@ const ENTRIES: usize = 512;
 pub(crate) const VA_SIZE: u64 = 1 << 48;
 /// Most buffers a client can have bound at a time.
 pub(crate) const MAX_BOUND: usize = 1 << 16;
+/// Most page-table pages a client's address space can grow to (256 MiB of
+/// tables, which map 128 GiB even if every buffer sits in a region of its
+/// own). Without a limit, buffers scattered over the address space would
+/// make the driver allocate tables without end.
+const MAX_TABLES: usize = 1 << 16;
 
 /// Set when a GPU could not be reset and may still be running: from then on
 /// no memory it could reach is ever released (see [`wedged`]).
@@ -100,6 +105,7 @@ pub(crate) struct Vm {
     /// The client's buffers, by the address of their object.
     bound: RBTree<usize, Binding>,
     count: usize,
+    tables: usize,
     retired: KVec<ARef<Bo>>,
 }
 
@@ -119,7 +125,7 @@ impl Vm {
             io_write!(scratch[3], [try: i], scratch[2].dma_address() | PTE_PRESENT_RW);
         }
         let root = Table::new(dev, scratch[3].dma_address() | PTE_PRESENT_RW, false)?;
-        Ok(Self { root, scratch, bound: RBTree::new(), count: 0, retired: KVec::new() })
+        Ok(Self { root, scratch, bound: RBTree::new(), count: 0, tables: 0, retired: KVec::new() })
     }
 
     /// The entry every slot of a table at `level` starts out with
@@ -142,6 +148,10 @@ impl Vm {
             let index = (address >> shift) as usize % ENTRIES;
             if table.children[index].is_none() {
                 let Some(dev) = dev else { return Ok(None) };
+                if self.tables >= MAX_TABLES {
+                    return Err(ENOSPC);
+                }
+                self.tables += 1;
                 let child = KBox::new(Table::new(dev, fills[step], step == 2)?, GFP_KERNEL)?;
                 table.set(index, child.address())?;
                 table.children[index] = Some(child);

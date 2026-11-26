@@ -631,6 +631,29 @@ impl<'bound> Engine<'bound> {
         // Preemption control lives in each context.
         self.wr(0x20e0, masked_enable(1 << 14))?;
 
+        // How surfaces use the L3 cache, by the cache-policy index that a
+        // surface names (two indices per register): i915's table for this
+        // generation. Left at the reset values, most indices bypass the cache.
+        const WB: u32 = 0x30;
+        const UC: u32 = 0x10;
+        const L3_POLICIES: [(u32, u32); 32] = {
+            let mut table = [(WB, WB); 32];
+            table[1] = (WB, UC);
+            table[2] = (WB, UC);
+            let mut i = 3;
+            while i < 9 {
+                table[i] = (UC, WB);
+                i += 1;
+            }
+            table[25] = (UC, UC);
+            table[30] = (UC, WB);
+            table[31] = (UC, UC);
+            table
+        };
+        for (i, (even, odd)) in L3_POLICIES.into_iter().enumerate() {
+            self.wr(L3_CACHE_POLICY + 4 * i, even | odd << 16)?;
+        }
+
         // Batches may read the four pixel-shader statistics registers and
         // write three registers of tuning bits.
         const READ_ONLY: u32 = 1 << 28;

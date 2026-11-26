@@ -50,6 +50,8 @@ pub(crate) const GRDOM_VECS: u32 = 1 << 13;
 pub(crate) const PAT_INDEX: usize = 0x4800;
 pub(crate) const GFX_FLSH_CNTL: usize = 0x101008;
 pub(crate) const GLOBAL_MOCS: usize = 0x4000;
+/// The render engine's L3 cache policies, 32 registers of two each.
+pub(crate) const L3_CACHE_POLICY: usize = 0xb020;
 /// Translation cache invalidation, one register per engine class; bit n is engine n.
 /// Fuses: disabled pairs of execution units, enabled subslices.
 pub(crate) const EU_DISABLE: usize = 0x9134;
