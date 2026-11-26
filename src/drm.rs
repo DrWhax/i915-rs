@@ -301,7 +301,7 @@ impl Device {
             // The native driver has a single context, made at start-up.
             Backend::Native(_) => None,
         };
-        Ok(Context { dev: self.clone(), id })
+        Ok(Context { dev: self.clone(), id, hung: Cell::new(0) })
     }
 }
 
@@ -441,6 +441,8 @@ pub struct Context {
     dev: Device,
     /// The kernel's context id (i915 backend).
     id: Option<u32>,
+    /// Batches of this context that the kernel is known to have stopped.
+    hung: Cell<u32>,
 }
 
 /// The engines of the GPU's media block.
@@ -489,15 +491,19 @@ impl Context {
                     Engine::Enhance => sys::EXEC_VEBOX,
                     Engine::Render => sys::EXEC_RENDER,
                 };
-                let ran = sys::execbuffer2(file.as_fd(), id, ring, &objects, batch_len);
-                // Our own driver waits for the batch, and reports one that hung
-                // (after resetting the engine) the way i915 reports a lost GPU.
-                match ran {
-                    Err(e) if *own && e.raw_os_error() == Some(libc::EIO) => {
-                        Err(io::Error::new(io::ErrorKind::TimedOut, "the GPU did not finish the batch"))
-                    }
-                    other => other,
+                sys::execbuffer2(file.as_fd(), id, ring, &objects, batch_len)?;
+                if !*own {
+                    return Ok(());
                 }
+                // Our own driver is asked to stop a batch that hangs, and
+                // the callers want to know: wait for the batch and see
+                // whether it was stopped.
+                sys::gem_wait(file.as_fd(), handle(batch), -1)?;
+                let hung = sys::hung_batches(file.as_fd(), id)?;
+                if hung != self.hung.replace(hung) {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "the GPU did not finish the batch"));
+                }
+                Ok(())
             }
             // Every live buffer is already mapped for the engine.
             (Backend::Native(_), _) if engine != Engine::Video => {

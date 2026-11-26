@@ -108,7 +108,8 @@ const _: () = assert!(std::mem::size_of::<ExecBuffer2>() == 64);
 const _: () = assert!(std::mem::size_of::<GemMmapOffset>() == 32);
 
 /// Every ioctl request this crate issues; the sandbox allows exactly these.
-pub const IOCTL_REQUESTS: [u32; 8] = [
+pub const IOCTL_REQUESTS: [u32; 9] = [
+    iowr::<ResetStats>(DRM_COMMAND_BASE + 0x32),
     iowr::<GetParam>(DRM_COMMAND_BASE + 0x06),
     iowr::<GemCreate>(DRM_COMMAND_BASE + 0x1b),
     iow::<GemClose>(0x09),
@@ -241,6 +242,25 @@ pub fn context_create(fd: BorrowedFd) -> io::Result<u32> {
 pub fn context_destroy(fd: BorrowedFd, ctx_id: u32) -> io::Result<()> {
     let mut arg = ContextDestroy { ctx_id, pad: 0 };
     ioctl(fd, iow::<ContextDestroy>(DRM_COMMAND_BASE + 0x2e), &mut arg)
+}
+
+/// struct drm_i915_reset_stats.
+#[repr(C)]
+#[derive(Default)]
+struct ResetStats {
+    ctx_id: u32,
+    flags: u32,
+    reset_count: u32,
+    batch_active: u32,
+    batch_pending: u32,
+    pad: u32,
+}
+
+/// How many batches of context `ctx_id` the kernel had to stop with a reset.
+pub fn hung_batches(fd: BorrowedFd, ctx_id: u32) -> io::Result<u32> {
+    let mut arg = ResetStats { ctx_id, ..Default::default() };
+    ioctl(fd, iowr::<ResetStats>(DRM_COMMAND_BASE + 0x32), &mut arg)?;
+    Ok(arg.batch_active)
 }
 
 /// Waits for all GPU work on `handle`. `Ok(false)` means the timeout expired.

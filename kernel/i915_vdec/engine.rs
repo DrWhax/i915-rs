@@ -24,12 +24,26 @@ use kernel::{
         },
         Io, //
     },
+    drm::fence::Fence,
     pci,
     prelude::*,
-    time::Delta, //
+    sync::{
+        aref::ARef,
+        Arc,
+        Mutex, //
+    },
+    time::{
+        Delta,
+        Instant,
+        Monotonic, //
+    }, //
 };
 
-use crate::regs::*;
+use crate::{
+    gem::Bo,
+    regs::*,
+    vm::Vm, //
+};
 
 pub(crate) type Bar0<'a> = pci::Bar<'a, BAR_SIZE>;
 
@@ -130,13 +144,15 @@ pub(crate) struct ContextImage {
     memory: Coherent<[u32]>,
     /// True until the context has run once: there is no saved state to restore.
     fresh: bool,
+    /// How many of the context's batches had to be stopped by a reset.
+    hung: u32,
 }
 
 impl ContextImage {
     pub(crate) fn new(dev: &Device<Bound>, which: Which) -> Result<Self> {
         let layout = &LAYOUTS[which as usize];
         let memory = Coherent::<u32>::zeroed_slice(dev, layout.context_pages * PAGE / 4, GFP_KERNEL_ACCOUNT)?;
-        let image = Self { which, memory, fresh: true };
+        let image = Self { which, memory, fresh: true, hung: 0 };
         let base = layout.base as u32;
         let load_registers = |count: u32| 0x22 << 23 | (2 * count - 1) | 1 << 12 | 1 << 19;
         image.reg(1, load_registers(13))?;
@@ -165,8 +181,8 @@ impl ContextImage {
         Ok(image)
     }
 
-    pub(crate) fn which(&self) -> Which {
-        self.which
+    pub(crate) fn hung(&self) -> u32 {
+        self.hung
     }
 
     fn reg(&self, index: usize, value: u32) -> Result {
@@ -174,6 +190,31 @@ impl ContextImage {
         Ok(())
     }
 }
+
+/// A batch to run: what user space submitted, with everything it needs kept
+/// alive until it is done.
+pub(crate) struct Job {
+    pub(crate) image: Arc<Mutex<ContextImage>>,
+    pub(crate) vm: Arc<Mutex<Vm>>,
+    /// GPU address of the first command.
+    pub(crate) batch: u64,
+    /// The buffers the client named: kept so that none is freed under the GPU.
+    #[allow(dead_code)]
+    pub(crate) objects: KVec<ARef<Bo>>,
+    /// Signalled when the job is done.
+    pub(crate) fence: Fence,
+}
+
+/// The job the GPU is working on.
+struct Running {
+    job: Job,
+    which: Which,
+    seqno: u32,
+    started: Instant<Monotonic>,
+}
+
+/// Longest a batch may run before the engine is reset under it.
+const BATCH_TIMEOUT: Delta = Delta::from_millis(2_000);
 
 pub(crate) struct Engine<'bound> {
     pdev: &'bound pci::Device<Bound>,
@@ -186,6 +227,16 @@ pub(crate) struct Engine<'bound> {
     /// Set when the GPU could not be brought back after a hang, or the
     /// driver is being unbound. Nothing runs after that.
     dead: bool,
+    /// Jobs accepted and not yet started, oldest first. One job runs at a
+    /// time, in the order of acceptance, whichever engines they are for:
+    /// a job can thus count on every earlier one being done.
+    queue: KVec<Job>,
+    running: Option<Running>,
+    /// Names the sequence of this device's fences; `fence_seqno` numbers them.
+    fence_context: u64,
+    fence_seqno: u64,
+    /// Whether the engines are to raise interrupts (set once a handler listens).
+    interrupts: bool,
     /// Whether the power wells are being held awake.
     woken: bool,
     /// The state new render contexts start from.
@@ -212,7 +263,7 @@ impl<'bound> Engine<'bound> {
             })
         };
         let mut engine =
-            Self { pdev, bar, rings: [ring(0)?, ring(1)?, ring(2)?], ggtt_scratch: words(1)?, hangs: 0, dead: false, default_render: None, woken: false, subslices: 0, units: 0 };
+            Self { pdev, bar, rings: [ring(0)?, ring(1)?, ring(2)?], ggtt_scratch: words(1)?, hangs: 0, dead: false, default_render: None, queue: KVec::new(), running: None, fence_context: Fence::new_context(), fence_seqno: 0, interrupts: false, woken: false, subslices: 0, units: 0 };
         engine.start()?;
         engine.rest();
         Ok(engine)
@@ -259,13 +310,19 @@ impl<'bound> Engine<'bound> {
         Ok(())
     }
 
-    /// Lets the power wells sleep again when the hardware finds them idle.
+    /// Lets the power wells sleep again when the hardware finds them idle,
+    /// except those of the engine a job is running on.
     fn rest(&mut self) {
-        for layout in &LAYOUTS {
-            let _ = self.wr(layout.forcewake, masked_disable(1));
+        let keep = self.running.as_ref().map(|running| running.which as usize);
+        for (i, layout) in LAYOUTS.iter().enumerate() {
+            if keep != Some(i) {
+                let _ = self.wr(layout.forcewake, masked_disable(1));
+            }
         }
-        let _ = self.wr(FORCEWAKE_GT, masked_disable(1));
-        self.woken = false;
+        if keep.is_none() {
+            let _ = self.wr(FORCEWAKE_GT, masked_disable(1));
+            self.woken = false;
+        }
     }
 
     /// Runs `f` with one engine awake, or all of them.
@@ -381,6 +438,9 @@ impl<'bound> Engine<'bound> {
         self.start_engine(Which::Enhance)?;
         self.start_engine(Which::Render)?;
         self.record_default_state()?;
+        if self.interrupts {
+            self.program_interrupts()?;
+        }
         self.enable_power_saving()
     }
 
@@ -464,17 +524,6 @@ impl<'bound> Engine<'bound> {
         }
     }
 
-    /// Makes both engines forget every address translation they have
-    /// cached. Called with them idle, before memory they could reach is
-    /// released and before every batch, so that page table changes always
-    /// take effect.
-    pub(crate) fn invalidate_tlb(&mut self) -> Result {
-        if self.dead {
-            return Ok(());
-        }
-        self.awake(None, |engine| engine.flush_translations(None))
-    }
-
     /// Has one engine, or all, forget its cached translations. The engines
     /// concerned must be awake.
     fn flush_translations(&self, only: Option<Which>) -> Result {
@@ -500,35 +549,148 @@ impl<'bound> Engine<'bound> {
         Ok(io_read!(ring.hwsp, [try: HWSP_SEQNO]) == seqno && Self::idle(ring)?)
     }
 
-    /// Runs the batch at GPU address `batch` in context `image`, on the
-    /// engine the image is for, in the address space whose top-level page
-    /// table is at bus address `pml4`, and waits for it. `ETIMEDOUT` if it
-    /// did not finish within `limit`; the engine has then been reset.
-    pub(crate) fn execute(&mut self, image: &mut ContextImage, pml4: u64, batch: u64, limit: Delta) -> Result {
+    /// Makes room for one more job, so that accepting it cannot fail.
+    pub(crate) fn reserve(&mut self) -> Result {
         if self.dead {
             return Err(ENODEV);
         }
-        self.awake(Some(image.which), |engine| engine.execute_awake(image, pml4, batch, limit))
+        self.queue.reserve(1, GFP_KERNEL)?;
+        Ok(())
     }
 
-    fn execute_awake(&mut self, image: &mut ContextImage, pml4: u64, batch: u64, limit: Delta) -> Result {
-        let which = image.which;
-        // A render context without state of its own starts from the state
-        // recorded when the engine was brought up, not from whatever the
-        // context before it left in the engine: clients assume a clean
-        // start, and are not to see each other's state.
-        if let (Which::Render, true, Some(default)) = (which, image.fresh, &self.default_render) {
-            for i in 0..default.memory.len() {
-                let word = io_read!(default.memory, [try: i]);
-                io_write!(image.memory, [try: i], word);
+    /// A fence for the next job to be accepted.
+    pub(crate) fn new_fence(&mut self) -> Result<Fence> {
+        self.fence_seqno += 1;
+        Fence::new(self.fence_context, self.fence_seqno)
+    }
+
+    /// The sequence all fences of this device belong to.
+    pub(crate) fn fence_context(&self) -> u64 {
+        self.fence_context
+    }
+
+    /// Accepts a job (after [`Engine::reserve`]): it runs once every job
+    /// accepted before it is done, and its fence signals when it is.
+    pub(crate) fn submit(&mut self, job: Job) {
+        if let Err(refused) = self.queue.push_within_capacity(job) {
+            self.fail(refused.0, ENOMEM);
+        }
+        self.pump();
+    }
+
+    /// Moves the work along: completes the running job if the GPU is done
+    /// with it (or has been at it for too long), and starts the next one.
+    /// Called when a job is accepted, when the GPU interrupts, and by those
+    /// who wait for a job.
+    pub(crate) fn pump(&mut self) {
+        loop {
+            let state = self.running.as_ref().map(|running| {
+                let done = Self::finished(&self.rings[running.which as usize], running.seqno);
+                (done, running.started.elapsed().as_nanos() < BATCH_TIMEOUT.as_nanos())
+            });
+            match state {
+                Some((Ok(true), _)) => self.finish(None),
+                Some((Ok(false), true)) => return,
+                Some(_) => self.hang(),
+                None if self.queue.is_empty() => return,
+                None => {
+                    if let Ok(job) = self.queue.remove(0) {
+                        self.begin(job);
+                    }
+                }
             }
-            image.fresh = false;
         }
-        let ran = self.run(image, pml4, Some(batch), limit);
-        if ran != Err(ETIMEDOUT) {
-            return ran;
+    }
+
+    /// Starts `job` on its engine. No job is running.
+    fn begin(&mut self, job: Job) {
+        let started = (|| -> Result<(Which, u32)> {
+            if self.dead {
+                return Err(ENODEV);
+            }
+            let pml4 = {
+                let mut vm = job.vm.lock();
+                if vm.has_retired() {
+                    // Every engine is idle. With their translations gone,
+                    // the buffers the client gave up can be released.
+                    self.forcewake(None)?;
+                    self.flush_translations(None)?;
+                    vm.reap();
+                }
+                vm.pml4()
+            };
+            let mut image = job.image.lock();
+            let which = image.which;
+            self.forcewake(Some(which))?;
+            // A render context without state of its own starts from the
+            // state recorded when the engine was brought up, not from
+            // whatever the context before it left in the engine: clients
+            // assume a clean start, and are not to see each other's state.
+            if let (Which::Render, true, Some(default)) = (which, image.fresh, &self.default_render) {
+                for i in 0..default.memory.len() {
+                    let word = io_read!(default.memory, [try: i]);
+                    io_write!(image.memory, [try: i], word);
+                }
+                image.fresh = false;
+            }
+            let seqno = self.launch(&mut image, pml4, Some(job.batch))?;
+            Ok((which, seqno))
+        })();
+        match started {
+            Ok((which, seqno)) => {
+                self.running = Some(Running { job, which, seqno, started: Instant::now() });
+                // Only the engine that runs stays awake.
+                self.rest();
+            }
+            Err(e) => {
+                self.rest();
+                self.fail(job, e);
+            }
         }
-        let layout = &LAYOUTS[which as usize];
+    }
+
+    /// Ends a job that will not run (any more) with `error`.
+    fn fail(&mut self, job: Job, error: Error) {
+        job.vm.lock().job_done();
+        job.fence.signal(Some(error));
+        Self::discard(job);
+    }
+
+    /// Lets go of a job's memory, unless a GPU that could not be reset may
+    /// still be using it.
+    fn discard(job: Job) {
+        if crate::vm::wedged() {
+            core::mem::forget(job);
+        }
+    }
+
+    /// Completes the running job, as failed if `error` is given.
+    fn finish(&mut self, error: Option<Error>) {
+        let Some(running) = self.running.take() else { return };
+        {
+            let mut image = running.job.image.lock();
+            // After a failure, what the engine saved is not to be trusted.
+            image.fresh = error.is_some();
+            if error.is_some() {
+                image.hung += 1;
+            }
+        }
+        if !self.dead {
+            // The image belongs to its context again, which may free it.
+            let _ = self.map_context(running.which, None);
+        }
+        // Buffers the client closed while the job was pending go now, with
+        // the engines idle, and before anyone learns that the job is done.
+        running.job.vm.lock().job_done();
+        self.rest();
+        running.job.fence.signal(error);
+        Self::discard(running.job);
+    }
+
+    /// Stops the running job, which has been at it for too long.
+    fn hang(&mut self) {
+        let Some(running) = self.running.take() else { return };
+        let layout = &LAYOUTS[running.which as usize];
         self.hangs += 1;
         // Any client can cause this at will: do not let it fill the log.
         if self.hangs <= 8 || self.hangs.is_power_of_two() {
@@ -540,14 +702,76 @@ impl<'bound> Engine<'bound> {
                 self.rd(layout.base + RING_TAIL).unwrap_or(0)
             );
         }
-        // What the engine saved, if anything, is not to be trusted.
-        image.fresh = true;
-        if self.recover(which).is_err() {
+        if self.forcewake(None).and_then(|()| self.recover(running.which)).is_err() {
             self.wedge();
-        } else {
-            let _ = self.map_context(which, None);
         }
-        Err(ETIMEDOUT)
+        self.running = Some(running);
+        self.finish(Some(EIO));
+    }
+
+    /// Ends every job, running or waiting, with `error`.
+    fn fail_all(&mut self, error: Error) {
+        if let Some(running) = self.running.take() {
+            self.fail(running.job, error);
+        }
+        while let Some(job) = self.queue.pop() {
+            self.fail(job, error);
+        }
+    }
+
+    /// Has the engines interrupt when they switch contexts, which is when
+    /// a job is done. To be called once a handler is listening.
+    pub(crate) fn enable_interrupts(&mut self) -> Result {
+        self.interrupts = true;
+        self.awake(None, |engine| engine.program_interrupts())
+    }
+
+    fn program_interrupts(&self) -> Result {
+        for layout in &LAYOUTS {
+            self.wr(layout.base + RING_IMR, !CONTEXT_SWITCH)?;
+        }
+        // One enable and one mask register per pair of engine classes; the
+        // first engine of each pair has the upper half.
+        self.wr(RENDER_COPY_INTR_ENABLE, CONTEXT_SWITCH << 16)?;
+        self.wr(VCS_VECS_INTR_ENABLE, CONTEXT_SWITCH << 16 | CONTEXT_SWITCH)?;
+        for mask in [RCS0_INTR_MASK, VCS0_INTR_MASK, VECS0_INTR_MASK] {
+            self.wr(mask, !(CONTEXT_SWITCH << 16))?;
+        }
+        self.wr(GFX_MSTR_IRQ, 1 << 31)
+    }
+
+    /// The GPU interrupted: acknowledge, and move the work along.
+    pub(crate) fn interrupt(&mut self) {
+        if self.dead {
+            return;
+        }
+        let _ = self.acknowledge();
+        self.pump();
+    }
+
+    /// Clears what the GPU has raised so that it can interrupt again.
+    fn acknowledge(&self) -> Result {
+        self.wr(GFX_MSTR_IRQ, 0)?;
+        for group in 0..2 {
+            let pending = self.rd(GT_INTR_DW + 4 * group)?;
+            for bit in (0..32).filter(|bit| pending >> bit & 1 == 1) {
+                // Each source has to be selected, read and written back.
+                self.wr(IIR_REG_SELECTOR + 4 * group, 1 << bit)?;
+                let identity = read_poll_timeout_atomic(
+                    || self.rd(INTR_IDENTITY_REG + 4 * group),
+                    |identity| identity >> 31 == 1,
+                    Delta::from_micros(1),
+                    100,
+                );
+                if let Ok(identity) = identity {
+                    self.wr(INTR_IDENTITY_REG + 4 * group, identity)?;
+                }
+            }
+            if pending != 0 {
+                self.wr(GT_INTR_DW + 4 * group, pending)?;
+            }
+        }
+        self.wr(GFX_MSTR_IRQ, 1 << 31)
     }
 
     /// Records the state new render contexts start from: that of a context
@@ -567,6 +791,24 @@ impl<'bound> Engine<'bound> {
     /// to have saved the context again. `ETIMEDOUT` if that takes longer
     /// than `limit`; the engine is then left as it is.
     fn run(&mut self, image: &mut ContextImage, pml4: u64, batch: Option<u64>, limit: Delta) -> Result {
+        let which = image.which;
+        let seqno = self.launch(image, pml4, batch)?;
+        let ring = &self.rings[which as usize];
+        // Most batches finish within tens of microseconds, less than a sleep
+        // takes: look without sleeping for that long first.
+        let done = read_poll_timeout_atomic(|| Self::finished(ring, seqno), |&done| done, Delta::from_micros(2), 40)
+            .or_else(|_| read_poll_timeout(|| Self::finished(ring, seqno), |&done| done, Delta::from_micros(50), limit));
+        done.map_err(|_| ETIMEDOUT)?;
+        image.fresh = false;
+        // The image belongs to its context again, which may free it.
+        self.map_context(which, None)
+    }
+
+    /// Hands `batch` (or nothing) to the engine `image` is for, to run in
+    /// context `image` and the address space whose top-level page table is
+    /// at bus address `pml4`. Returns the number the engine will leave in
+    /// its status page when it is done. The engine must be awake.
+    fn launch(&mut self, image: &mut ContextImage, pml4: u64, batch: Option<u64>) -> Result<u32> {
         let which = image.which;
         // Only this engine is known to be awake. The others invalidate
         // their own translations before they next run.
@@ -640,21 +882,13 @@ impl<'bound> Engine<'bound> {
         // engine's class.
         let descriptor = ring.context_ggtt() as u64 | 1 | 1 << 2 | 3 << 3 | 1 << 8 | 1u64 << 37 | layout.class << 61;
         let base = layout.base;
-        let ring = &self.rings[which as usize];
         self.wr(base + RING_EXECLIST_SQ_CONTENTS + 8, 0)?;
         self.wr(base + RING_EXECLIST_SQ_CONTENTS + 12, 0)?;
         self.wr(base + RING_EXECLIST_SQ_CONTENTS, descriptor as u32)?;
         self.wr(base + RING_EXECLIST_SQ_CONTENTS + 4, (descriptor >> 32) as u32)?;
         self.wr(base + RING_EXECLIST_CONTROL, 1)?;
 
-        // Most batches finish within tens of microseconds, less than a sleep
-        // takes: look without sleeping for that long first.
-        let done = read_poll_timeout_atomic(|| Self::finished(ring, seqno), |&done| done, Delta::from_micros(2), 40)
-            .or_else(|_| read_poll_timeout(|| Self::finished(ring, seqno), |&done| done, Delta::from_micros(50), limit));
-        done.map_err(|_| ETIMEDOUT)?;
-        image.fresh = false;
-        // The image belongs to its context again, which may free it.
-        self.map_context(which, None)
+        Ok(seqno)
     }
 
     /// The frequency the GPU is running at, in MHz.
@@ -776,14 +1010,17 @@ impl<'bound> Engine<'bound> {
         if self.dead {
             return Err(ENODEV);
         }
+        self.pump();
         self.awake(None, |engine| engine.check())
     }
 
     fn check(&self) -> Result {
         let mut intact = self.rd(PAT_INDEX + 16)? == PAT[4];
-        for (layout, ring) in LAYOUTS.iter().zip(&self.rings) {
-            intact &= self.rd(layout.base + RING_HWS_PGA)? == ring.ggtt
-                && io_read!(ring.hwsp, [try: HWSP_SEQNO]) == ring.seqno;
+        let busy = self.running.as_ref().map(|running| running.which as usize);
+        for (i, (layout, ring)) in LAYOUTS.iter().zip(&self.rings).enumerate() {
+            intact &= self.rd(layout.base + RING_HWS_PGA)? == ring.ggtt;
+            // (An engine at work has not left its completion marker yet.)
+            intact &= busy == Some(i) || io_read!(ring.hwsp, [try: HWSP_SEQNO]) == ring.seqno;
         }
         if intact { Ok(()) } else { Err(EIO) }
     }
@@ -802,6 +1039,8 @@ impl<'bound> Engine<'bound> {
             let _ = config.try_write16(command & !BUS_MASTER, COMMAND);
         }
         dev_err!(self.pdev, "GPU did not reset; its memory access is now disabled\n");
+        // Nobody is to wait for jobs that will never run; their memory stays.
+        self.fail_all(EIO);
     }
 
     /// Stops the GPU for good: called when the driver lets go of the device.
@@ -830,6 +1069,8 @@ impl<'bound> Engine<'bound> {
             self.dead = false;
             self.wedge();
         }
+        // The GPU has stopped: what was running or waiting never completes.
+        self.fail_all(ENODEV);
     }
 }
 

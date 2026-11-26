@@ -22,6 +22,11 @@ grep -q i915_vdec "$tree/rust/uapi/uapi_helper.h" ||
 # objects (for a driver that completes work before reporting on it), and the
 # i915 interface definitions for the ioctls.
 cp "$here/tree/rust/kernel/drm/syncobj.rs" "$tree/rust/kernel/drm/"
+cp "$here/tree/rust/kernel/drm/fence.rs" "$tree/rust/kernel/drm/"
+grep -q "pub mod fence" "$tree/rust/kernel/drm/mod.rs" ||
+  sed -i 's|^pub mod file;|pub mod fence;\n&|' "$tree/rust/kernel/drm/mod.rs"
+grep -q "linux/dma-resv.h" "$tree/rust/bindings/bindings_helper.h" ||
+  sed -i 's|^#include <drm/drm_ioctl.h>|&\n#include <linux/dma-resv.h>|' "$tree/rust/bindings/bindings_helper.h"
 cp "$here/tree/rust/helpers/drm_syncobj.c" "$tree/rust/helpers/"
 grep -q drm_syncobj "$tree/rust/helpers/helpers.c" ||
   sed -i 's|^#include "drm.c"|&\n#include "drm_syncobj.c"|' "$tree/rust/helpers/helpers.c"

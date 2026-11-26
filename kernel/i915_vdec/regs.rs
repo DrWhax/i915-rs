@@ -117,3 +117,19 @@ pub(crate) const fn masked_enable(bit: u32) -> u32 {
 pub(crate) const fn masked_disable(bit: u32) -> u32 {
     bit << 16
 }
+
+/// Interrupts. Per engine, which events may raise one (a clear bit lets the
+/// event through); then, for the GT as a whole: the master switch, what is
+/// pending (two groups of sources), and the registers by which one source
+/// at a time is selected, identified and acknowledged.
+pub(crate) const RING_IMR: usize = 0xa8;
+pub(crate) const CONTEXT_SWITCH: u32 = 1 << 8;
+pub(crate) const GFX_MSTR_IRQ: usize = 0x190010;
+pub(crate) const GT_INTR_DW: usize = 0x190018;
+pub(crate) const RENDER_COPY_INTR_ENABLE: usize = 0x190030;
+pub(crate) const VCS_VECS_INTR_ENABLE: usize = 0x190034;
+pub(crate) const INTR_IDENTITY_REG: usize = 0x190060;
+pub(crate) const IIR_REG_SELECTOR: usize = 0x190070;
+pub(crate) const RCS0_INTR_MASK: usize = 0x190090;
+pub(crate) const VCS0_INTR_MASK: usize = 0x1900a8;
+pub(crate) const VECS0_INTR_MASK: usize = 0x1900d0;

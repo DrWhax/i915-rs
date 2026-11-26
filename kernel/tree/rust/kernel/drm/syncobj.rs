@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! DRM sync objects, to the extent a driver needs that has finished a job by
-//! the time it reports on it: such a driver never creates fences of its own.
+//! DRM sync objects: handles by which user space names the fence of a job.
 //!
 //! C header: [`include/drm/drm_syncobj.h`](srctree/include/drm/drm_syncobj.h)
 
 use crate::{
     bindings,
-    drm,
+    drm::{
+        self,
+        fence::Fence, //
+    },
     error::to_result,
     prelude::*,
     time::Jiffies, //
@@ -51,6 +53,48 @@ pub fn wait<T: drm::file::DriverFile>(file: &drm::File<T>, handle: u32, timeout:
     // reference, dropped once the wait is over.
     let left = unsafe {
         let left = bindings::dma_fence_wait_timeout(fence, false, timeout);
+        bindings::dma_fence_put(fence);
+        left
+    };
+    match left {
+        0 => Err(ETIME),
+        n if n < 0 => Err(Error::from_errno(n as i32)),
+        _ => Ok(()),
+    }
+}
+
+/// Has the sync object `handle` of `file` stand for the job behind `fence`.
+pub fn replace<T: drm::file::DriverFile>(file: &drm::File<T>, handle: u32, fence: &Fence) -> Result {
+    // SAFETY: `file` wraps a valid `struct drm_file`; a null result is handled.
+    let syncobj = unsafe { bindings::drm_syncobj_find(file.as_raw().cast(), handle) };
+    if syncobj.is_null() {
+        return Err(ENOENT);
+    }
+    // SAFETY: `syncobj` is the reference just looked up, dropped again; the
+    // sync object takes its own reference to the fence.
+    unsafe {
+        bindings::drm_syncobj_replace_fence(syncobj, fence.as_raw());
+        bindings::drm_syncobj_put(syncobj);
+    }
+    Ok(())
+}
+
+/// Like [`wait`], but returns at once if the fence belongs to sequence
+/// `context`: for a driver that runs its jobs in the order it accepted them,
+/// where a new job need not wait for its own earlier ones.
+pub fn wait_unless<T: drm::file::DriverFile>(file: &drm::File<T>, handle: u32, context: u64, timeout: Jiffies) -> Result {
+    let mut fence = core::ptr::null_mut();
+    // SAFETY: `file` wraps a valid `struct drm_file`; `fence` is a valid out pointer.
+    let found = unsafe { bindings::drm_syncobj_find_fence(file.as_raw().cast(), handle, 0, 0, &mut fence) };
+    if found == -(bindings::EINVAL as i32) {
+        return Ok(());
+    }
+    to_result(found)?;
+    let timeout = timeout.try_into().unwrap_or(isize::MAX);
+    // SAFETY: on success `fence` is a valid fence of which we hold a
+    // reference, dropped once we are done with it.
+    let left = unsafe {
+        let left = if (*fence).context == context { 1 } else { bindings::dma_fence_wait_timeout(fence, true, timeout) };
         bindings::dma_fence_put(fence);
         left
     };

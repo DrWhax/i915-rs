@@ -16,6 +16,7 @@ use kernel::{
         self,
         ioctl, //
     },
+    irq,
     new_mutex,
     pci,
     prelude::*,
@@ -43,11 +44,28 @@ pub(crate) struct RegData<'drm> {
     pub(crate) engine: Arc<Mutex<Engine<'drm>>>,
     /// The GPU's subslices and the execution units in each, as bit masks.
     pub(crate) topology: (u8, u16),
+    /// The sequence all fences of this device belong to.
+    pub(crate) fence_context: u64,
+}
+
+/// Called (in a thread of its own) when the GPU interrupts.
+pub(crate) struct Interrupt<'bound> {
+    engine: Arc<Mutex<Engine<'bound>>>,
+}
+
+impl irq::ThreadedHandler for Interrupt<'_> {
+    fn handle_threaded(&self) -> irq::IrqReturn {
+        self.engine.lock().interrupt();
+        irq::IrqReturn::Handled
+    }
 }
 
 pub(crate) struct VdecData<'bound> {
     // Dropped first: unregisters the DRM device and waits for running ioctls.
     _reg: drm::Registration<'bound, VdecDrmDriver>,
+    // Then the interrupt handler, before the vectors it was registered on.
+    _irq: Pin<KBox<irq::ThreadedRegistration<'bound, Interrupt<'bound>>>>,
+    _vectors: KBox<pci::IrqVectorRegistration<'bound>>,
     engine: Arc<Mutex<Engine<'bound>>>,
 }
 
@@ -86,13 +104,32 @@ impl pci::Driver for VdecPciDriver {
         let drm = drm::UnregisteredDevice::<VdecDrmDriver>::new(pdev, Ok(()))?;
         let for_ioctls = engine.clone();
         let topology = engine.lock().topology();
-        let reg_data = pin_init!(RegData { pdev, engine: for_ioctls, topology });
+        let fence_context = engine.lock().fence_context();
+        let reg_data = pin_init!(RegData { pdev, engine: for_ioctls, topology, fence_context });
         // SAFETY: the registration is stored in the driver's device data,
         // which the driver core drops when the device is unbound; it is
         // never leaked, so the registration data cannot outlive `'bound`.
         let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, reg_data, 0)? };
+
+        let vectors = KBox::new(pdev.alloc_irq_vectors(1, 1, pci::IrqTypes::default().with(pci::IrqType::Msi))?, GFP_KERNEL)?;
+        // SAFETY: the reference is to the heap allocation of `vectors`, which
+        // does not move when the box does. The box goes into the driver's
+        // device data in a field declared after the interrupt registration,
+        // the only user of the reference, and is therefore dropped after it;
+        // the device data itself is dropped while the device is still bound.
+        let stable: &'bound pci::IrqVectorRegistration<'bound> = unsafe { &*core::ptr::from_ref(&*vectors) };
+        let request: irq::IrqRequest<'bound> = stable.index(0)?.into();
+        let handler = Interrupt { engine: engine.clone() };
+        // SAFETY: the registration is stored in the driver's device data,
+        // which the driver core drops when the device is unbound; it is
+        // never leaked, so the handler cannot run after `'bound` ends.
+        let irq = KBox::pin_init(
+            unsafe { irq::ThreadedRegistration::new(request, irq::Flags::TRIGGER_NONE, c"i915_vdec", Ok(handler)) },
+            GFP_KERNEL,
+        )?;
+        engine.lock().enable_interrupts()?;
         dev_info!(pdev, "render, video and enhancement engines ready\n");
-        Ok(VdecData { _reg: reg, engine })
+        Ok(VdecData { _reg: reg, _irq: irq, _vectors: vectors, engine })
     }
 
     fn unbind<'bound>(_pdev: &'bound pci::Device<Core<'_>>, this: Pin<&Self::Data<'bound>>) {

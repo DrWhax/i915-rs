@@ -107,6 +107,12 @@ pub(crate) struct Vm {
     count: usize,
     tables: usize,
     retired: KVec<ARef<Bo>>,
+    /// Jobs accepted for this address space, and how many of them are done.
+    submitted: u64,
+    completed: u64,
+    /// Buffers the client closed while jobs were pending, each with the
+    /// number of jobs accepted by then: it is unbound once those are done.
+    closing: KVec<(usize, u64)>,
 }
 
 fn key(bo: &Bo) -> usize {
@@ -125,7 +131,7 @@ impl Vm {
             io_write!(scratch[3], [try: i], scratch[2].dma_address() | PTE_PRESENT_RW);
         }
         let root = Table::new(dev, scratch[3].dma_address() | PTE_PRESENT_RW, false)?;
-        Ok(Self { root, scratch, bound: RBTree::new(), count: 0, tables: 0, retired: KVec::new() })
+        Ok(Self { root, scratch, bound: RBTree::new(), count: 0, tables: 0, retired: KVec::new(), submitted: 0, completed: 0, closing: KVec::new() })
     }
 
     /// The entry every slot of a table at `level` starts out with
@@ -193,6 +199,7 @@ impl Vm {
                 }
                 // Room to retire every buffer later without allocating.
                 self.retired.reserve(self.count + 1, GFP_KERNEL)?;
+                self.closing.reserve(self.count + 1, GFP_KERNEL)?;
                 self.bound.try_create_and_insert(key(bo), Binding { bo: bo.clone(), at: None }, GFP_KERNEL)?;
                 self.count += 1;
             }
@@ -200,6 +207,9 @@ impl Vm {
         if let Some(binding) = self.bound.get_mut(&key(bo)) {
             binding.at = None;
         }
+        // The client uses the buffer again (through another handle): a
+        // pending close no longer applies.
+        self.closing.retain(|(closing, _)| *closing != key(bo));
         let mapped = (|| -> Result {
             let mut at = address;
             for entry in bo.sg_table(dev)?.iter() {
@@ -229,7 +239,50 @@ impl Vm {
     /// Takes `bo` away from the GPU. Its memory stays allocated until
     /// [`Vm::reap`], because an engine may still hold translations to it.
     pub(crate) fn unbind(&mut self, bo: &Bo) {
-        let Some(binding) = self.bound.remove(&key(bo)) else { return };
+        self.unbind_key(key(bo));
+    }
+
+    /// The client closed its handle to `bo`. The GPU loses the buffer now,
+    /// or, if jobs are pending that may use it, when those are done.
+    pub(crate) fn close(&mut self, bo: &Bo) {
+        if self.submitted == self.completed {
+            self.unbind(bo);
+        } else if self.bound.get(&key(bo)).is_some() {
+            // Room was reserved when the buffer was bound; without room the
+            // buffer simply stays bound for as long as the address space lives.
+            let _ = self.closing.push_within_capacity((key(bo), self.submitted));
+        }
+    }
+
+    /// A job for this address space was accepted.
+    pub(crate) fn job_submitted(&mut self) {
+        self.submitted += 1;
+    }
+
+    /// The oldest pending job of this address space is done (or will never
+    /// run). Called with the engines idle.
+    pub(crate) fn job_done(&mut self) {
+        self.completed += 1;
+        let completed = self.completed;
+        let mut i = 0;
+        while i < self.closing.len() {
+            if self.closing[i].1 <= completed {
+                if let Ok((closed, _)) = self.closing.remove(i) {
+                    self.unbind_key(closed);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Jobs accepted and not yet done.
+    pub(crate) fn pending(&self) -> u64 {
+        self.submitted - self.completed
+    }
+
+    fn unbind_key(&mut self, key: usize) {
+        let Some(binding) = self.bound.remove(&key) else { return };
         self.count -= 1;
         if let Some((address, pages)) = binding.at {
             self.clear(address, pages);
@@ -253,11 +306,5 @@ impl Vm {
             return;
         }
         self.retired.clear();
-    }
-
-    /// Gives up every buffer and the page tables without freeing them. For
-    /// when a GPU that could not be reset may still be using them.
-    pub(crate) fn leak(self) {
-        core::mem::forget(self);
     }
 }

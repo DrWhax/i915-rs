@@ -8,6 +8,7 @@
 use kernel::{
     drm::{
         self,
+        fence,
         gem::{
             shmem,
             BaseObject, //
@@ -24,9 +25,14 @@ use kernel::{
             ordering::Relaxed,
             Atomic, //
         },
+        Arc,
         Mutex, //
     },
     time::{
+        delay::{
+            fsleep,
+            udelay, //
+        },
         msecs_to_jiffies,
         Delta, //
     },
@@ -45,6 +51,7 @@ use crate::{
     },
     engine::{
         ContextImage,
+        Job,
         Which, //
     },
     gem::Bo,
@@ -55,10 +62,8 @@ use crate::{
     },
 };
 
-/// Longest a batch may run. The engines are shared and the wait cannot be
-/// interrupted, so this is also how long one client can hold everyone else
-/// up with a batch that never ends.
-const BATCH_TIMEOUT: Delta = Delta::from_millis(2_000);
+/// Most jobs a client can have pending; it waits when it submits more.
+const MAX_PENDING: u64 = 64;
 const MAX_OBJECTS: usize = 1 << 14;
 const MAX_FENCES: usize = 1 << 10;
 const MAX_CONTEXTS: usize = 1 << 10;
@@ -77,7 +82,7 @@ const PARAM_C6_RESIDENCY: i32 = 0x7664_0003;
 struct Context {
     /// Engine classes by index, if the client set a map.
     engines: Option<KVec<Which>>,
-    images: [Option<ContextImage>; 3],
+    images: [Option<Arc<Mutex<ContextImage>>>; 3],
 }
 
 impl Context {
@@ -87,7 +92,7 @@ impl Context {
 }
 
 struct State {
-    vm: Option<Vm>,
+    vm: Option<Arc<Mutex<Vm>>>,
     contexts: RBTree<u32, Context>,
     count: usize,
     next_context: u32,
@@ -127,7 +132,7 @@ impl PinnedDrop for File {
         if wedged() {
             let mut state = self.state.lock();
             if let Some(vm) = state.vm.take() {
-                vm.leak();
+                core::mem::forget(vm);
             }
             core::mem::forget(core::mem::replace(&mut state.contexts, RBTree::new()));
         }
@@ -162,8 +167,8 @@ fn class(number: u16) -> Result<Which> {
 impl File {
     /// Takes `bo` away from the GPU in this client's address space.
     pub(crate) fn unbind(&self, bo: &Bo) {
-        if let Some(vm) = &mut self.state.lock().vm {
-            vm.unbind(bo);
+        if let Some(vm) = &self.state.lock().vm {
+            vm.lock().close(bo);
         }
     }
 
@@ -501,7 +506,8 @@ impl File {
             }
             // Addresses come sign-extended from bit 47.
             let bo = Bo::lookup_handle(file, handle)?;
-            objects.push((bo, offset & (VA_SIZE - 1)), GFP_KERNEL)?;
+            let write = object_flags & uapi::EXEC_OBJECT_WRITE as u64 != 0;
+            objects.push((bo, offset & (VA_SIZE - 1), write), GFP_KERNEL)?;
         }
         let batch = if flags & uapi::I915_EXEC_BATCH_FIRST as u64 != 0 { 0 } else { count - 1 };
         let (start, length) = (req.batch_start_offset as u64, req.batch_len as u64);
@@ -525,16 +531,17 @@ impl File {
                 fences.push((handle, what), GFP_KERNEL)?;
             }
         }
+        // A sync object to wait for holds the fence of an earlier job. Jobs
+        // of this device run in the order they are accepted, so only jobs
+        // of other devices need waiting for.
         for &(handle, what) in fences.iter() {
             if what & uapi::I915_EXEC_FENCE_WAIT != 0 {
-                syncobj::wait(file, handle, msecs_to_jiffies(10_000))?;
+                syncobj::wait_unless(file, handle, reg.fence_context, msecs_to_jiffies(10_000))?;
             }
         }
 
-        // One batch at a time: the engines are ours until the batch is done.
-        let mut engine = reg.engine.lock();
         let context_id = req.rsvd1 as u32;
-        let (mut image, pml4) = {
+        let (image, vm) = {
             let mut state = this.state.lock();
             let state = &mut *state;
             let context = state.contexts.get_mut(&context_id).ok_or(ENOENT)?;
@@ -548,43 +555,102 @@ impl File {
                     _ => return Err(EINVAL),
                 },
             };
-            let vm = match &mut state.vm {
-                Some(vm) => vm,
-                none => none.insert(Vm::new(reg.pdev.as_ref())?),
+            let vm = match &state.vm {
+                Some(vm) => vm.clone(),
+                None => {
+                    let vm = Arc::pin_init(new_mutex!(Vm::new(reg.pdev.as_ref())?), GFP_KERNEL)?;
+                    state.vm.insert(vm).clone()
+                }
             };
-            // The engines are idle. Invalidate their translations and release
-            // what the client unbound earlier, then place the buffers (the
-            // translations are invalidated again before the batch runs).
-            if vm.has_retired() {
-                engine.invalidate_tlb()?;
-                vm.reap();
-            }
-            for (bo, address) in objects.iter() {
-                vm.bind(reg.pdev.as_ref(), bo, *address, bo.size())?;
-            }
-            let image = match context.images[which as usize].take() {
-                Some(image) => image,
-                None => ContextImage::new(reg.pdev.as_ref(), which)?,
+            let slot = &mut context.images[which as usize];
+            let image = match slot {
+                Some(image) => image.clone(),
+                None => {
+                    let image = Arc::pin_init(new_mutex!(ContextImage::new(reg.pdev.as_ref(), which)?), GFP_KERNEL)?;
+                    slot.insert(image).clone()
+                }
             };
-            (image, vm.pml4())
+            (image, vm)
         };
-        // Without the client's lock, so that it can close handles meanwhile;
-        // those buffers only become scratch for the GPU.
-        let ran = engine.execute(&mut image, pml4, batch_address, BATCH_TIMEOUT);
-        if let Some(context) = this.state.lock().contexts.get_mut(&context_id) {
-            let which = image.which() as usize;
-            context.images[which] = Some(image);
+
+        // A client that submits faster than the GPU works waits here, so
+        // that what it has pending (and the memory that pins) stays bounded.
+        let mut waited = 0;
+        while vm.lock().pending() >= MAX_PENDING {
+            reg.engine.lock().pump();
+            waited += 1;
+            if waited > 10_000 {
+                return Err(EBUSY);
+            }
+            fsleep(Delta::from_millis(1));
         }
-        drop(engine);
-        // The work is done either way: nobody may wait for it any longer.
-        for &(handle, what) in fences.iter() {
-            if what & uapi::I915_EXEC_FENCE_SIGNAL != 0 {
-                syncobj::signal(file, handle)?;
+
+        // Place the buffers. A job of this client may be running: it sees
+        // new buffers appear, which it has no reason to look at.
+        let mut kept = KVec::with_capacity(count, GFP_KERNEL)?;
+        {
+            let mut vm = vm.lock();
+            for (bo, address, _) in objects.iter() {
+                vm.bind(reg.pdev.as_ref(), bo, *address, bo.size())?;
+                kept.push(bo.clone(), GFP_KERNEL)?;
             }
         }
-        // A batch that hung is reported the way i915 reports it.
-        ran.map_err(|e| if e == ETIMEDOUT { EIO } else { e })?;
+
+        let mut engine = reg.engine.lock();
+        engine.reserve()?;
+        let fence = engine.new_fence()?;
+        // Whoever waits for one of the buffers, or for a sync object the
+        // client named, from now on waits for this job.
+        let announced = (|| -> Result {
+            for (bo, _, write) in objects.iter() {
+                fence::attach(&**bo, &fence, *write)?;
+            }
+            for &(handle, what) in fences.iter() {
+                if what & uapi::I915_EXEC_FENCE_SIGNAL != 0 {
+                    syncobj::replace(file, handle, &fence)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = announced {
+            fence.signal(Some(e));
+            return Err(e);
+        }
+        vm.lock().job_submitted();
+        engine.submit(Job { image, vm, batch: batch_address, objects: kept, fence });
         Ok(0)
+    }
+
+    /// Waits until no job uses `bo`, for at most `millis` (forever if
+    /// negative). `ETIME` if the time runs out.
+    fn wait_idle(reg: &RegData<'_>, bo: &Bo, millis: i64) -> Result {
+        // Short jobs are done before a sleep would return: look a few times
+        // first, moving the work along each time.
+        for _ in 0..20 {
+            reg.engine.lock().pump();
+            if !fence::busy(bo) {
+                return Ok(());
+            }
+            udelay(Delta::from_micros(5));
+        }
+        let mut left = if millis < 0 { i64::MAX } else { millis };
+        loop {
+            if left == 0 {
+                return Err(ETIME);
+            }
+            // In slices, so that a job that hangs is noticed (see `pump`)
+            // even if the GPU never interrupts again.
+            let slice = left.min(100);
+            match fence::wait(bo, msecs_to_jiffies(slice as u32)) {
+                Ok(()) => return Ok(()),
+                Err(e) if e == ETIME => left -= slice,
+                Err(e) => return Err(e),
+            }
+            reg.engine.lock().pump();
+            if !fence::busy(bo) {
+                return Ok(());
+            }
+        }
     }
 
     pub(crate) fn gem_wait(
@@ -593,32 +659,36 @@ impl File {
         req: &mut uapi::drm_i915_gem_wait,
         file: &DrmFile,
     ) -> Result<u32> {
-        Bo::lookup_handle(file, req.bo_handle)?;
-        // Batches finish before their submission returns, so a buffer is
-        // idle once no submission is in progress.
-        drop(reg.engine.lock());
+        let bo = Bo::lookup_handle(file, req.bo_handle)?;
+        let millis = if req.timeout_ns < 0 { -1 } else { req.timeout_ns.saturating_add(999_999) / 1_000_000 };
+        Self::wait_idle(reg, &bo, millis)?;
         Ok(0)
     }
 
     pub(crate) fn gem_busy(
         _dev: &VdecDevice<Registered>,
-        _reg: &RegData<'_>,
+        reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_busy,
         file: &DrmFile,
     ) -> Result<u32> {
-        Bo::lookup_handle(file, req.handle)?;
-        req.busy = 0;
+        let bo = Bo::lookup_handle(file, req.handle)?;
+        reg.engine.lock().pump();
+        // (i915 says which engines; clients only ask whether any.)
+        req.busy = if fence::busy(&*bo) { 1 << 16 } else { 0 };
         Ok(0)
     }
 
     pub(crate) fn set_domain(
         _dev: &VdecDevice<Registered>,
-        _reg: &RegData<'_>,
+        reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_set_domain,
         file: &DrmFile,
     ) -> Result<u32> {
-        // CPU and GPU share their caches here: nothing to flush.
-        Bo::lookup_handle(file, req.handle)?;
+        // CPU and GPU share their caches here: nothing to flush. But the
+        // caller is about to use the buffer from the CPU, and expects the
+        // GPU to be done with it.
+        let bo = Bo::lookup_handle(file, req.handle)?;
+        Self::wait_idle(reg, &bo, -1)?;
         Ok(0)
     }
 
@@ -691,11 +761,16 @@ impl File {
         req: &mut uapi::drm_i915_reset_stats,
         file: &DrmFile,
     ) -> Result<u32> {
-        if file.inner().state.lock().contexts.get(&req.ctx_id).is_none() {
-            return Err(ENOENT);
+        let this = file.inner();
+        let state = this.state.lock();
+        let context = state.contexts.get(&req.ctx_id).ok_or(ENOENT)?;
+        // How many of the context's batches had to be stopped by a reset.
+        let mut hung = 0;
+        for image in context.images.iter().flatten() {
+            hung += image.lock().hung();
         }
         req.reset_count = 0;
-        req.batch_active = 0;
+        req.batch_active = hung;
         req.batch_pending = 0;
         Ok(0)
     }
