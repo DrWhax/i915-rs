@@ -275,6 +275,9 @@ unsafe extern "C" fn create_surfaces2(
             let acceptable = match a.type_ {
                 VASurfaceAttribType_VASurfaceAttribPixelFormat => value == VA_FOURCC_NV12 || value == VA_FOURCC_P010,
                 VASurfaceAttribType_VASurfaceAttribMemoryType => value == VA_SURFACE_ATTRIB_MEM_TYPE_VA,
+                // Surfaces backed by someone else's buffers: the hardware
+                // cannot decode into those.
+                VASurfaceAttribType_VASurfaceAttribExternalBufferDescriptor => false,
                 _ => true,
             };
             if settable && !acceptable {
@@ -532,6 +535,72 @@ unsafe extern "C" fn get_image(
     }
 }
 
+const fn fourcc(code: &[u8; 4]) -> u32 {
+    code[0] as u32 | (code[1] as u32) << 8 | (code[2] as u32) << 16 | (code[3] as u32) << 24
+}
+
+unsafe extern "C" fn export_surface_handle(
+    ctx: VADriverContextP,
+    surface: VASurfaceID,
+    memory_type: u32,
+    flags: u32,
+    descriptor: *mut c_void,
+) -> VAStatus {
+    // SAFETY: for this memory type `descriptor` points at a
+    // VADRMPRIMESurfaceDescriptor for us to fill in.
+    unsafe {
+        with(ctx, |driver| {
+            if memory_type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 {
+                return Err(VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE);
+            }
+            if descriptor.is_null() {
+                return Err(VA_STATUS_ERROR_INVALID_PARAMETER);
+            }
+            let exported = driver.export_surface(surface)?;
+            let wide = exported.fourcc == VA_FOURCC_P010;
+            let mut d = VADRMPRIMESurfaceDescriptor {
+                fourcc: exported.fourcc,
+                width: exported.width,
+                height: exported.height,
+                num_objects: 1,
+                ..Default::default()
+            };
+            // The descriptor passes to the application, which closes it.
+            d.objects[0].fd = std::os::fd::IntoRawFd::into_raw_fd(exported.fd);
+            d.objects[0].size = exported.size;
+            d.objects[0].drm_format_modifier = 0; // linear
+            if flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS != 0 {
+                // One layer per plane: luma, then the two chroma samples together.
+                let formats = if wide { [fourcc(b"R16 "), fourcc(b"GR32")] } else { [fourcc(b"R8  "), fourcc(b"GR88")] };
+                d.num_layers = 2;
+                for (layer, (format, offset)) in formats.into_iter().zip([0, exported.chroma]).enumerate() {
+                    d.layers[layer].drm_format = format;
+                    d.layers[layer].num_planes = 1;
+                    d.layers[layer].offset[0] = offset;
+                    d.layers[layer].pitch[0] = exported.pitch;
+                }
+            } else {
+                d.num_layers = 1;
+                d.layers[0].drm_format = if wide { fourcc(b"P010") } else { fourcc(b"NV12") };
+                d.layers[0].num_planes = 2;
+                d.layers[0].offset = [0, exported.chroma, 0, 0];
+                d.layers[0].pitch = [exported.pitch, exported.pitch, 0, 0];
+            }
+            descriptor.cast::<VADRMPRIMESurfaceDescriptor>().write(d);
+            Ok(())
+        })
+    }
+}
+
+unsafe extern "C" fn query_surface_error(
+    _: VADriverContextP,
+    _: VASurfaceID,
+    _: VAStatus,
+    _: *mut *mut c_void,
+) -> VAStatus {
+    UNIMPLEMENTED
+}
+
 /// Writes the surface attributes we offer to `list` (if any) and their number to `count`.
 unsafe extern "C" fn query_surface_attributes(
     ctx: VADriverContextP,
@@ -726,6 +795,8 @@ unsafe fn init(ctx: VADriverContextP) -> VAStatus {
     table.vaDeriveImage = Some(derive_image);
     table.vaDestroyImage = Some(destroy_image);
     table.vaGetImage = Some(get_image);
+    table.vaExportSurfaceHandle = Some(export_surface_handle);
+    table.vaQuerySurfaceError = Some(query_surface_error);
     table.vaPutSurface = Some(put_surface);
     table.vaSetImagePalette = Some(set_image_palette);
     table.vaPutImage = Some(put_image);

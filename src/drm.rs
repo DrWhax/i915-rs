@@ -426,6 +426,17 @@ impl Bo {
         }
     }
 
+    /// Exports the buffer as a dma-buf for another device or process to
+    /// import. Not possible with the native driver, whose buffers are not
+    /// kernel objects.
+    pub fn export_dmabuf(&self) -> io::Result<std::os::fd::OwnedFd> {
+        match (&self.dev.0.backend, self.storage.as_ref().expect("live buffer")) {
+            (Backend::I915 { file, .. }, Storage::I915 { handle, .. })
+            | (Backend::Kernel { file }, Storage::Kernel { handle, .. }) => sys::prime_handle_to_fd(file.as_fd(), *handle),
+            _ => Err(io::Error::new(io::ErrorKind::Unsupported, "buffers of the native driver cannot be exported")),
+        }
+    }
+
     /// Blocks until the GPU is done with this buffer. `Ok(false)` on timeout.
     pub fn wait(&self, timeout_ns: i64) -> io::Result<bool> {
         match (&self.dev.0.backend, self.storage.as_ref().expect("live buffer")) {

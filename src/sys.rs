@@ -258,6 +258,26 @@ pub fn gem_close(fd: BorrowedFd, handle: u32) -> io::Result<()> {
     ioctl(fd, iow::<GemClose>(0x09), &mut arg)
 }
 
+/// struct drm_prime_handle.
+#[repr(C)]
+struct PrimeHandle {
+    handle: u32,
+    flags: u32,
+    fd: i32,
+}
+
+/// Exports a buffer as a dma-buf, which other devices and processes can
+/// import and map. The descriptor is the caller's.
+pub fn prime_handle_to_fd(fd: BorrowedFd, handle: u32) -> io::Result<std::os::fd::OwnedFd> {
+    let mut arg = PrimeHandle { handle, flags: (libc::O_CLOEXEC | libc::O_RDWR) as u32, fd: -1 };
+    ioctl(fd, iowr::<PrimeHandle>(0x2d), &mut arg)?;
+    if arg.fd < 0 {
+        return Err(io::Error::other("no descriptor returned"));
+    }
+    // SAFETY: the kernel just created this descriptor for us; nothing else owns it.
+    Ok(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(arg.fd) })
+}
+
 pub fn context_create(fd: BorrowedFd) -> io::Result<u32> {
     let mut arg = ContextCreate { ctx_id: 0, pad: 0 };
     ioctl(fd, iowr::<ContextCreate>(DRM_COMMAND_BASE + 0x2d), &mut arg)?;

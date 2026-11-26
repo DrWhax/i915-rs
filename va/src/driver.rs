@@ -11,7 +11,7 @@
 use crate::ffi;
 use i915_vdec::av1::frame::FilmGrain;
 use i915_vdec::av1dec::{Av1Decoder, Decoded, StatelessTile};
-use i915_vdec::drm::{Context, Device};
+use i915_vdec::drm::{Bo, Context, Device};
 use i915_vdec::h264::{Pps, ScalingLists, Sps, Structure};
 use i915_vdec::stateless::{self, H264ListEntry, H264Reference, H264Slice, Surface};
 use std::collections::HashMap;
@@ -107,12 +107,36 @@ struct Target {
     /// is read (the decoded frame itself stays free of grain: later frames
     /// predict from it).
     av1: Option<(Decoded, Option<FilmGrain>)>,
+    /// A linear copy of the picture for other devices to import, kept up to
+    /// date after every decode once the surface has been exported. (The
+    /// hardware decodes into a tiled layout only this GPU's own drivers read.)
+    export: Option<Export>,
+    /// Set when the picture changed since the export copy was written.
+    stale: bool,
     /// A small number naming this surface to the hardware, which records it
     /// in motion vector buffers: stable for the surface's life and unique
     /// among live surfaces.
     picture_id: u16,
     width: u32,
     height: u32,
+}
+
+struct Export {
+    buffer: Bo,
+    fourcc: u32,
+    pitch: usize,
+}
+
+/// What `vaExportSurfaceHandle` hands out.
+pub struct Exported {
+    pub fd: std::os::fd::OwnedFd,
+    pub fourcc: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    /// Byte offset of the chroma plane.
+    pub chroma: u32,
+    pub size: u32,
 }
 
 pub struct Image {
@@ -228,7 +252,7 @@ impl Driver {
         let taken: Vec<u16> = self.surfaces.values().map(|t| t.picture_id).collect();
         let picture_id = (0..0xffffu16).find(|n| !taken.contains(n)).ok_or(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED)?;
         let id = self.id();
-        self.surfaces.insert(id, Target { h264: None, av1: None, picture_id, width, height });
+        self.surfaces.insert(id, Target { h264: None, av1: None, export: None, stale: false, picture_id, width, height });
         Ok(id)
     }
 
@@ -352,8 +376,18 @@ impl Driver {
             if let Ok(open) = &decoded {
                 self.open_top_field = *open;
             }
+            if let (Ok(_), Some(t)) = (&decoded, self.surfaces.get_mut(&target)) {
+                t.stale = true;
+            }
             decoded.map(|_| ())
         };
+        // Surfaces already handed to another device show the new picture too.
+        let stale: Vec<u32> = self.surfaces.iter().filter(|(_, t)| t.stale && t.export.is_some()).map(|(&id, _)| id).collect();
+        for id in stale {
+            if let Err(status) = self.refresh_export(id) {
+                log("export copy", &status);
+            }
+        }
         decoded.map_err(|e| {
             log("picture not decoded", &e);
             match e {
@@ -437,6 +471,7 @@ impl Driver {
         let mut attach = |id: u32, grain: Option<FilmGrain>| {
             if let Some(t) = self.surfaces.get_mut(&id) {
                 t.av1 = Some((decoded.clone(), grain));
+                t.stale = true;
             }
         };
         if grain.is_some() && p.current_display_picture != p.current_frame && p.current_display_picture != ffi::VA_INVALID_SURFACE {
@@ -672,19 +707,16 @@ impl Driver {
         self.surfaces.get(&id).map(|t| (t.width, t.height)).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)
     }
 
-    /// Copies a surface's picture into an image: the top-left part of it if
-    /// the image is smaller, with the rest left black if it is larger.
-    pub fn get_image(&mut self, surface: u32, image: u32) -> Outcome<()> {
+    /// A surface's picture as rows of samples (luma, then interleaved
+    /// chroma) with its width, height and bytes per sample. A surface never
+    /// decoded into gives an empty picture.
+    fn picture(&mut self, surface: u32) -> Outcome<(Vec<u8>, usize, usize, usize)> {
         let failed = |e: i915_vdec::Error| {
             log("surface read", &e);
             ffi::VA_STATUS_ERROR_OPERATION_FAILED
         };
-        let image = self.images.get(&image).ok_or(ffi::VA_STATUS_ERROR_INVALID_IMAGE)?;
-        let (fourcc, width, height) = (image.fourcc, image.width as usize, image.height as usize);
-        let buffer = self.buffers.get(&image.buffer).ok_or(ffi::VA_STATUS_ERROR_INVALID_BUFFER)?;
         let target = self.surfaces.get(&surface).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
-        // The picture as rows of samples: luma, then interleaved chroma.
-        let (pixels, have_width, have_height, sample) = match (&target.av1, &target.h264) {
+        Ok(match (&target.av1, &target.h264) {
             (Some((decoded, grain)), _) => {
                 let decoder = self.av1.as_mut().ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
                 let frame = decoder.read(decoded, grain.as_ref()).map_err(failed)?;
@@ -692,46 +724,119 @@ impl Driver {
                 (frame.nv12, frame.width as usize, frame.height as usize, sample)
             }
             (None, Some(picture)) => {
-                let (w, h) = (image.width.min(picture.layout.width), image.height.min(picture.layout.height));
+                let (w, h) = (target.width.min(picture.layout.width), target.height.min(picture.layout.height));
                 let pixels = picture.read_nv12(w, h).map_err(failed)?.ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
                 (pixels, w as usize, h as usize, 1)
             }
-            // Never decoded into: black.
-            (None, None) => (Vec::new(), 0, 0, if fourcc == ffi::VA_FOURCC_P010 { 2 } else { 1 }),
-        };
-        if (sample == 2) != (fourcc == ffi::VA_FOURCC_P010) {
+            (None, None) => (Vec::new(), 0, 0, 1),
+        })
+    }
+
+    /// Copies a surface's picture into an image: the top-left part of it if
+    /// the image is smaller, with the rest left black if it is larger.
+    pub fn get_image(&mut self, surface: u32, image: u32) -> Outcome<()> {
+        let image = self.images.get(&image).ok_or(ffi::VA_STATUS_ERROR_INVALID_IMAGE)?;
+        let (fourcc, width, height, buffer) = (image.fourcc, image.width as usize, image.height as usize, image.buffer);
+        let (pixels, have_width, have_height, sample) = self.picture(surface)?;
+        let wanted = if fourcc == ffi::VA_FOURCC_P010 { 2 } else { 1 };
+        if have_width > 0 && sample != wanted {
             return Err(ffi::VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
         }
-        // Lay the rows out at the image's own width.
-        let mut out = vec![0u8; buffer.memory.len()];
-        let chroma_width = |w: usize| 2 * w.div_ceil(2);
-        let planes = [
-            (0, 0, have_width, width, have_height.min(height)),
-            (have_width * have_height * sample, width * height * sample, chroma_width(have_width), chroma_width(width),
-             have_height.div_ceil(2).min(height.div_ceil(2))),
-        ];
-        for (from, to, from_width, to_width, rows) in planes {
-            let bytes = from_width.min(to_width) * sample;
-            for row in 0..rows {
-                let source = pixels.get(from + row * from_width * sample..).and_then(|s| s.get(..bytes));
-                let dest = out.get_mut(to + row * to_width * sample..).and_then(|d| d.get_mut(..bytes));
-                if let (Some(source), Some(dest)) = (source, dest) {
-                    dest.copy_from_slice(source);
-                }
-            }
-        }
-        // Chroma of the part beyond the picture: neutral, not green.
-        if have_width < width || have_height < height {
-            let luma = width * height * sample;
-            let neutral: &[u8] = if sample == 2 { &[0, 0x80] } else { &[0x80] };
-            for (i, byte) in out[luma..].iter_mut().enumerate() {
-                let (x, y) = (i / sample % chroma_width(width), i / sample / chroma_width(width));
-                if x >= chroma_width(have_width) || y >= have_height.div_ceil(2) {
-                    *byte = neutral[i % sample];
-                }
-            }
-        }
+        let buffer = self.buffers.get(&buffer).ok_or(ffi::VA_STATUS_ERROR_INVALID_BUFFER)?;
+        let out = lay_out(&pixels, have_width, have_height, wanted, width, height, width * wanted);
         buffer.memory.fill(&out);
         Ok(())
     }
+
+    /// Writes the surface's current picture into its export copy.
+    fn refresh_export(&mut self, surface: u32) -> Outcome<()> {
+        let (pixels, have_width, have_height, sample) = self.picture(surface)?;
+        let target = self.surfaces.get_mut(&surface).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
+        let Some(export) = &target.export else { return Ok(()) };
+        let wanted = if export.fourcc == ffi::VA_FOURCC_P010 { 2 } else { 1 };
+        if have_width > 0 && sample != wanted {
+            return Err(ffi::VA_STATUS_ERROR_OPERATION_FAILED);
+        }
+        let (width, height) = (target.width as usize, target.height as usize);
+        let out = lay_out(&pixels, have_width, have_height, wanted, width, height, export.pitch);
+        let written = export.buffer.map().and_then(|mut map| map.write(0, &out));
+        written.map_err(|e| {
+            log("export copy", &e);
+            ffi::VA_STATUS_ERROR_OPERATION_FAILED
+        })?;
+        target.stale = false;
+        Ok(())
+    }
+
+    /// Exports a surface's picture as a dma-buf in a plain (linear) layout
+    /// that any device can import. The same buffer is handed out every time
+    /// and follows what is decoded into the surface afterwards.
+    pub fn export_surface(&mut self, surface: u32) -> Outcome<Exported> {
+        let fourcc = self.surface_fourcc(surface)?;
+        let sample = if fourcc == ffi::VA_FOURCC_P010 { 2 } else { 1 };
+        let target = self.surfaces.get(&surface).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
+        let (width, height) = (target.width as usize, target.height as usize);
+        let pitch = (width * sample).next_multiple_of(64);
+        let size = pitch * (height + height.div_ceil(2));
+        if target.export.as_ref().is_none_or(|e| e.fourcc != fourcc || e.pitch != pitch) {
+            let buffer = self.dev.create_bo(size as u64).map_err(|e| {
+                log("export buffer", &e);
+                ffi::VA_STATUS_ERROR_ALLOCATION_FAILED
+            })?;
+            let target = self.surfaces.get_mut(&surface).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
+            target.export = Some(Export { buffer, fourcc, pitch });
+            target.stale = true;
+        }
+        if self.surfaces.get(&surface).is_some_and(|t| t.stale) {
+            self.refresh_export(surface)?;
+        }
+        let target = self.surfaces.get(&surface).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
+        let export = target.export.as_ref().ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
+        let fd = export.buffer.export_dmabuf().map_err(|e| {
+            log("export", &e);
+            if e.kind() == std::io::ErrorKind::Unsupported {
+                ffi::VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE
+            } else {
+                ffi::VA_STATUS_ERROR_OPERATION_FAILED
+            }
+        })?;
+        Ok(Exported {
+            fd,
+            fourcc,
+            width: target.width,
+            height: target.height,
+            pitch: pitch as u32,
+            chroma: (pitch * height) as u32,
+            size: export.buffer.size() as u32,
+        })
+    }
+}
+
+/// Lays a picture (rows of luma, then rows of interleaved chroma, `sample`
+/// bytes per sample) out at another size and row pitch: cut where the target
+/// is smaller, black where it is larger.
+fn lay_out(pixels: &[u8], have_width: usize, have_height: usize, sample: usize, width: usize, height: usize, pitch: usize) -> Vec<u8> {
+    let chroma_width = |w: usize| 2 * w.div_ceil(2);
+    let chroma_rows = height.div_ceil(2);
+    let mut out = vec![0u8; pitch * (height + chroma_rows)];
+    // Chroma starts out neutral, so that whatever the picture does not cover is black, not green.
+    let neutral: &[u8] = if sample == 2 { &[0, 0x80] } else { &[0x80] };
+    for (i, byte) in out[pitch * height..].iter_mut().enumerate() {
+        *byte = neutral[i % sample];
+    }
+    let planes = [
+        (0, 0, have_width, width, have_height.min(height)),
+        (have_width * have_height * sample, pitch * height, chroma_width(have_width), chroma_width(width), have_height.div_ceil(2).min(chroma_rows)),
+    ];
+    for (from, to, from_width, to_width, rows) in planes {
+        let bytes = from_width.min(to_width) * sample;
+        for row in 0..rows {
+            let source = pixels.get(from + row * from_width * sample..).and_then(|s| s.get(..bytes));
+            let dest = out.get_mut(to + row * pitch..).and_then(|d| d.get_mut(..bytes));
+            if let (Some(source), Some(dest)) = (source, dest) {
+                dest.copy_from_slice(source);
+            }
+        }
+    }
+    out
 }
