@@ -41,6 +41,8 @@ pub(crate) type VdecDevice<Ctx = drm::Normal> = drm::Device<VdecDrmDriver, Ctx>;
 pub(crate) struct RegData<'drm> {
     pub(crate) pdev: &'drm pci::Device<Bound>,
     pub(crate) engine: Arc<Mutex<Engine<'drm>>>,
+    /// The GPU's subslices and the execution units in each, as bit masks.
+    pub(crate) topology: (u8, u16),
 }
 
 pub(crate) struct VdecData<'bound> {
@@ -83,7 +85,8 @@ impl pci::Driver for VdecPciDriver {
 
         let drm = drm::UnregisteredDevice::<VdecDrmDriver>::new(pdev, Ok(()))?;
         let for_ioctls = engine.clone();
-        let reg_data = pin_init!(RegData { pdev, engine: for_ioctls });
+        let topology = engine.lock().topology();
+        let reg_data = pin_init!(RegData { pdev, engine: for_ioctls, topology });
         // SAFETY: the registration is stored in the driver's device data,
         // which the driver core drops when the device is unbound; it is
         // never leaked, so the registration data cannot outlive `'bound`.

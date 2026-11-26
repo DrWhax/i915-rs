@@ -50,6 +50,9 @@ pub(crate) const PAT_INDEX: usize = 0x4800;
 pub(crate) const GFX_FLSH_CNTL: usize = 0x101008;
 pub(crate) const GLOBAL_MOCS: usize = 0x4000;
 /// Translation cache invalidation, one register per engine class; bit n is engine n.
+/// Fuses: disabled pairs of execution units, enabled subslices.
+pub(crate) const EU_DISABLE: usize = 0x9134;
+pub(crate) const GEOMETRY_DSS_ENABLE: usize = 0x913c;
 pub(crate) const GFX_TLB_INV_CR: usize = 0xced8;
 pub(crate) const VD_TLB_INV_CR: usize = 0xcedc;
 pub(crate) const VE_TLB_INV_CR: usize = 0xcee0;

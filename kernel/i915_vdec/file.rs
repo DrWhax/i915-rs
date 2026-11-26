@@ -19,7 +19,13 @@ use kernel::{
     page,
     prelude::*,
     rbtree::RBTree,
-    sync::Mutex,
+    sync::{
+        atomic::{
+            ordering::Relaxed,
+            Atomic, //
+        },
+        Mutex, //
+    },
     time::{
         msecs_to_jiffies,
         Delta, //
@@ -124,6 +130,17 @@ impl PinnedDrop for File {
     }
 }
 
+/// Requests this driver had to turn down for not knowing them, counted so
+/// that only the first few are logged: clients can make them at will.
+static UNKNOWN: Atomic<i32> = Atomic::new(0);
+
+fn unknown(reg: &RegData<'_>, what: &str, value: u64) -> Error {
+    if UNKNOWN.fetch_add(1, Relaxed) < 64 {
+        dev_info!(reg.pdev, "not supported: {} {:#x}\n", what, value);
+    }
+    EINVAL
+}
+
 fn user(address: u64, length: usize) -> UserSlice {
     UserSlice::new(UserPtr::from_addr(address as usize), length)
 }
@@ -174,7 +191,11 @@ impl File {
             | uapi::I915_PARAM_HAS_GEN7_SOL_RESET
             | uapi::I915_PARAM_HAS_EXEC_CONSTANTS => 1,
             // Full 48-bit per-client address spaces.
-            uapi::I915_PARAM_HAS_ALIASING_PPGTT => 3,
+            uapi::I915_PARAM_HAS_ALIASING_PPGTT => 2,
+            uapi::I915_PARAM_SLICE_MASK => 1,
+            uapi::I915_PARAM_SUBSLICE_MASK => reg.topology.0.into(),
+            uapi::I915_PARAM_SUBSLICE_TOTAL => reg.topology.0.count_ones() as i32,
+            uapi::I915_PARAM_EU_TOTAL => (reg.topology.0.count_ones() * reg.topology.1.count_ones()) as i32,
             uapi::I915_PARAM_MMAP_GTT_VERSION => 4,
             uapi::I915_PARAM_MMAP_VERSION => 1,
             // Ticks per second of the engines' timestamp counters.
@@ -199,7 +220,9 @@ impl File {
                 reg.engine.lock().self_check()?;
                 0
             }
-            _ => return Err(EINVAL),
+            // Performance counters and frequency hints: not offered.
+            uapi::I915_PARAM_PERF_REVISION | uapi::I915_PARAM_HAS_CONTEXT_FREQ_HINT => return Err(ENODEV),
+            _ => return Err(unknown(reg, "parameter", req.param as u64)),
         };
         user(req.value as u64, 4).writer().write(&value)?;
         Ok(0)
@@ -267,7 +290,7 @@ impl File {
 
     /// Handles the parameters a context can be given. Most only tune a
     /// scheduler this driver does not have, and are accepted as they are.
-    fn set_param(state: &mut State, id: u32, param: u64, value: u64, size: u32) -> Result {
+    fn set_param(reg: &RegData<'_>, state: &mut State, id: u32, param: u64, value: u64, size: u32) -> Result {
         let context = state.contexts.get_mut(&id).ok_or(ENOENT)?;
         match param as u32 {
             uapi::I915_CONTEXT_PARAM_ENGINES => {
@@ -300,7 +323,9 @@ impl File {
             | uapi::I915_CONTEXT_PARAM_RINGSIZE
             | uapi::I915_CONTEXT_PARAM_NO_ZEROMAP
             | uapi::I915_CONTEXT_PARAM_VM => Ok(()),
-            _ => Err(EINVAL),
+            // Clients try protected content and go on without it.
+            uapi::I915_CONTEXT_PARAM_PROTECTED_CONTENT => Err(ENODEV),
+            _ => Err(unknown(reg, "context parameter", param)),
         }
     }
 
@@ -317,7 +342,7 @@ impl File {
 
     pub(crate) fn context_create_ext(
         _dev: &VdecDevice<Registered>,
-        _reg: &RegData<'_>,
+        reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_context_create_ext,
         file: &DrmFile,
     ) -> Result<u32> {
@@ -348,7 +373,7 @@ impl File {
         let mut state = this.state.lock();
         let id = Self::new_context(&mut state)?;
         for &(param, value, size) in params.iter() {
-            if let Err(e) = Self::set_param(&mut state, id, param, value, size) {
+            if let Err(e) = Self::set_param(reg, &mut state, id, param, value, size) {
                 state.contexts.remove(&id);
                 state.count -= 1;
                 return Err(e);
@@ -376,17 +401,17 @@ impl File {
 
     pub(crate) fn context_setparam(
         _dev: &VdecDevice<Registered>,
-        _reg: &RegData<'_>,
+        reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_context_param,
         file: &DrmFile,
     ) -> Result<u32> {
-        Self::set_param(&mut file.inner().state.lock(), req.ctx_id, req.param, req.value, req.size)?;
+        Self::set_param(reg, &mut file.inner().state.lock(), req.ctx_id, req.param, req.value, req.size)?;
         Ok(0)
     }
 
     pub(crate) fn context_getparam(
         _dev: &VdecDevice<Registered>,
-        _reg: &RegData<'_>,
+        reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_context_param,
         file: &DrmFile,
     ) -> Result<u32> {
@@ -403,7 +428,9 @@ impl File {
             | uapi::I915_CONTEXT_PARAM_PERSISTENCE
             | uapi::I915_CONTEXT_PARAM_NO_ERROR_CAPTURE
             | uapi::I915_CONTEXT_PARAM_NO_ZEROMAP => 0,
-            _ => return Err(EINVAL),
+            // Powering down parts of the render engine: not offered.
+            uapi::I915_CONTEXT_PARAM_SSEU => return Err(ENODEV),
+            _ => return Err(unknown(reg, "context parameter read", req.param)),
         };
         Ok(0)
     }
@@ -444,7 +471,7 @@ impl File {
             | uapi::I915_EXEC_FENCE_ARRAY as u64
             | uapi::I915_EXEC_CONSTANTS_MASK as u64;
         if flags & !known != 0 {
-            return Err(EINVAL);
+            return Err(unknown(reg, "submission flags", flags & !known));
         }
         let count = req.buffer_count as usize;
         if count == 0 || count > MAX_OBJECTS {
@@ -463,7 +490,7 @@ impl File {
             reader.skip(16)?;
             let (handle, relocations) = (first as u32, (first >> 32) as u32);
             if relocations != 0 || object_flags & uapi::EXEC_OBJECT_PINNED as u64 == 0 {
-                return Err(EINVAL);
+                return Err(unknown(reg, "buffer without a fixed address, flags", object_flags));
             }
             // Addresses come sign-extended from bit 47.
             let bo = Bo::lookup_handle(file, handle)?;
@@ -665,7 +692,7 @@ impl File {
 
     pub(crate) fn query(
         _dev: &VdecDevice<Registered>,
-        _reg: &RegData<'_>,
+        reg: &RegData<'_>,
         req: &mut uapi::drm_i915_query,
         _file: &DrmFile,
     ) -> Result<u32> {
@@ -681,7 +708,7 @@ impl File {
             let length: i32 = reader.read()?;
             reader.skip(4)?;
             let data: u64 = reader.read()?;
-            let answer = Self::query_item(id, length, data);
+            let answer = Self::query_item(reg, id, length, data);
             let length = match answer {
                 Ok(n) => n,
                 Err(e) => e.to_errno(),
@@ -693,7 +720,7 @@ impl File {
 
     /// Answers one query: the size of the answer if `length` is zero, else
     /// the answer itself, written to `data`.
-    fn query_item(id: u64, length: i32, data: u64) -> Result<i32> {
+    fn query_item(reg: &RegData<'_>, id: u64, length: i32, data: u64) -> Result<i32> {
         match id as u32 {
             uapi::DRM_I915_QUERY_ENGINE_INFO => {
                 // A 16-byte header, then 56 bytes per engine.
@@ -722,7 +749,37 @@ impl File {
                 }
                 Ok(size as i32)
             }
-            _ => Err(EINVAL),
+            uapi::DRM_I915_QUERY_TOPOLOGY_INFO => {
+                // Eight 16-bit fields, then bit masks: slices, subslices of
+                // the one slice, execution units of each of six subslices.
+                const SUBSLICES: usize = 6;
+                let size = 16 + 1 + 1 + 2 * SUBSLICES;
+                if length == 0 {
+                    return Ok(size as i32);
+                }
+                if (length as usize) < size {
+                    return Err(EINVAL);
+                }
+                let (subslices, units) = reg.topology;
+                let mut writer = user(data, size).writer();
+                // flags, slices, subslices, units per subslice; then where
+                // the subslice and unit masks start and how wide each is.
+                writer.write(&[0u16, 1, SUBSLICES as u16, 16, 1, 1, 2, 2])?;
+                writer.write(&1u8)?;
+                writer.write(&subslices)?;
+                for subslice in 0..SUBSLICES {
+                    writer.write(&if subslices & 1 << subslice != 0 { units } else { 0 })?;
+                }
+                Ok(size as i32)
+            }
+            // What memory there is (system memory only) and the blob of
+            // hardware facts newer GPUs have: clients do without.
+            // Nor are performance counters or firmware-based scheduling here.
+            uapi::DRM_I915_QUERY_MEMORY_REGIONS
+            | uapi::DRM_I915_QUERY_HWCONFIG_BLOB
+            | uapi::DRM_I915_QUERY_PERF_CONFIG
+            | uapi::DRM_I915_QUERY_GUC_SUBMISSION_VERSION => Err(ENODEV),
+            _ => Err(unknown(reg, "query", id)),
         }
     }
 

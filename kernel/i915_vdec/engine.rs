@@ -193,6 +193,9 @@ pub(crate) struct Engine<'bound> {
     /// Set when the GPU could not be brought back after a hang, or the
     /// driver is being unbound. Nothing runs after that.
     dead: bool,
+    /// Which subslices the GPU has, and which execution units in each.
+    subslices: u8,
+    units: u16,
 }
 
 impl<'bound> Engine<'bound> {
@@ -212,7 +215,7 @@ impl<'bound> Engine<'bound> {
             })
         };
         let mut engine =
-            Self { pdev, bar, rings: [ring(0)?, ring(1)?, ring(2)?], ggtt_scratch: words(1)?, hangs: 0, dead: false };
+            Self { pdev, bar, rings: [ring(0)?, ring(1)?, ring(2)?], ggtt_scratch: words(1)?, hangs: 0, dead: false, subslices: 0, units: 0 };
         engine.start()?;
         Ok(engine)
     }
@@ -304,6 +307,7 @@ impl<'bound> Engine<'bound> {
         // in the video engine running that its gating logic stops wrongly.
         self.wr(VDBOX_CGCTL3F10, self.rd(VDBOX_CGCTL3F10)? | 1 << 22)?;
 
+        self.read_topology()?;
         self.start_engine(Which::Video)?;
         self.start_engine(Which::Enhance)?;
         self.start_engine(Which::Render)
@@ -489,6 +493,20 @@ impl<'bound> Engine<'bound> {
         image.fresh = false;
         // The image belongs to its context again, which may free it.
         self.map_context(which, None)
+    }
+
+    /// The GPU's subslices and the execution units in each, as bit masks.
+    pub(crate) fn topology(&self) -> (u8, u16) {
+        (self.subslices, self.units)
+    }
+
+    /// Reads what the GPU is fused to have.
+    fn read_topology(&mut self) -> Result {
+        self.subslices = (self.rd(GEOMETRY_DSS_ENABLE)? & 0x3f) as u8;
+        // One fuse bit disables a pair of execution units.
+        let fuse = !self.rd(EU_DISABLE)? as u8;
+        self.units = (0..8).filter(|pair| fuse & 1 << pair != 0).fold(0, |units, pair| units | 3 << (2 * pair));
+        Ok(())
     }
 
     /// Reads the engine's running counter of time (for user-space queries).
