@@ -104,7 +104,9 @@ def worker(index):
             else: ioctl(fd, 3, 0x21, struct.pack("IIII", h, rng.randrange(3), rng.getrandbits(16), 0))
         elif op == 11:   # query, with honest and dishonest lengths and pointers
             data = (ctypes.c_char * 4096)()
-            item = (ctypes.c_char * 24)()
+            # (Room for the most items asked about below: the driver writes a
+            # length back into every item it is told is there.)
+            item = (ctypes.c_char * (24 * 65))()
             struct.pack_into("QiIQ", item, 0, rng.randrange(9), rng.choice([0, 4096, 1, 16, -1, 30, 184]), 0, rng.choice([ctypes.addressof(data), 0, 1, 0xffff800000000000]))
             keep += [data, item]
             ioctl(fd, 3, 0x39, struct.pack("IIQ", rng.choice([1, 1, 2, 65, 0]), 0, rng.choice([ctypes.addressof(item), 0, 8])))
