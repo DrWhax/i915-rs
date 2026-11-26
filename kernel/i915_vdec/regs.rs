@@ -60,8 +60,6 @@ pub(crate) const L3_CACHE_POLICY: usize = 0xb020;
 /// Fuses: disabled pairs of execution units, enabled subslices.
 pub(crate) const EU_DISABLE: usize = 0x9134;
 pub(crate) const GEOMETRY_DSS_ENABLE: usize = 0x913c;
-/// Invalidates the render engine's cache of the compression-data tables.
-pub(crate) const CCS_AUX_INV: u32 = 0x4208;
 pub(crate) const GFX_TLB_INV_CR: usize = 0xced8;
 pub(crate) const VD_TLB_INV_CR: usize = 0xcedc;
 pub(crate) const VE_TLB_INV_CR: usize = 0xcee0;
@@ -123,7 +121,6 @@ pub(crate) const fn masked_disable(bit: u32) -> u32 {
 /// pending (two groups of sources), and the registers by which one source
 /// at a time is selected, identified and acknowledged.
 pub(crate) const RING_IMR: usize = 0xa8;
-pub(crate) const CONTEXT_SWITCH: u32 = 1 << 8;
 /// Raised by a command that the driver puts behind every job.
 pub(crate) const JOB_DONE: u32 = 1 << 0;
 pub(crate) const GFX_MSTR_IRQ: usize = 0x190010;

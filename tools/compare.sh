@@ -22,10 +22,14 @@ done
 pkill -x weston; sleep 1
 (weston --backend=headless --renderer=gl --socket=wl-cmp --width=1280 --height=720 > /dev/null 2>&1 &)
 sleep 4
-WAYLAND_DISPLAY=wl-cmp glmark2-es2-wayland -s 800x600 -b :duration=3 2>&1 > /tmp/glmark.cmp
-grep -E "Score" /tmp/glmark.cmp | sed 's/ *glmark2 Score: /glmark2 score: /'
+# One short run to warm up (shader caches, frequency), then three full runs.
+WAYLAND_DISPLAY=wl-cmp glmark2-es2-wayland -s 800x600 -b terrain:duration=3 -b build:duration=2 > /dev/null 2>&1
+for run in 1 2 3; do
+  WAYLAND_DISPLAY=wl-cmp glmark2-es2-wayland -s 800x600 -b :duration=3 > /tmp/glmark.cmp.$run 2>&1
+done
+echo "glmark2 scores: $(grep -h Score /tmp/glmark.cmp.? | sed 's/.*Score: //' | tr -d ' ' | sort -n | tr '\n' ' ') (median $(grep -h Score /tmp/glmark.cmp.? | sed 's/.*Score: //' | tr -d ' ' | sort -n | sed -n 2p))"
 for s in "build] use-vbo=true" "texture] texture-filter=mipmap" "shading] shading=phong" "desktop] effect=shadow" "jellyfish" "terrain" "refract" "shadow]"; do
-  grep -F "[$s" /tmp/glmark.cmp | sed 's/ FrameTime.*//; s/^/  /' | cut -c1-70
+  echo "  [$s: $(grep -hF "[$s" /tmp/glmark.cmp.? | sed 's/.*FPS: //; s/ FrameTime.*//' | sort -n | sed -n 2p) fps (median of 3)"
 done
 for f in p1080.mp4 p1080av1.mkv; do
   (env WAYLAND_DISPLAY=wl-cmp LIBVA_DRIVER_NAME=i915_vdec LIBVA_DRIVERS_PATH=$PWD/target/release VDEC_DEVICE=$node \

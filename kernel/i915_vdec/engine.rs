@@ -75,6 +75,9 @@ struct Layout {
     forcewake: usize,
     forcewake_ack: usize,
     tlb_invalidate: usize,
+    /// The register that invalidates the engine's cache of the tables that
+    /// locate compression data.
+    aux_invalidate: u32,
     /// Whether that register takes its bit with a write-enable mask.
     tlb_masked: bool,
     reset_domain: u32,
@@ -93,6 +96,7 @@ const LAYOUTS: [Layout; 3] = [
         forcewake: FORCEWAKE_MEDIA_VDBOX0,
         forcewake_ack: FORCEWAKE_ACK_MEDIA_VDBOX0,
         tlb_invalidate: VD_TLB_INV_CR,
+        aux_invalidate: 0x4218,
         tlb_masked: true,
         reset_domain: GRDOM_MEDIA,
         context_pages: CONTEXT_PAGES,
@@ -104,6 +108,7 @@ const LAYOUTS: [Layout; 3] = [
         forcewake: FORCEWAKE_MEDIA_VEBOX0,
         forcewake_ack: FORCEWAKE_ACK_MEDIA_VEBOX0,
         tlb_invalidate: VE_TLB_INV_CR,
+        aux_invalidate: 0x4238,
         tlb_masked: true,
         reset_domain: GRDOM_VECS,
         context_pages: CONTEXT_PAGES,
@@ -115,6 +120,7 @@ const LAYOUTS: [Layout; 3] = [
         forcewake: FORCEWAKE_RENDER,
         forcewake_ack: FORCEWAKE_ACK_RENDER,
         tlb_invalidate: GFX_TLB_INV_CR,
+        aux_invalidate: 0x4208,
         tlb_masked: false,
         reset_domain: GRDOM_RENDER,
         context_pages: RENDER_CONTEXT_PAGES,
@@ -259,6 +265,14 @@ struct Lane {
     parked: Option<Arc<Mutex<ContextImage>>>,
     /// When the engine got to the oldest job in flight.
     started: Instant<Monotonic>,
+    /// The engine is to be given a submission only once it has taken note
+    /// of the one before, which shows as a new entry in its status buffer:
+    /// where that buffer stood, and when, at the last submission, if it is
+    /// not known to have been noted yet.
+    told: Option<(u32, Instant<Monotonic>)>,
+    /// Set when jobs were added to the ring that the engine has not been
+    /// told about, because it had not noted the submission before.
+    untold: bool,
     /// Whether the engine has run anything since its translations were
     /// last flushed by register: only then can it hold translations to
     /// buffers that were given up since (see `Engine::flush_used`).
@@ -341,6 +355,8 @@ impl<'bound> Engine<'bound> {
             flying: KVec::new(),
             tail: 0,
             parked: None,
+            told: None,
+            untold: false,
             used: true,
             started: Instant::now(),
             fences: Fence::new_context(),
@@ -693,6 +709,7 @@ impl<'bound> Engine<'bound> {
             }
             progress |= self.reap();
             for lane in 0..self.lanes.len() {
+                progress |= self.tell(lane);
                 progress |= self.feed(lane);
             }
             if !progress {
@@ -714,7 +731,13 @@ impl<'bound> Engine<'bound> {
             let seqno = head.seqno;
             let done = (|| -> Result<bool> {
                 let reached = io_read!(ring.hwsp, [try: HWSP_SEQNO]);
-                Ok((reached.wrapping_sub(seqno) as i32) >= 0 && (!last || Self::idle(ring)?))
+                if (reached.wrapping_sub(seqno) as i32) < 0 {
+                    return Ok(false);
+                }
+                // The engine interrupts when the job is done, and then
+                // takes a few microseconds to save the context: wait for
+                // that here rather than have it interrupt a second time.
+                Ok(!last || read_poll_timeout_atomic(|| Self::idle(ring), |&idle| idle, Delta::from_micros(1), 200).is_ok())
             })();
             match done {
                 Ok(true) => self.complete(lane, None),
@@ -858,8 +881,14 @@ impl<'bound> Engine<'bound> {
         // The engine reads the end of the ring from the context image when
         // the context is submitted again; it never writes it.
         job.image.lock().reg(0x07, ((at + count) * 4) as u32)?;
-        self.submit_context(which)?;
         self.lanes[lane].tail = at + count;
+        // The engine learns of it now, or, if it has yet to note the
+        // submission before, when it has (see `tell`).
+        if self.noted(lane) {
+            self.submit_context(which, false)?;
+        } else {
+            self.lanes[lane].untold = true;
+        }
         Ok(seqno)
     }
 
@@ -994,6 +1023,8 @@ impl<'bound> Engine<'bound> {
             }
         }
         self.lanes[lane].tail = 0;
+        self.lanes[lane].told = None;
+        self.lanes[lane].untold = false;
     }
 
     /// Stops the oldest job in flight on an engine, which has been at it
@@ -1064,15 +1095,16 @@ impl<'bound> Engine<'bound> {
         }
     }
 
-    /// Has the engines interrupt when they switch contexts, which is when
-    /// a job is done. To be called once a handler is listening.
+    /// Has the engines interrupt when a job is done (or has gone wrong). To
+    /// be called once a handler is listening.
     pub(crate) fn enable_interrupts(&mut self) -> Result {
         self.interrupts = true;
         self.awake(None, |engine| engine.program_interrupts())
     }
 
     fn program_interrupts(&self) -> Result {
-        const EVENTS: u32 = CONTEXT_SWITCH | JOB_DONE | WATCHDOG | COMMAND_ERROR;
+        // (Not when they switch contexts: see `land`.)
+        const EVENTS: u32 = JOB_DONE | WATCHDOG | COMMAND_ERROR;
         for layout in &LAYOUTS {
             self.wr(layout.base + RING_IMR, !EVENTS)?;
             // Report invalid instructions (and nothing else) as errors.
@@ -1215,16 +1247,19 @@ impl<'bound> Engine<'bound> {
         const PIPE_CONTROL: u32 = 0x7a00_0004;
         const CS_STALL: u32 = 1 << 20;
         const TLB_INVALIDATE: u32 = 1 << 18;
+        // The engine reads commands ahead of executing them. It must not
+        // read the batch before it has forgotten its cached translations,
+        // or it reads whatever used to be at the batch's address: reading
+        // ahead is off until the flush is done.
+        const READ_AHEAD_OFF: u32 = 0x05 << 23 | 1 << 8 | 1;
+        const READ_AHEAD_ON: u32 = 0x05 << 23 | 1 << 8;
+        emit(&[READ_AHEAD_OFF, 0]);
         if which == Which::Render {
             // Invalidate the caches of commands, translations, instructions,
             // textures, vertices, constants and state; the engine notes
             // completion in a scratch slot of the context's status page.
             let invalidate = 1 << 29 | TLB_INVALIDATE | 1 << 11 | 1 << 10 | 1 << 4 | 1 << 3 | 1 << 2;
             emit(&[PIPE_CONTROL, invalidate | CS_STALL | 1 << 21 | 1 << 14, 0x34 * 4, 0, 0, 0, 0, 0]);
-            // Have the engine drop what it cached of the tables that locate
-            // compression data, and wait until it has.
-            emit(&[0x22 << 23 | 1 << 17 | 1, CCS_AUX_INV, 1]);
-            emit(&[0x1c << 23 | 1 << 16 | 1 << 15 | 4 << 12 | 3, 0, CCS_AUX_INV, 0, 0]);
         } else {
             // The media engines' flush: forget cached translations (the
             // client may have placed buffers since the job before), noting
@@ -1232,6 +1267,12 @@ impl<'bound> Engine<'bound> {
             let video = if which == Which::Video { 1 << 7 } else { 0 };
             emit(&[0x26 << 23 | 1 << 21 | TLB_INVALIDATE | 1 << 14 | video | 2, 0x34 * 4, 0, 0]);
         }
+        // Have the engine drop what it cached of the tables that locate
+        // compression data, and wait until it has.
+        let aux = layout.aux_invalidate;
+        emit(&[0x22 << 23 | 1 << 17 | 1, aux, 1]);
+        emit(&[0x1c << 23 | 1 << 16 | 1 << 15 | 4 << 12 | 3, 0, aux, 0, 0]);
+        emit(&[READ_AHEAD_ON, 0]);
         if let Some(batch) = batch {
             // The engine's watchdog runs while the batch does, and
             // interrupts if the batch is still at it after the time allowed
@@ -1256,19 +1297,54 @@ impl<'bound> Engine<'bound> {
     /// Submits the context whose image is in the engine's context window:
     /// to run it, or, if it is running, to have the engine read the end of
     /// its ring again.
-    fn submit_context(&self, which: Which) -> Result {
+    fn submit_context(&mut self, which: Which, restore: bool) -> Result {
         let layout = &LAYOUTS[which as usize];
         let ring = &self.rings[which as usize];
-        // Context descriptor: valid, privileged ring, 4-level tables, force a
-        // restore (so the page tables are loaded afresh); context id 1; the
-        // engine's class.
-        let descriptor = ring.context_ggtt() as u64 | 1 | 1 << 2 | 3 << 3 | 1 << 8 | 1u64 << 37 | layout.class << 61;
+        // Context descriptor: valid, privileged ring, 4-level tables;
+        // context id 1; the engine's class. With `restore`, the engine is
+        // made to load the context from its image even if it believes it
+        // still has it (it then picks up the page tables and the start of
+        // the ring); without, an engine that has the context loaded only
+        // reads the new end of the ring.
+        let force = if restore { 1 << 2 } else { 0 };
+        let descriptor = ring.context_ggtt() as u64 | 1 | force | 3 << 3 | 1 << 8 | 1u64 << 37 | layout.class << 61;
         let base = layout.base;
         self.wr(base + RING_EXECLIST_SQ_CONTENTS + 8, 0)?;
         self.wr(base + RING_EXECLIST_SQ_CONTENTS + 12, 0)?;
         self.wr(base + RING_EXECLIST_SQ_CONTENTS, descriptor as u32)?;
         self.wr(base + RING_EXECLIST_SQ_CONTENTS + 4, (descriptor >> 32) as u32)?;
-        self.wr(base + RING_EXECLIST_CONTROL, 1)
+        let stood = io_read!(ring.hwsp, [try: HWSP_CSB_WRITE]);
+        self.wr(base + RING_EXECLIST_CONTROL, 1)?;
+        self.lanes[which as usize].told = Some((stood, Instant::now()));
+        self.lanes[which as usize].untold = false;
+        Ok(())
+    }
+
+    /// True if the engine has taken note of the last submission.
+    fn noted(&mut self, lane: usize) -> bool {
+        let Some((stood, when)) = self.lanes[lane].told else { return true };
+        let hwsp = &self.rings[lane].hwsp;
+        let Ok(now) = (|| -> Result<u32> { Ok(io_read!(hwsp, [try: HWSP_CSB_WRITE])) })() else { return true };
+        // (The status buffer has few entries and its position could come
+        // round to where it stood: after a millisecond the submission is
+        // taken as noted regardless.)
+        if now != stood || when.elapsed().as_nanos() > 1_000_000 {
+            self.lanes[lane].told = None;
+            return true;
+        }
+        false
+    }
+
+    /// Tells the engine about jobs that were added to the ring while it had
+    /// not yet noted the submission before.
+    fn tell(&mut self, lane: usize) -> bool {
+        if !self.lanes[lane].untold || self.lanes[lane].flying.is_empty() || !self.noted(lane) {
+            return false;
+        }
+        if self.submit_context(LAYOUTS_WHICH[lane], false).is_err() {
+            self.lanes[lane].untold = false;
+        }
+        true
     }
 
     /// Hands `batch` (or nothing) to the engine `image` is for, which has
@@ -1302,7 +1378,7 @@ impl<'bound> Engine<'bound> {
         image.reg(0x0b, ((RING_PAGES - 1) * PAGE) as u32 | 1)?;
         image.reg(0x31, (pml4 >> 32) as u32)?;
         image.reg(0x33, pml4 as u32)?;
-        self.submit_context(which)?;
+        self.submit_context(which, true)?;
         Ok((seqno, count))
     }
 
