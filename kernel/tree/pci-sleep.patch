@@ -1,0 +1,84 @@
+--- a/rust/kernel/pci.rs	2026-11-26 21:55:20.047093624 +0000
++++ b/rust/kernel/pci.rs	2026-11-26 21:55:20.048524679 +0000
+@@ -84,6 +84,7 @@
+             (*pdrv.get()).probe = Some(Self::probe_callback);
+             (*pdrv.get()).remove = Some(Self::remove_callback);
+             (*pdrv.get()).id_table = T::ID_TABLE.as_ptr();
++            (*pdrv.get()).driver.pm = &Self::PM_OPS;
+         }
+ 
+         // SAFETY: `pdrv` is guaranteed to be a valid `DriverType`.
+@@ -99,6 +100,49 @@
+ }
+ 
+ impl<T: Driver> Adapter<T> {
++    /// System sleep in all its forms goes to [`Driver::suspend`] and
++    /// [`Driver::resume`]; the PCI core saves and restores the configuration
++    /// space and changes the power state around them.
++    const PM_OPS: bindings::dev_pm_ops = bindings::dev_pm_ops {
++        suspend: Some(Self::suspend_callback),
++        resume: Some(Self::resume_callback),
++        freeze: Some(Self::suspend_callback),
++        thaw: Some(Self::resume_callback),
++        poweroff: Some(Self::suspend_callback),
++        restore: Some(Self::resume_callback),
++        // SAFETY: every other field is an optional callback, for which
++        // all-zeroes means "none".
++        ..unsafe { core::mem::zeroed() }
++    };
++
++    /// # Safety
++    ///
++    /// `dev` must be the `struct device` embedded in a `struct pci_dev` that is bound to this
++    /// driver, and the device lock must be held (as it is in power-management callbacks).
++    unsafe fn sleep_callback(
++        dev: *mut bindings::device,
++        f: for<'bound> fn(&'bound Device<device::Core<'_>>, Pin<&T::Data<'bound>>) -> Result,
++    ) -> c_int {
++        // SAFETY: by the safety requirements `dev` is embedded in a `struct pci_dev`.
++        let pdev = unsafe { crate::container_of!(dev, bindings::pci_dev, dev) };
++        // SAFETY: `pdev` is valid for the duration of the callback, and the device lock is held.
++        let pdev = unsafe { &*pdev.cast::<Device<device::CoreInternal<'_>>>() };
++        // SAFETY: the driver is bound, so `probe_callback` has stored a
++        // `Pin<KBox<T::Data<'_>>>` with `Device::set_drvdata()`.
++        let data = unsafe { pdev.as_ref().drvdata_borrow::<T::Data<'_>>() };
++        from_result(|| f(pdev, data).map(|()| 0))
++    }
++
++    extern "C" fn suspend_callback(dev: *mut bindings::device) -> c_int {
++        // SAFETY: the driver core calls this for a bound PCI device with its lock held.
++        unsafe { Self::sleep_callback(dev, T::suspend) }
++    }
++
++    extern "C" fn resume_callback(dev: *mut bindings::device) -> c_int {
++        // SAFETY: as for `suspend_callback`.
++        unsafe { Self::sleep_callback(dev, T::resume) }
++    }
++
+     extern "C" fn probe_callback(
+         pdev: *mut bindings::pci_dev,
+         id: *const bindings::pci_device_id,
+@@ -324,6 +368,23 @@
+     fn unbind<'bound>(dev: &'bound Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) {
+         let _ = (dev, this);
+     }
++
++    /// The system is about to sleep (suspend to idle or RAM, or hibernate).
++    ///
++    /// User space is frozen. The device is to be brought to rest; after this returns it may lose
++    /// power, and with it everything it holds. An error keeps the system awake. Implementing
++    /// this callback is optional.
++    fn suspend<'bound>(dev: &'bound Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
++        let _ = (dev, this);
++        Ok(())
++    }
++
++    /// The system has woken up: the device has power again, in whatever state that leaves it,
++    /// with its configuration space restored. Implementing this callback is optional.
++    fn resume<'bound>(dev: &'bound Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
++        let _ = (dev, this);
++        Ok(())
++    }
+ }
+ 
+ /// The PCI device representation.

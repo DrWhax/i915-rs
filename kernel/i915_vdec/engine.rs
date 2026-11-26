@@ -399,6 +399,8 @@ pub(crate) struct Engine<'bound> {
     interrupts: bool,
     /// Whether the power wells are being held awake.
     woken: bool,
+    /// Set while the system sleeps: nothing is given to the GPU.
+    asleep: bool,
     /// The state new contexts start from, per engine.
     defaults: [Option<ContextImage>; 3],
     /// Which subslices the GPU has, and which execution units in each.
@@ -447,7 +449,7 @@ impl<'bound> Engine<'bound> {
         let rings = [ring(0)?, ring(1)?, ring(2)?];
         let signals = Signals::new([rings[0].hwsp.clone(), rings[1].hwsp.clone(), rings[2].hwsp.clone()])?;
         let mut engine =
-            Self { pdev, bar, rings, signals, ggtt_scratch: words(1)?, hangs: 0, dead: false, defaults: [None, None, None], lanes: [lane(), lane(), lane()], reap: KVec::new(), interrupts: false, woken: false, subslices: 0, units: 0 };
+            Self { pdev, bar, rings, signals, ggtt_scratch: words(1)?, hangs: 0, dead: false, defaults: [None, None, None], lanes: [lane(), lane(), lane()], reap: KVec::new(), interrupts: false, woken: false, asleep: false, subslices: 0, units: 0 };
         engine.start()?;
         engine.rest();
         // The GPU has just been reset and answers: whatever an earlier
@@ -875,7 +877,7 @@ impl<'bound> Engine<'bound> {
     /// Gives the hardware the next job of an engine, if it can take it now.
     fn feed(&mut self, lane: usize) -> bool {
         // (Nothing starts while the engines are being brought to a halt.)
-        if self.dead || !self.reap.is_empty() {
+        if self.dead || self.asleep || !self.reap.is_empty() {
             return false;
         }
         let Some(job) = self.lanes[lane].queue.first() else { return false };
@@ -1667,6 +1669,68 @@ impl<'bound> Engine<'bound> {
     }
 
     /// Stops the GPU for good: called when the driver lets go of the device.
+    /// The system is going to sleep: lets the jobs the engines have finish
+    /// (those that take too long are stopped as always), and leaves the GPU
+    /// reset and at rest. It may lose power after this. Jobs still waiting
+    /// for an engine wait until [`Engine::resume`].
+    pub(crate) fn suspend(&mut self) -> Result {
+        if self.dead {
+            return Ok(());
+        }
+        self.asleep = true;
+        let patience = BATCH_TIMEOUT.as_millis() + 1_000;
+        let started = Instant::<Monotonic>::now();
+        loop {
+            // (As the interrupt handler would: its thread waits for the
+            // lock that is held here.)
+            self.interrupt();
+            if self.dead || self.lanes.iter().all(|lane| lane.flying.is_empty()) {
+                break;
+            }
+            if started.elapsed().as_millis() > patience {
+                self.asleep = false;
+                self.pump();
+                return Err(EBUSY);
+            }
+            kernel::time::delay::fsleep(Delta::from_millis(1));
+        }
+        if self.dead {
+            return Ok(());
+        }
+        let stopped = (|| -> Result {
+            self.forcewake(None)?;
+            self.wr(GFX_MSTR_IRQ, 0)?;
+            self.wr(RC_CONTROL, 0)?;
+            self.wr(PG_ENABLE, 0)?;
+            self.wr(GDRST, GRDOM_FULL)?;
+            self.wait_reg(GDRST, GRDOM_FULL, 0, Delta::from_millis(500))
+        })();
+        self.rest();
+        if stopped.is_err() {
+            self.wedge();
+        }
+        Ok(())
+    }
+
+    /// The system is awake again. The GPU may have lost everything it
+    /// held (its registers, the global translation table): it is brought
+    /// up as when the driver was bound. What lives in memory survived: the
+    /// contexts' images, the address spaces, the buffers.
+    pub(crate) fn resume(&mut self) -> Result {
+        if self.dead {
+            return Ok(());
+        }
+        self.woken = false;
+        if self.start().is_err() {
+            self.wedge();
+            return Err(EIO);
+        }
+        self.rest();
+        self.asleep = false;
+        self.pump();
+        Ok(())
+    }
+
     pub(crate) fn shutdown(&mut self) {
         if self.dead {
             return;

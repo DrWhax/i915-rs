@@ -157,6 +157,14 @@ impl pci::Driver for VdecPciDriver {
         // memory it could reach is unmapped or freed.
         this.engine.lock().shutdown();
     }
+
+    fn suspend<'bound>(_pdev: &'bound pci::Device<Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
+        this.engine.lock().suspend()
+    }
+
+    fn resume<'bound>(_pdev: &'bound pci::Device<Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
+        this.engine.lock().resume()
+    }
 }
 
 const INFO: drm::DriverInfo = drm::DriverInfo {

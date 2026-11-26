@@ -64,6 +64,10 @@ grep -q drm_gem_get_unmapped_area "$tree/rust/kernel/drm/gem/mod.rs" ||
   sed -i 's|^    fops.mmap = Some(bindings::drm_gem_mmap);|&\n    #[cfg(CONFIG_MMU)]\n    {\n        fops.get_unmapped_area = Some(bindings::drm_gem_get_unmapped_area);\n    }|' "$tree/rust/kernel/drm/gem/mod.rs"
 grep -q drm_gem_get_unmapped_area "$tree/rust/kernel/drm/gem/mod.rs" ||
   { echo "could not patch the kernel's Rust GEM file operations" >&2; exit 1; }
+# PCI drivers get to hear of system sleep (suspend and resume callbacks).
+grep -q suspend_callback "$tree/rust/kernel/pci.rs" ||
+  patch -s -p1 -d "$tree" < "$here/tree/pci-sleep.patch" ||
+  { echo "could not patch the kernel's Rust PCI support" >&2; exit 1; }
 grep -q i915_drm "$tree/rust/uapi/uapi_helper.h" ||
   sed -i 's|^#include <uapi/drm/drm.h>|&\n#include <uapi/drm/i915_drm.h>|' "$tree/rust/uapi/uapi_helper.h"
 grep -q FEAT_SYNCOBJ "$tree/rust/kernel/drm/device.rs" && grep -q "pub mod syncobj" "$tree/rust/kernel/drm/mod.rs" ||
