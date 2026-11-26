@@ -137,7 +137,7 @@ struct VdecExec {
     handle: u32,
     batch_len: u32,
     timeout_ms: u32,
-    pad: u32,
+    engine: u32,
 }
 /// struct drm_version, with the pointers as the kernel sees them.
 #[repr(C)]
@@ -220,8 +220,9 @@ pub fn vdec_gem_create(fd: BorrowedFd, size: u64) -> io::Result<(u32, u64, u64)>
 }
 
 /// Runs a batch and waits for it; `TimedOut` if the GPU did not finish.
-pub fn vdec_exec(fd: BorrowedFd, handle: u32, batch_len: u32, timeout_ms: u32) -> io::Result<()> {
-    let mut arg = VdecExec { handle, batch_len, timeout_ms, pad: 0 };
+/// `engine`: 0 for video decode, 1 for video enhancement.
+pub fn vdec_exec(fd: BorrowedFd, handle: u32, batch_len: u32, timeout_ms: u32, engine: u32) -> io::Result<()> {
+    let mut arg = VdecExec { handle, batch_len, timeout_ms, engine };
     ioctl(fd, VDEC_IOCTL_REQUESTS[2], &mut arg)
 }
 

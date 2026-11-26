@@ -193,7 +193,7 @@ impl Device {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "not the i915-vdec driver"));
         };
         let handle = sys::dumb_create(file.as_fd(), 64, 64)?;
-        let ran = sys::vdec_exec(file.as_fd(), handle, 8, 100);
+        let ran = sys::vdec_exec(file.as_fd(), handle, 8, 100, 0);
         let _ = sys::gem_close(file.as_fd(), handle);
         Ok(ran)
     }
@@ -518,14 +518,15 @@ impl Context {
                 sys::execbuffer2(file.as_fd(), id, ring, &objects, batch_len)
             }
             // Every live buffer is already mapped for the engine.
-            (Backend::Native(_), _) | (Backend::Kernel { .. }, _) if engine != Engine::Video => {
+            (Backend::Native(_), _) if engine != Engine::Video => {
                 Err(io::Error::new(io::ErrorKind::Unsupported, "this driver does not run the enhancement engine yet"))
             }
             (Backend::Native(gpu), _) => gpu.borrow_mut().execute(batch.gpu_addr, NATIVE_TIMEOUT),
             // So is it with the i915-vdec driver, which also waits for the batch.
             (Backend::Kernel { file }, _) => match batch.storage.as_ref().expect("live buffer") {
                 Storage::Kernel { handle, .. } => {
-                    sys::vdec_exec(file.as_fd(), *handle, batch_len, NATIVE_TIMEOUT.as_millis() as u32)
+                    let which = if engine == Engine::Enhance { 1 } else { 0 };
+                    sys::vdec_exec(file.as_fd(), *handle, batch_len, NATIVE_TIMEOUT.as_millis() as u32, which)
                 }
                 _ => unreachable!("buffer from another backend"),
             },

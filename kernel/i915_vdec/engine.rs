@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-//! The video engine: power, reset, the global GTT, one logical ring context,
-//! execlists submission and completion. No GPU firmware is involved.
+//! The media engines (video decode and video enhancement): power, reset, the
+//! global GTT, one logical ring context per engine, execlists submission and
+//! completion. No GPU firmware is involved.
 //!
-//! The engine runs one batch at a time, each in the address space of the
-//! client that submitted it. The context image, the ring and the status page
-//! belong to the driver and are reachable only through the global GTT, which
-//! unprivileged batches cannot address.
+//! One batch runs at a time across both engines, each in the address space
+//! of the client that submitted it. The context images, the rings and the
+//! status pages belong to the driver and are reachable only through the
+//! global GTT, which unprivileged batches cannot address.
 
 use kernel::{
     device::Bound,
@@ -26,9 +27,7 @@ use crate::regs::*;
 
 pub(crate) type Bar0<'a> = pci::Bar<'a, BAR_SIZE>;
 
-const HWSP_GGTT: u32 = GGTT_BASE;
-const CONTEXT_GGTT: u32 = HWSP_GGTT + PAGE as u32;
-const RING_GGTT: u32 = CONTEXT_GGTT + (CONTEXT_PAGES * PAGE) as u32;
+/// Global GTT pages one engine takes: status page, context image, ring.
 const GGTT_PAGES: usize = 1 + CONTEXT_PAGES + RING_PAGES;
 /// Index of the register state within the context image, in 32-bit words:
 /// it follows a one-page per-process status page.
@@ -37,44 +36,117 @@ const CONTEXT_REGS: usize = PAGE / 4;
 /// How long a short hardware handshake may take.
 const HANDSHAKE: Delta = Delta::from_millis(50);
 
-pub(crate) struct Engine<'bound> {
-    pdev: &'bound pci::Device<Bound>,
-    bar: Bar0<'bound>,
+/// Which engine a batch is for; the values are the user-space interface's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Which {
+    Video = 0,
+    Enhance = 1,
+}
+
+impl Which {
+    pub(crate) fn from_user(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Video),
+            1 => Some(Self::Enhance),
+            _ => None,
+        }
+    }
+}
+
+/// What differs between the engines.
+struct Layout {
+    name: &'static str,
+    /// The engine's register block.
+    base: usize,
+    forcewake: usize,
+    forcewake_ack: usize,
+    tlb_invalidate: usize,
+    reset_domain: u32,
+    /// Engine class in the context descriptor.
+    class: u64,
+}
+
+const LAYOUTS: [Layout; 2] = [
+    Layout {
+        name: "video",
+        base: VCS0,
+        forcewake: FORCEWAKE_MEDIA_VDBOX0,
+        forcewake_ack: FORCEWAKE_ACK_MEDIA_VDBOX0,
+        tlb_invalidate: VD_TLB_INV_CR,
+        reset_domain: GRDOM_MEDIA,
+        class: 1,
+    },
+    Layout {
+        name: "enhancement",
+        base: VECS0,
+        forcewake: FORCEWAKE_MEDIA_VEBOX0,
+        forcewake_ack: FORCEWAKE_ACK_MEDIA_VEBOX0,
+        tlb_invalidate: VE_TLB_INV_CR,
+        reset_domain: GRDOM_VECS,
+        class: 2,
+    },
+];
+
+/// One engine's memory and bookkeeping.
+struct Ring {
     hwsp: Coherent<[u32]>,
     context: Coherent<[u32]>,
     ring: Coherent<[u32]>,
-    /// What every global GTT entry other than ours points at.
-    ggtt_scratch: Coherent<[u32]>,
+    /// Global GTT address of the status page; context and ring follow it.
+    ggtt: u32,
     /// The client whose batch ran last: the context image carries its state.
     last_client: u64,
-    /// Batches that did not finish, for rationing the log.
-    hangs: u64,
     seqno: u32,
     /// True until the context has run once: there is no saved state to restore.
     fresh_context: bool,
-    /// Set when the engine could not be brought back after a hang, or the
+}
+
+impl Ring {
+    fn context_ggtt(&self) -> u32 {
+        self.ggtt + PAGE as u32
+    }
+
+    fn ring_ggtt(&self) -> u32 {
+        self.context_ggtt() + (CONTEXT_PAGES * PAGE) as u32
+    }
+
+    fn context_reg(&self, index: usize, value: u32) -> Result {
+        io_write!(self.context, [try: CONTEXT_REGS + index], value);
+        Ok(())
+    }
+}
+
+pub(crate) struct Engine<'bound> {
+    pdev: &'bound pci::Device<Bound>,
+    bar: Bar0<'bound>,
+    rings: [Ring; 2],
+    /// What every global GTT entry other than ours points at.
+    ggtt_scratch: Coherent<[u32]>,
+    /// Batches that did not finish, for rationing the log.
+    hangs: u64,
+    /// Set when the GPU could not be brought back after a hang, or the
     /// driver is being unbound. Nothing runs after that.
     dead: bool,
 }
 
 impl<'bound> Engine<'bound> {
-    /// Takes over the GPU and brings the video engine up.
+    /// Takes over the GPU and brings both engines up.
     pub(crate) fn new(pdev: &'bound pci::Device<Bound>, bar: Bar0<'bound>) -> Result<Self> {
         let dev = pdev.as_ref();
         let words = |pages: usize| Coherent::<u32>::zeroed_slice(dev, pages * PAGE / 4, GFP_KERNEL);
-        let mut engine = Self {
-            pdev,
-            bar,
-            hwsp: words(1)?,
-            context: words(CONTEXT_PAGES)?,
-            ring: words(RING_PAGES)?,
-            ggtt_scratch: words(1)?,
-            last_client: 0,
-            hangs: 0,
-            seqno: 0,
-            fresh_context: true,
-            dead: false,
+        let ring = |index: usize| -> Result<Ring> {
+            Ok(Ring {
+                hwsp: words(1)?,
+                context: words(CONTEXT_PAGES)?,
+                ring: words(RING_PAGES)?,
+                ggtt: GGTT_BASE + (index * GGTT_PAGES * PAGE) as u32,
+                last_client: 0,
+                seqno: 0,
+                fresh_context: true,
+            })
         };
+        let mut engine =
+            Self { pdev, bar, rings: [ring(0)?, ring(1)?], ggtt_scratch: words(1)?, hangs: 0, dead: false };
         engine.start()?;
         Ok(engine)
     }
@@ -96,9 +168,11 @@ impl<'bound> Engine<'bound> {
     fn forcewake(&self) -> Result {
         self.wr(FORCEWAKE_GT, masked_enable(1))?;
         self.wait_reg(FORCEWAKE_ACK_GT, 1, 1, HANDSHAKE)?;
-        self.wr(FORCEWAKE_MEDIA_VDBOX0, masked_enable(1))?;
-        self.wait_reg(FORCEWAKE_ACK_MEDIA_VDBOX0, 1, 1, HANDSHAKE)?;
-        // No render-C6: the engine stays awake while the driver is bound.
+        for layout in &LAYOUTS {
+            self.wr(layout.forcewake, masked_enable(1))?;
+            self.wait_reg(layout.forcewake_ack, 1, 1, HANDSHAKE)?;
+        }
+        // No render-C6: the engines stay awake while the driver is bound.
         self.wr(RC_CONTROL, 0)?;
         // Ask for the highest GT frequency (the capability is in 50 MHz
         // units, requests in thirds of that); left alone, the GT idles at
@@ -139,30 +213,37 @@ impl<'bound> Engine<'bound> {
             self.bar.try_write64(scratch, GGTT_PTES + index * 8)?;
         }
 
-        // Global GTT: status page, context, ring, in that order from GGTT_BASE.
-        let objects = [
-            (self.hwsp.dma_address(), 1),
-            (self.context.dma_address(), CONTEXT_PAGES),
-            (self.ring.dma_address(), RING_PAGES),
-        ];
-        let mut index = (GGTT_BASE >> 12) as usize;
-        for (address, pages) in objects {
-            for page in 0..pages {
-                let pte = (address + (page * PAGE) as u64) | 1;
-                self.bar.try_write64(pte, GGTT_PTES + index * 8)?;
-                index += 1;
+        // Per engine: status page, context, ring, in that order.
+        let mut last = (0, 0);
+        for ring in &self.rings {
+            let objects = [
+                (ring.hwsp.dma_address(), 1),
+                (ring.context.dma_address(), CONTEXT_PAGES),
+                (ring.ring.dma_address(), RING_PAGES),
+            ];
+            let mut index = (ring.ggtt >> 12) as usize;
+            for (address, pages) in objects {
+                for page in 0..pages {
+                    let pte = (address + (page * PAGE) as u64) | 1;
+                    self.bar.try_write64(pte, GGTT_PTES + index * 8)?;
+                    last = (index, pte);
+                    index += 1;
+                }
             }
         }
         self.flush_ggtt()?;
         // The table must really reach as far as we assume it does.
-        let last = (GGTT_BASE >> 12) as usize + GGTT_PAGES - 1;
-        let expected = (self.ring.dma_address() + ((RING_PAGES - 1) * PAGE) as u64) | 1;
-        if self.bar.try_read64(GGTT_PTES + last * 8)? != expected {
+        if self.bar.try_read64(GGTT_PTES + last.0 * 8)? != last.1 {
             dev_err!(self.pdev, "the global GTT is smaller than this driver assumes\n");
             return Err(ENODEV);
         }
 
-        self.start_engine()
+        // Intel workaround 14011060649 (Tiger Lake to Alder Lake): keep a clock
+        // in the video engine running that its gating logic stops wrongly.
+        self.wr(VDBOX_CGCTL3F10, self.rd(VDBOX_CGCTL3F10)? | 1 << 22)?;
+
+        self.start_engine(Which::Video)?;
+        self.start_engine(Which::Enhance)
     }
 
     fn flush_ggtt(&self) -> Result {
@@ -177,67 +258,69 @@ impl<'bound> Engine<'bound> {
         Ok(())
     }
 
-    fn context_reg(&self, index: usize, value: u32) -> Result {
-        io_write!(self.context, [try: CONTEXT_REGS + index], value);
-        Ok(())
-    }
-
-    /// Puts the engine in execlists mode with a clean status page and context.
-    fn start_engine(&mut self) -> Result {
-        Self::zero(&self.hwsp)?;
+    /// Puts an engine in execlists mode with a clean status page and context.
+    fn start_engine(&mut self, which: Which) -> Result {
+        let base = LAYOUTS[which as usize].base;
+        let ring = &self.rings[which as usize];
+        Self::zero(&ring.hwsp)?;
         let reset_index = CSB_ENTRIES - 1;
-        io_write!(self.hwsp, [try: HWSP_CSB_WRITE], reset_index);
-        io_write!(self.hwsp, [try: HWSP_SEQNO], self.seqno);
+        io_write!(ring.hwsp, [try: HWSP_CSB_WRITE], reset_index);
+        io_write!(ring.hwsp, [try: HWSP_SEQNO], ring.seqno);
 
-        // Intel workaround 14011060649 (Tiger Lake to Alder Lake): keep a clock
-        // in the video engine running that its gating logic stops wrongly.
-        self.wr(VDBOX_CGCTL3F10, self.rd(VDBOX_CGCTL3F10)? | 1 << 22)?;
-
-        self.wr(RING_MODE, masked_enable(1 << 3))?;
-        self.wr(RING_MI_MODE, masked_disable(STOP_RING))?;
-        self.wr(RING_HWS_PGA, HWSP_GGTT)?;
-        self.rd(RING_HWS_PGA)?;
-        self.wr(RING_CONTEXT_STATUS_PTR, 0xffff << 16 | reset_index << 8 | reset_index)?;
+        self.wr(base + RING_MODE, masked_enable(1 << 3))?;
+        self.wr(base + RING_MI_MODE, masked_disable(STOP_RING))?;
+        self.wr(base + RING_HWS_PGA, ring.ggtt)?;
+        self.rd(base + RING_HWS_PGA)?;
+        self.wr(base + RING_CONTEXT_STATUS_PTR, 0xffff << 16 | reset_index << 8 | reset_index)?;
         // No register is open to unprivileged batches.
         for slot in 0..NONPRIV_SLOTS {
-            self.wr(RING_FORCE_TO_NONPRIV + 4 * slot, 0)?;
+            self.wr(base + RING_FORCE_TO_NONPRIV + 4 * slot, 0)?;
         }
-        self.init_context()
+        self.init_context(which)
     }
 
     /// Writes a pristine context image: a per-process status page, then
     /// register state in the layout the engine saves and restores. Done at
     /// start and whenever the client changes, so that no engine state set by
     /// one client's batches is restored for another.
-    fn init_context(&mut self) -> Result {
-        Self::zero(&self.context)?;
+    fn init_context(&mut self, which: Which) -> Result {
+        let base = LAYOUTS[which as usize].base as u32;
+        let ring = &mut self.rings[which as usize];
+        Self::zero(&ring.context)?;
         let load_registers = |count: u32| 0x22 << 23 | (2 * count - 1) | 1 << 12 | 1 << 19;
-        self.context_reg(1, load_registers(13))?;
+        ring.context_reg(1, load_registers(13))?;
         let first = [0x244u32, 0x34, 0x30, 0x38, 0x3c, 0x168, 0x140, 0x110, 0x1c0, 0x1c4, 0x1c8, 0x180, 0x2b4];
         for (i, r) in first.into_iter().enumerate() {
-            self.context_reg(2 + 2 * i, VCS0 as u32 + r)?;
+            ring.context_reg(2 + 2 * i, base + r)?;
         }
-        self.context_reg(0x21, load_registers(9))?;
+        ring.context_reg(0x21, load_registers(9))?;
         let second = [0x3a8u32, 0x28c, 0x288, 0x284, 0x280, 0x27c, 0x278, 0x274, 0x270];
         for (i, r) in second.into_iter().enumerate() {
-            self.context_reg(0x22 + 2 * i, VCS0 as u32 + r)?;
+            ring.context_reg(0x22 + 2 * i, base + r)?;
         }
-        self.context_reg(0x34, 0x0a << 23 | 1)?;
-        self.context_reg(0x61, masked_disable(STOP_RING))?;
-        self.fresh_context = true;
+        ring.context_reg(0x34, 0x0a << 23 | 1)?;
+        ring.context_reg(0x61, masked_disable(STOP_RING))?;
+        ring.fresh_context = true;
         Ok(())
     }
 
-    /// Resets the video engine after a hang and brings it back up.
-    fn recover(&mut self) -> Result {
+    /// Resets an engine after a hang and brings it back up.
+    fn recover(&mut self, which: Which) -> Result {
+        // The enhancement engine shares the scaler with the video engine,
+        // and resetting one of them alone needs a handshake over who holds
+        // it. A hang there is rare enough to reset everything instead.
+        if which == Which::Enhance {
+            return self.start();
+        }
+        let layout = &LAYOUTS[which as usize];
         let engine_reset = (|| -> Result {
-            self.wr(RING_RESET_CTL, masked_enable(1))?;
-            self.wait_reg(RING_RESET_CTL, 2, 2, Delta::from_millis(10))?;
-            self.wr(GDRST, GRDOM_MEDIA)?;
-            self.wait_reg(GDRST, GRDOM_MEDIA, 0, Delta::from_millis(100))?;
-            self.wr(RING_RESET_CTL, masked_disable(1))?;
+            self.wr(layout.base + RING_RESET_CTL, masked_enable(1))?;
+            self.wait_reg(layout.base + RING_RESET_CTL, 2, 2, Delta::from_millis(10))?;
+            self.wr(GDRST, layout.reset_domain)?;
+            self.wait_reg(GDRST, layout.reset_domain, 0, Delta::from_millis(100))?;
+            self.wr(layout.base + RING_RESET_CTL, masked_disable(1))?;
             self.forcewake()?;
-            self.start_engine()
+            self.start_engine(which)
         })();
         match engine_reset {
             Ok(()) => Ok(()),
@@ -246,111 +329,122 @@ impl<'bound> Engine<'bound> {
         }
     }
 
-    /// Makes the engine forget every address translation it has cached.
-    /// Called with the engine idle, before memory it could reach is released
-    /// and before every batch, so that page table changes always take effect.
+    /// Makes both engines forget every address translation they have
+    /// cached. Called with them idle, before memory they could reach is
+    /// released and before every batch, so that page table changes always
+    /// take effect.
     pub(crate) fn invalidate_tlb(&self) -> Result {
         if self.dead {
             return Ok(());
         }
-        self.wr(VD_TLB_INV_CR, masked_enable(1))?;
-        self.wait_reg(VD_TLB_INV_CR, 1, 0, Delta::from_millis(4))
+        for layout in &LAYOUTS {
+            self.wr(layout.tlb_invalidate, masked_enable(1))?;
+            self.wait_reg(layout.tlb_invalidate, 1, 0, Delta::from_millis(4))?;
+        }
+        Ok(())
     }
 
     /// True once the engine has switched our context out and saved it.
-    fn idle(&self) -> Result<bool> {
-        let write = io_read!(self.hwsp, [try: HWSP_CSB_WRITE]) % CSB_ENTRIES;
-        let event = io_read!(self.hwsp, [try: HWSP_CSB + 2 * write as usize]);
+    fn idle(ring: &Ring) -> Result<bool> {
+        let write = io_read!(ring.hwsp, [try: HWSP_CSB_WRITE]) % CSB_ENTRIES;
+        let event = io_read!(ring.hwsp, [try: HWSP_CSB + 2 * write as usize]);
         // The context the engine switched to; all ones means none.
         Ok(event >> 15 & 0x7ff == 0x7ff)
     }
 
-    fn finished(&self, seqno: u32) -> Result<bool> {
-        Ok(io_read!(self.hwsp, [try: HWSP_SEQNO]) == seqno && self.idle()?)
+    fn finished(ring: &Ring, seqno: u32) -> Result<bool> {
+        Ok(io_read!(ring.hwsp, [try: HWSP_SEQNO]) == seqno && Self::idle(ring)?)
     }
 
-    /// Runs the batch at GPU address `batch` in the address space whose
-    /// top-level page table is at bus address `pml4`, and waits for it.
-    /// `ETIMEDOUT` if it did not finish within `limit`; the engine has then
-    /// been reset.
-    pub(crate) fn execute(&mut self, client: u64, pml4: u64, batch: u64, limit: Delta) -> Result {
+    /// Runs the batch at GPU address `batch` on engine `which`, in the
+    /// address space whose top-level page table is at bus address `pml4`,
+    /// and waits for it. `ETIMEDOUT` if it did not finish within `limit`;
+    /// the engine has then been reset.
+    pub(crate) fn execute(&mut self, which: Which, client: u64, pml4: u64, batch: u64, limit: Delta) -> Result {
         if self.dead {
             return Err(ENODEV);
         }
         self.invalidate_tlb()?;
-        if client != self.last_client {
-            self.init_context()?;
-            self.last_client = client;
+        if client != self.rings[which as usize].last_client {
+            self.init_context(which)?;
+            self.rings[which as usize].last_client = client;
         }
-        self.seqno = self.seqno.wrapping_add(1);
+        let layout = &LAYOUTS[which as usize];
+        let ring = &mut self.rings[which as usize];
+        ring.seqno = ring.seqno.wrapping_add(1);
+        let seqno = ring.seqno;
         // The ring: enter the batch without privileges, then leave a
         // completion marker in the status page.
-        let ring = [
+        let words = [
             0x31 << 23 | 1 << 8 | 1,
             batch as u32,
             (batch >> 32) as u32,
             0,
             0x20 << 23 | 1 << 22 | 2,
-            HWSP_GGTT + (HWSP_SEQNO * 4) as u32,
+            ring.ggtt + (HWSP_SEQNO * 4) as u32,
             0,
-            self.seqno,
+            seqno,
         ];
-        for (i, word) in ring.into_iter().enumerate() {
-            io_write!(self.ring, [try: i], word);
+        for (i, word) in words.into_iter().enumerate() {
+            io_write!(ring.ring, [try: i], word);
         }
 
-        let restore = if self.fresh_context { masked_enable(1) } else { masked_disable(1) };
-        self.context_reg(0x03, masked_enable(1 << 3) | restore)?;
-        self.context_reg(0x05, 0)?;
-        self.context_reg(0x07, (ring.len() * 4) as u32)?;
-        self.context_reg(0x09, RING_GGTT)?;
-        self.context_reg(0x0b, ((RING_PAGES - 1) * PAGE) as u32 | 1)?;
-        self.context_reg(0x31, (pml4 >> 32) as u32)?;
-        self.context_reg(0x33, pml4 as u32)?;
+        let restore = if ring.fresh_context { masked_enable(1) } else { masked_disable(1) };
+        ring.context_reg(0x03, masked_enable(1 << 3) | restore)?;
+        ring.context_reg(0x05, 0)?;
+        ring.context_reg(0x07, (words.len() * 4) as u32)?;
+        ring.context_reg(0x09, ring.ring_ggtt())?;
+        ring.context_reg(0x0b, ((RING_PAGES - 1) * PAGE) as u32 | 1)?;
+        ring.context_reg(0x31, (pml4 >> 32) as u32)?;
+        ring.context_reg(0x33, pml4 as u32)?;
 
         // Context descriptor: valid, privileged ring, 4-level tables, force a
-        // restore (so the page tables are loaded afresh); context id 1 on
-        // video class 0.
-        let descriptor = CONTEXT_GGTT as u64 | 1 | 1 << 2 | 3 << 3 | 1 << 8 | 1u64 << 37 | 1u64 << 61;
-        self.wr(RING_EXECLIST_SQ_CONTENTS + 8, 0)?;
-        self.wr(RING_EXECLIST_SQ_CONTENTS + 12, 0)?;
-        self.wr(RING_EXECLIST_SQ_CONTENTS, descriptor as u32)?;
-        self.wr(RING_EXECLIST_SQ_CONTENTS + 4, (descriptor >> 32) as u32)?;
-        self.wr(RING_EXECLIST_CONTROL, 1)?;
+        // restore (so the page tables are loaded afresh); context id 1; the
+        // engine's class.
+        let descriptor = ring.context_ggtt() as u64 | 1 | 1 << 2 | 3 << 3 | 1 << 8 | 1u64 << 37 | layout.class << 61;
+        let base = layout.base;
+        let ring = &self.rings[which as usize];
+        self.wr(base + RING_EXECLIST_SQ_CONTENTS + 8, 0)?;
+        self.wr(base + RING_EXECLIST_SQ_CONTENTS + 12, 0)?;
+        self.wr(base + RING_EXECLIST_SQ_CONTENTS, descriptor as u32)?;
+        self.wr(base + RING_EXECLIST_SQ_CONTENTS + 4, (descriptor >> 32) as u32)?;
+        self.wr(base + RING_EXECLIST_CONTROL, 1)?;
 
-        let seqno = self.seqno;
-        let done = read_poll_timeout(|| self.finished(seqno), |&done| done, Delta::from_micros(50), limit);
+        let done = read_poll_timeout(|| Self::finished(ring, seqno), |&done| done, Delta::from_micros(50), limit);
         if let Err(e) = done {
             self.hangs += 1;
             // Any client can cause this at will: do not let it fill the log.
             if self.hangs <= 8 || self.hangs.is_power_of_two() {
                 dev_warn!(
                     self.pdev,
-                    "batch did not finish ({:?}): head {:#x} tail {:#x}, resetting the engine\n",
+                    "{} batch did not finish ({:?}): head {:#x} tail {:#x}, resetting\n",
+                    layout.name,
                     e,
-                    self.rd(RING_HEAD).unwrap_or(0),
-                    self.rd(RING_TAIL).unwrap_or(0)
+                    self.rd(base + RING_HEAD).unwrap_or(0),
+                    self.rd(base + RING_TAIL).unwrap_or(0)
                 );
             }
-            if self.recover().is_err() {
+            if self.recover(which).is_err() {
                 self.wedge();
             }
             return Err(ETIMEDOUT);
         }
-        self.fresh_context = false;
+        self.rings[which as usize].fresh_context = false;
         Ok(())
     }
 
-    /// Verifies that the engine still uses the driver's status page and
-    /// settings, and that the completion marker is the one last asked for.
-    /// `EIO` if not.
+    /// Verifies that the engines still use the driver's status pages and
+    /// settings, and that the completion markers are the ones last asked
+    /// for. `EIO` if not.
     pub(crate) fn self_check(&self) -> Result {
         if self.dead {
             return Err(ENODEV);
         }
-        let intact = self.rd(RING_HWS_PGA)? == HWSP_GGTT
-            && self.rd(PAT_INDEX + 16)? == PAT[4]
-            && io_read!(self.hwsp, [try: HWSP_SEQNO]) == self.seqno;
+        let mut intact = self.rd(PAT_INDEX + 16)? == PAT[4];
+        for (layout, ring) in LAYOUTS.iter().zip(&self.rings) {
+            intact &= self.rd(layout.base + RING_HWS_PGA)? == ring.ggtt
+                && io_read!(ring.hwsp, [try: HWSP_SEQNO]) == ring.seqno;
+        }
         if intact { Ok(()) } else { Err(EIO) }
     }
 
@@ -384,7 +478,9 @@ impl<'bound> Engine<'bound> {
                 self.bar.try_write64(0, GGTT_PTES + index * 8)?;
             }
             self.flush_ggtt()?;
-            self.wr(FORCEWAKE_MEDIA_VDBOX0, masked_disable(1))?;
+            for layout in &LAYOUTS {
+                self.wr(layout.forcewake, masked_disable(1))?;
+            }
             self.wr(FORCEWAKE_GT, masked_disable(1))
         })();
         if stopped.is_err() {

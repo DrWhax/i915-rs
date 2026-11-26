@@ -26,6 +26,7 @@ use kernel::{
 };
 
 use crate::{
+    engine::Which,
     driver::{
         RegData,
         VdecDevice,
@@ -196,6 +197,7 @@ impl File {
         file: &DrmFile,
     ) -> Result<u32> {
         let this = file.inner();
+        let which = Which::from_user(req.engine).ok_or(EINVAL)?;
         let len = req.batch_len as usize;
         let limit = Delta::from_millis(req.timeout_ms.clamp(1, MAX_TIMEOUT_MS).into());
 
@@ -218,7 +220,7 @@ impl File {
         };
         // Without the vm lock, so that the client can close handles
         // meanwhile; those buffers only become scratch for the GPU.
-        engine.execute(this.id, pml4, batch, limit)?;
+        engine.execute(which, this.id, pml4, batch, limit)?;
         Ok(0)
     }
 }

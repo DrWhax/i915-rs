@@ -1,6 +1,6 @@
 //! Hardware tests: need an i915 render node (set RENDER_NODE to override).
 
-use i915_vdec::drm::{Access, Device};
+use i915_vdec::drm::{Access, Device, Engine};
 
 const MI_NOOP: u32 = 0;
 const MI_BATCH_BUFFER_END: u32 = 0x0a << 23;
@@ -331,4 +331,30 @@ fn kernel_driver_rejects_handles_it_did_not_create() {
         Err(e) => eprintln!("could not create a dumb buffer ({e}); nothing to test"),
     }
     dev.self_check().unwrap();
+}
+
+/// The video enhancement engine runs batches too, in the same address space
+/// as the video engine: a store from each lands in the same buffer.
+#[test]
+fn enhancement_engine_runs_a_batch() {
+    let dev = device();
+    if dev.is_native() {
+        return; // the userspace driver runs the video engine only
+    }
+    let ctx = dev.create_context().unwrap();
+    let batch = dev.create_bo(4096).unwrap();
+    let target = dev.create_bo(4096).unwrap();
+    for (engine, offset, value) in [(Engine::Enhance, 64, 0xe1e2_e3e4u32), (Engine::Video, 128, 0xd1d2_d3d4), (Engine::Enhance, 192, 0x0bad_cafe)] {
+        let at = target.addr(offset).unwrap();
+        let cmds = [MI_STORE_DATA_IMM, at as u32, (at >> 32) as u32, value, MI_BATCH_BUFFER_END, MI_NOOP];
+        batch.map().unwrap().write(0, &words(&cmds)).unwrap();
+        ctx.exec(engine, &batch, 24, &[Access::Write(&target)]).unwrap();
+        assert!(batch.wait(5 * SECOND).unwrap());
+        let mut out = [0u8; 4];
+        target.map().unwrap().read(offset as usize, &mut out).unwrap();
+        assert_eq!(u32::from_le_bytes(out), value, "{engine:?}");
+    }
+    if !dev.is_i915() {
+        dev.self_check().unwrap();
+    }
 }

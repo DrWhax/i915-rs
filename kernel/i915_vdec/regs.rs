@@ -6,19 +6,21 @@
 /// Size of BAR 0: registers in the lower half, the global GTT in the upper.
 pub(crate) const BAR_SIZE: usize = 16 << 20;
 
-/// Video decode engine 0.
+/// Register blocks of the two engines this driver runs.
 pub(crate) const VCS0: usize = 0x1c0000;
-pub(crate) const RING_TAIL: usize = VCS0 + 0x30;
-pub(crate) const RING_HEAD: usize = VCS0 + 0x34;
-pub(crate) const RING_HWS_PGA: usize = VCS0 + 0x80;
-pub(crate) const RING_MI_MODE: usize = VCS0 + 0x9c;
-pub(crate) const RING_RESET_CTL: usize = VCS0 + 0xd0;
-pub(crate) const RING_MODE: usize = VCS0 + 0x29c;
-pub(crate) const RING_CONTEXT_STATUS_PTR: usize = VCS0 + 0x3a0;
-pub(crate) const RING_EXECLIST_SQ_CONTENTS: usize = VCS0 + 0x510;
-pub(crate) const RING_EXECLIST_CONTROL: usize = VCS0 + 0x550;
+pub(crate) const VECS0: usize = 0x1c8000;
+// Registers every engine has, as offsets from its block.
+pub(crate) const RING_TAIL: usize = 0x30;
+pub(crate) const RING_HEAD: usize = 0x34;
+pub(crate) const RING_HWS_PGA: usize = 0x80;
+pub(crate) const RING_MI_MODE: usize = 0x9c;
+pub(crate) const RING_RESET_CTL: usize = 0xd0;
+pub(crate) const RING_MODE: usize = 0x29c;
+pub(crate) const RING_CONTEXT_STATUS_PTR: usize = 0x3a0;
+pub(crate) const RING_EXECLIST_SQ_CONTENTS: usize = 0x510;
+pub(crate) const RING_EXECLIST_CONTROL: usize = 0x550;
 /// Twelve slots naming registers that unprivileged batches may write.
-pub(crate) const RING_FORCE_TO_NONPRIV: usize = VCS0 + 0x4d0;
+pub(crate) const RING_FORCE_TO_NONPRIV: usize = 0x4d0;
 pub(crate) const NONPRIV_SLOTS: usize = 12;
 /// Clock gating control of the video engine; bit 22 keeps one unit's clock on.
 pub(crate) const VDBOX_CGCTL3F10: usize = VCS0 + 0x3f10;
@@ -28,6 +30,8 @@ pub(crate) const FORCEWAKE_GT: usize = 0xa188;
 pub(crate) const FORCEWAKE_ACK_GT: usize = 0x130044;
 pub(crate) const FORCEWAKE_MEDIA_VDBOX0: usize = 0xa540;
 pub(crate) const FORCEWAKE_ACK_MEDIA_VDBOX0: usize = 0xd50;
+pub(crate) const FORCEWAKE_MEDIA_VEBOX0: usize = 0xa560;
+pub(crate) const FORCEWAKE_ACK_MEDIA_VEBOX0: usize = 0xd70;
 pub(crate) const RC_CONTROL: usize = 0xa090;
 /// Frequency: software request, control, and the capability register.
 pub(crate) const RPNSWREQ: usize = 0xa008;
@@ -37,11 +41,13 @@ pub(crate) const RP_STATE_CAP: usize = 0x145998;
 pub(crate) const GDRST: usize = 0x941c;
 pub(crate) const GRDOM_FULL: u32 = 1 << 0;
 pub(crate) const GRDOM_MEDIA: u32 = 1 << 5;
+pub(crate) const GRDOM_VECS: u32 = 1 << 13;
 pub(crate) const PAT_INDEX: usize = 0x4800;
 pub(crate) const GFX_FLSH_CNTL: usize = 0x101008;
 pub(crate) const GLOBAL_MOCS: usize = 0x4000;
-/// Translation cache invalidation for the video decode engines; bit n is engine n.
+/// Translation cache invalidation, one register per engine class; bit n is engine n.
 pub(crate) const VD_TLB_INV_CR: usize = 0xcedc;
+pub(crate) const VE_TLB_INV_CR: usize = 0xcee0;
 
 /// Memory object control table for this generation, as i915 programs it:
 /// (index, value); every other entry gets the value of index 2. Batches

@@ -42,15 +42,19 @@ struct drm_i915_vdec_gem_create {
 };
 
 /*
- * Runs the first @batch_len bytes of buffer @handle on the video engine and
+ * Runs the first @batch_len bytes of buffer @handle on engine @engine and
  * waits until it has finished. Fails with ETIMEDOUT if the batch did not
  * finish within @timeout_ms; the engine has then been reset.
  */
+/* drm_i915_vdec_exec.engine */
+#define I915_VDEC_ENGINE_VIDEO		0x0	/* video decode */
+#define I915_VDEC_ENGINE_ENHANCE	0x1	/* scaling and format conversion */
+
 struct drm_i915_vdec_exec {
 	__u32 handle;
 	__u32 batch_len;
 	__u32 timeout_ms;
-	__u32 pad;
+	__u32 engine;
 };
 
 #define DRM_I915_VDEC_GETPARAM		0x00
