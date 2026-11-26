@@ -37,6 +37,8 @@ pub(crate) const FORCEWAKE_ACK_RENDER: usize = 0xd84;
 pub(crate) const FORCEWAKE_MEDIA_VEBOX0: usize = 0xa560;
 pub(crate) const FORCEWAKE_ACK_MEDIA_VEBOX0: usize = 0xd70;
 pub(crate) const RC_CONTROL: usize = 0xa090;
+/// Time spent in render C6, in units of 1.28 us.
+pub(crate) const C6_RESIDENCY: usize = 0x138108;
 /// Which blocks may have their power gated when idle.
 pub(crate) const PG_ENABLE: usize = 0xa210;
 /// Frequency: software request, control, and the capability register.

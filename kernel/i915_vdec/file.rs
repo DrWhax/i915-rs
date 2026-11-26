@@ -69,6 +69,8 @@ const MAX_EXTENSIONS: usize = 16;
 const PARAM_SELF_CHECK: i32 = 0x7664_0001;
 /// Another: the frequency the GPU is running at, in MHz.
 const PARAM_FREQUENCY: i32 = 0x7664_0002;
+/// And: milliseconds the GPU has spent powered down since its last reset.
+const PARAM_C6_RESIDENCY: i32 = 0x7664_0003;
 
 /// A context: which engines its batches may name, and the state it has
 /// accumulated on each engine it has used.
@@ -226,6 +228,7 @@ impl File {
             // (58 is the state of protected content, which has no name in every header.)
             uapi::I915_PARAM_PERF_REVISION | uapi::I915_PARAM_HAS_CONTEXT_FREQ_HINT | 58 => return Err(ENODEV),
             _ if req.param == PARAM_FREQUENCY => reg.engine.lock().frequency()? as i32,
+            _ if req.param == PARAM_C6_RESIDENCY => reg.engine.lock().c6_residency()? as i32,
             _ => return Err(unknown(reg, "parameter", req.param as u64)),
         };
         user(req.value as u64, 4).writer().write(&value)?;

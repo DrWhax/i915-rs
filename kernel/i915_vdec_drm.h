@@ -26,6 +26,9 @@ extern "C" {
 /* The frequency the GPU is running at, in MHz. */
 #define I915_VDEC_PARAM_FREQUENCY	0x76640002
 
+/* Milliseconds the GPU has spent powered down (render C6) since its last reset. */
+#define I915_VDEC_PARAM_C6_RESIDENCY	0x76640003
+
 /* Argument of the ioctl numbers that are not available. */
 struct drm_i915_vdec_unused {
 	__u64 pad;

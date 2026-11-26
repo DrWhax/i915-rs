@@ -228,6 +228,11 @@ impl<'bound> Engine<'bound> {
 
     /// Polls `reg` until `(value & mask) == want`.
     fn wait_reg(&self, reg: usize, mask: u32, want: u32, limit: Delta) -> Result {
+        // The hardware usually answers within microseconds, far sooner than
+        // a sleep returns: look without sleeping first.
+        if read_poll_timeout_atomic(|| self.rd(reg), |v| v & mask == want, Delta::from_micros(1), 30).is_ok() {
+            return Ok(());
+        }
         read_poll_timeout(|| self.rd(reg), |v| v & mask == want, Delta::from_micros(10), limit)?;
         Ok(())
     }
@@ -659,6 +664,13 @@ impl<'bound> Engine<'bound> {
         }
         // The status register counts in units of 50/3 MHz from bit 23.
         self.awake(Some(Which::Render), |engine| Ok((engine.rd(RPSTAT)? >> 23) * 50 / 3))
+    }
+
+    /// Milliseconds the GT has spent powered down (in render C6) since it
+    /// was last reset. Read without waking it.
+    pub(crate) fn c6_residency(&self) -> Result<u32> {
+        // The counter ticks every 1.28 us.
+        Ok((self.rd(C6_RESIDENCY)? as u64 * 128 / 100_000) as u32)
     }
 
     /// The GPU's subslices and the execution units in each, as bit masks.
