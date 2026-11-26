@@ -101,79 +101,89 @@ fn run() -> Res<()> {
         Ok(frames)
     };
 
-    let mut buf = Vec::new();
-    fill(&mut input, &mut buf, 4)?;
-    let format = i915_vdec::sniff(&buf);
-    if format == Format::H264 {
-        loop {
-            for f in write(h264.push(&buf)?)? {
-                h264.recycle(f);
-            }
-            while h264.has_backlog() {
-                for f in write(h264.push(&[])?)? {
+    // (In a closure so that, if the stream cannot be decoded to its end, the
+    // pictures decoded up to there are still written.)
+    let decoded = (|| -> Res<()> {
+        let mut buf = Vec::new();
+        fill(&mut input, &mut buf, 4)?;
+        let format = i915_vdec::sniff(&buf);
+        if format == Format::H264 {
+            loop {
+                for f in write(h264.push(&buf)?)? {
                     h264.recycle(f);
                 }
-            }
-            buf.clear();
-            if !fill(&mut input, &mut buf, 1)? {
-                break;
-            }
-        }
-        for f in write(h264.flush()?)? {
-            h264.recycle(f);
-        }
-    } else if format == Format::Av1Ivf {
-        // AV1 in IVF: a file header, then frames with 12-byte headers.
-        if !fill(&mut input, &mut buf, 8)? {
-            return Err("truncated IVF header".into());
-        }
-        let header = u16::from_le_bytes([buf[6], buf[7]]) as usize;
-        if !fill(&mut input, &mut buf, header)? {
-            return Err("truncated IVF header".into());
-        }
-        buf.drain(..header);
-        while fill(&mut input, &mut buf, 12)? {
-            let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-            if len > 256 << 20 {
-                return Err("IVF frame too large".into());
-            }
-            if !fill(&mut input, &mut buf, 12 + len)? {
-                return Err("truncated IVF frame".into());
-            }
-            for f in write(av1dec.push(&buf[12..12 + len])?)? {
-                av1dec.recycle(f);
-            }
-            while av1dec.has_backlog() {
-                for f in write(av1dec.push(&[])?)? {
-                    av1dec.recycle(f);
+                while h264.has_backlog() {
+                    for f in write(h264.push(&[])?)? {
+                        h264.recycle(f);
+                    }
+                }
+                buf.clear();
+                if !fill(&mut input, &mut buf, 1)? {
+                    break;
                 }
             }
-            buf.drain(..12 + len);
-        }
-    } else {
-        // AV1 as bare OBUs.
-        loop {
-            let whole = av1::complete_prefix(&buf);
-            for f in write(av1dec.push(&buf[..whole])?)? {
-                av1dec.recycle(f);
+            for f in write(h264.flush()?)? {
+                h264.recycle(f);
             }
-            while av1dec.has_backlog() {
-                for f in write(av1dec.push(&[])?)? {
+        } else if format == Format::Av1Ivf {
+            // AV1 in IVF: a file header, then frames with 12-byte headers.
+            if !fill(&mut input, &mut buf, 8)? {
+                return Err("truncated IVF header".into());
+            }
+            let header = u16::from_le_bytes([buf[6], buf[7]]) as usize;
+            if !fill(&mut input, &mut buf, header)? {
+                return Err("truncated IVF header".into());
+            }
+            buf.drain(..header);
+            while fill(&mut input, &mut buf, 12)? {
+                let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                if len > 256 << 20 {
+                    return Err("IVF frame too large".into());
+                }
+                if !fill(&mut input, &mut buf, 12 + len)? {
+                    return Err("truncated IVF frame".into());
+                }
+                for f in write(av1dec.push(&buf[12..12 + len])?)? {
                     av1dec.recycle(f);
                 }
+                while av1dec.has_backlog() {
+                    for f in write(av1dec.push(&[])?)? {
+                        av1dec.recycle(f);
+                    }
+                }
+                buf.drain(..12 + len);
             }
-            buf.drain(..whole);
-            if buf.len() > 256 << 20 {
-                return Err("OBU too large".into());
+        } else {
+            // AV1 as bare OBUs.
+            loop {
+                let whole = av1::complete_prefix(&buf);
+                for f in write(av1dec.push(&buf[..whole])?)? {
+                    av1dec.recycle(f);
+                }
+                while av1dec.has_backlog() {
+                    for f in write(av1dec.push(&[])?)? {
+                        av1dec.recycle(f);
+                    }
+                }
+                buf.drain(..whole);
+                if buf.len() > 256 << 20 {
+                    return Err("OBU too large".into());
+                }
+                let before = buf.len();
+                if !fill(&mut input, &mut buf, before + 1)? {
+                    break;
+                }
             }
-            let before = buf.len();
-            if !fill(&mut input, &mut buf, before + 1)? {
-                break;
+            if !buf.is_empty() {
+                return Err("truncated OBU".into());
             }
         }
-        if !buf.is_empty() {
-            return Err("truncated OBU".into());
-        }
+        Ok(())
+    })();
+    if let Err(e) = decoded {
+        write(h264.salvage())?;
+        write(av1dec.salvage())?;
+        return Err(e);
     }
     for f in write(av1dec.flush()?)? {
         av1dec.recycle(f);

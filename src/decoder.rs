@@ -214,6 +214,14 @@ impl Decoder {
         self.pipelined = on;
     }
 
+    /// After an error from [`Decoder::push`] or [`Decoder::flush`]: the
+    /// pictures that were decoded and were only waiting to be read back or
+    /// collected. (Decoding can go on afterwards as well.)
+    pub fn salvage(&mut self) -> Vec<Frame> {
+        let _ = self.drain();
+        std::mem::take(&mut self.ready)
+    }
+
     /// Takes back a frame the caller is done with, to reuse its memory for
     /// a later one. Optional, and worth it: frames are large.
     pub fn recycle(&mut self, frame: Frame) {

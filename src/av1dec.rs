@@ -599,6 +599,15 @@ impl Av1Decoder {
         Ok(std::mem::take(&mut self.output))
     }
 
+    /// After an error from [`Av1Decoder::push`]: the pictures that were
+    /// decoded and were only waiting to be read back or collected.
+    pub fn salvage(&mut self) -> Vec<Frame> {
+        if let Some((previous, grain)) = self.deferred.take() {
+            let _ = self.read_back(&previous, grain.as_ref());
+        }
+        std::mem::take(&mut self.output)
+    }
+
     /// Lets the GPU decode a picture while the CPU reads the one before it
     /// back, instead of doing one after the other: faster wherever reading
     /// back takes a good part of the time. Each frame then comes out one

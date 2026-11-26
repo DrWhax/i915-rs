@@ -692,7 +692,9 @@ impl File {
                 Err(e) if e == ETIME => left -= slice,
                 Err(e) => return Err(e),
             }
-            reg.engine.lock().pump();
+            // (As if the GPU had interrupted: should an interrupt ever go
+            // missing, this is what gets them going again.)
+            reg.engine.lock().interrupt();
             if !fence::busy(bo) {
                 return Ok(());
             }

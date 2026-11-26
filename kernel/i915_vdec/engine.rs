@@ -260,8 +260,7 @@ struct Lane {
     /// Words of the ring used by the jobs in flight.
     tail: usize,
     /// The context whose image the engine's context window shows: that of
-    /// the jobs in flight, or of the last ones until the engine is let go
-    /// (see `Engine::settle`).
+    /// the jobs in flight, or of the last ones (see `Engine::settle`).
     parked: Option<Arc<Mutex<ContextImage>>>,
     /// When the engine got to the oldest job in flight.
     started: Instant<Monotonic>,
@@ -518,6 +517,10 @@ impl<'bound> Engine<'bound> {
         let scratch = self.ggtt_scratch.dma_address() | 1;
         for index in 0..GGTT_ENTRIES {
             self.bar.try_write64(scratch, GGTT_PTES + index * 8)?;
+        }
+        // (Which leaves no context's image in any engine's window.)
+        for lane in 0..self.lanes.len() {
+            self.park(lane, None);
         }
 
         // Per engine: its status page, a window for context images (which
@@ -977,26 +980,18 @@ impl<'bound> Engine<'bound> {
         }
     }
 
-    /// True if the engines have nothing to do but are still awake, or still
-    /// have a context's image in their window: the state jobs leave behind
-    /// so that the next ones start quickly. See [`Engine::settle`].
+    /// True if the engines have nothing to do but are still awake. See
+    /// [`Engine::settle`].
     pub(crate) fn lingering(&self) -> bool {
-        !self.dead
-            && self.lanes.iter().all(|lane| lane.flying.is_empty())
-            && (self.woken || self.lanes.iter().any(|lane| lane.parked.is_some()))
+        !self.dead && self.woken && self.lanes.iter().all(|lane| lane.flying.is_empty())
     }
 
-    /// Lets engines without jobs sleep, their context windows empty.
+    /// Lets engines without jobs sleep. The image of the context that ran
+    /// last stays in each engine's window (the lane keeps it alive): the
+    /// next job is most often of the same context, and showing an image
+    /// costs a write for each of its pages and a flush, which a client
+    /// that submits a frame at a time would pay twice for every job.
     pub(crate) fn settle(&mut self) {
-        for lane in 0..self.lanes.len() {
-            if self.lanes[lane].flying.is_empty() && self.lanes[lane].parked.is_some() {
-                if !self.dead {
-                    // The image belongs to its context alone again.
-                    let _ = self.map_context(LAYOUTS_WHICH[lane], None);
-                }
-                self.park(lane, None);
-            }
-        }
         self.rest();
     }
 
@@ -1124,7 +1119,11 @@ impl<'bound> Engine<'bound> {
         for mask in [RCS0_INTR_MASK, VCS0_INTR_MASK, VECS0_INTR_MASK] {
             self.wr(mask, !(EVENTS << 16))?;
         }
-        self.wr(GFX_MSTR_IRQ, 1 << 31)
+        // Whatever was raised before now (by a driver bound before this
+        // one, or before a reset) goes unanswered, and the GPU signals only
+        // when something is newly raised: clear it, or no interrupt ever
+        // comes. This also switches interrupts on.
+        self.acknowledge().map(|_| ())
     }
 
     /// The GPU interrupted: acknowledge, and move the work along.
