@@ -143,3 +143,10 @@ pub(crate) const WATCHDOG: u32 = 1 << 6;
 /// Ticks per second of the watchdog counters: an eighth of the engines'
 /// 19.2 MHz timestamp clock (measured: 7.2 million ticks in three seconds).
 pub(crate) const WATCHDOG_HZ: u32 = 2_400_000;
+
+/// Each engine's error registers: what has gone wrong (write ones to clear)
+/// and which errors are masked. Bit 0 is an invalid instruction, on which
+/// the engine stops; the engine then raises `COMMAND_ERROR`.
+pub(crate) const RING_EIR: usize = 0xb0;
+pub(crate) const RING_EMR: usize = 0xb4;
+pub(crate) const COMMAND_ERROR: u32 = 1 << 3;

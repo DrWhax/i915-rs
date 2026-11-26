@@ -126,11 +126,16 @@ impl drm::file::DriverFile for File {
 #[pinned_drop]
 impl PinnedDrop for File {
     fn drop(self: Pin<&mut Self>) {
-        // No batch of this client is running: a running one holds the file
-        // open. So its buffers and page tables can go, unless a GPU is out
-        // of control, in which case nothing it might reach is ever freed.
+        let mut state = self.state.lock();
+        // Jobs of this client may still be queued or running; they keep the
+        // address space, their buffers and their context alive. Those that
+        // have not started need not run any more.
+        if let Some(vm) = &state.vm {
+            vm.lock().abandon();
+        }
+        // The rest goes with the file, unless a GPU is out of control, in
+        // which case nothing it might reach is ever freed.
         if wedged() {
-            let mut state = self.state.lock();
             if let Some(vm) = state.vm.take() {
                 core::mem::forget(vm);
             }
@@ -346,8 +351,10 @@ impl File {
             return Err(ENOSPC);
         }
         let id = state.next_context;
-        state.contexts.try_create_and_insert(id, Context::new(), GFP_KERNEL)?;
-        state.next_context = state.next_context.checked_add(1).ok_or(ENOSPC)?;
+        // (Ids are never reused: a client that has used them all up gets no more.)
+        let next = id.checked_add(1).ok_or(ENOSPC)?;
+        state.contexts.try_create_and_insert(id, Context::new(), GFP_KERNEL_ACCOUNT)?;
+        state.next_context = next;
         state.count += 1;
         Ok(id)
     }
@@ -387,7 +394,7 @@ impl File {
         for &(param, value, size) in params.iter() {
             if let Err(e) = Self::set_param(reg, &mut state, id, param, value, size) {
                 state.contexts.remove(&id);
-                state.count -= 1;
+                state.count = state.count.saturating_sub(1);
                 return Err(e);
             }
         }
@@ -406,8 +413,12 @@ impl File {
         }
         let this = file.inner();
         let mut state = this.state.lock();
-        state.contexts.remove(&req.ctx_id).ok_or(ENOENT)?;
-        state.count -= 1;
+        let context = state.contexts.remove(&req.ctx_id).ok_or(ENOENT)?;
+        state.count = state.count.saturating_sub(1);
+        if wedged() {
+            // A GPU out of control may still be using its state images.
+            core::mem::forget(context);
+        }
         Ok(0)
     }
 
@@ -575,24 +586,35 @@ impl File {
 
         // A client that submits faster than the GPU works waits here, so
         // that what it has pending (and the memory that pins) stays bounded.
+        // (Not for long in one go: the caller is told to try again, which
+        // also lets a signal through.)
         let mut waited = 0;
-        while vm.lock().pending() >= MAX_PENDING {
+        loop {
+            {
+                let vm = vm.lock();
+                if vm.banned() {
+                    return Err(EIO);
+                }
+                if vm.pending() < MAX_PENDING {
+                    break;
+                }
+            }
             reg.engine.lock().pump();
             waited += 1;
-            if waited > 10_000 {
-                return Err(EBUSY);
+            if waited > 200 {
+                return Err(EAGAIN);
             }
             fsleep(Delta::from_millis(1));
         }
 
         // Place the buffers. A job of this client may be running: it sees
         // new buffers appear, which it has no reason to look at.
-        let mut kept = KVec::with_capacity(count, GFP_KERNEL)?;
+        let mut kept = KVec::with_capacity(count, GFP_KERNEL_ACCOUNT)?;
         {
             let mut vm = vm.lock();
             for (bo, address, _) in objects.iter() {
                 vm.bind(reg.pdev.as_ref(), bo, *address, bo.size())?;
-                kept.push(bo.clone(), GFP_KERNEL)?;
+                kept.push(bo.clone(), GFP_KERNEL_ACCOUNT)?;
             }
         }
 
@@ -612,13 +634,12 @@ impl File {
             }
             Ok(())
         })();
-        if let Err(e) = announced {
-            fence.signal(Some(e));
-            return Err(e);
-        }
+        // If that failed half-way, some already wait for the fence. It must
+        // not signal before the fences of earlier jobs do, so the job goes
+        // into the queue all the same, to fail when its turn comes.
         vm.lock().job_submitted();
-        engine.submit(Job { image, vm, batch: batch_address, objects: kept, fence });
-        Ok(0)
+        engine.submit(Job { image, vm, batch: batch_address, objects: kept, fence, error: announced.err() });
+        announced.map(|()| 0)
     }
 
     /// Waits until no job uses `bo`, for at most `millis` (forever if

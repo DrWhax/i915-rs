@@ -42,6 +42,8 @@ pub(crate) const MAX_BOUND: usize = 1 << 16;
 /// own). Without a limit, buffers scattered over the address space would
 /// make the driver allocate tables without end.
 const MAX_TABLES: usize = 1 << 16;
+/// Hung batches after which a client is banned.
+const MAX_HANGS: u32 = 3;
 
 /// Set when a GPU could not be reset and may still be running: from then on
 /// no memory it could reach is ever released (see [`wedged`]).
@@ -50,6 +52,11 @@ static WEDGED: AtomicFlag = AtomicFlag::new(false);
 /// Records that a GPU may be running out of control.
 pub(crate) fn set_wedged() {
     WEDGED.store(true, Relaxed);
+}
+
+/// Records that the GPU is under control again (it was reset successfully).
+pub(crate) fn clear_wedged() {
+    WEDGED.store(false, Relaxed);
 }
 
 /// True once a GPU could not be reset. Buffers and page tables are then
@@ -75,7 +82,7 @@ impl Table {
         let mut children = KVec::new();
         if !leaf {
             for _ in 0..ENTRIES {
-                children.push(None, GFP_KERNEL)?;
+                children.push(None, GFP_KERNEL_ACCOUNT)?;
             }
         }
         Ok(Self { entries, children })
@@ -113,6 +120,10 @@ pub(crate) struct Vm {
     /// Buffers the client closed while jobs were pending, each with the
     /// number of jobs accepted by then: it is unbound once those are done.
     closing: KVec<(usize, u64)>,
+    /// How many of the client's batches had to be stopped by a reset.
+    hangs: u32,
+    /// Set when the client has closed the device.
+    abandoned: bool,
 }
 
 fn key(bo: &Bo) -> usize {
@@ -131,7 +142,7 @@ impl Vm {
             io_write!(scratch[3], [try: i], scratch[2].dma_address() | PTE_PRESENT_RW);
         }
         let root = Table::new(dev, scratch[3].dma_address() | PTE_PRESENT_RW, false)?;
-        Ok(Self { root, scratch, bound: RBTree::new(), count: 0, tables: 0, retired: KVec::new(), submitted: 0, completed: 0, closing: KVec::new() })
+        Ok(Self { root, scratch, bound: RBTree::new(), count: 0, tables: 0, retired: KVec::new(), submitted: 0, completed: 0, closing: KVec::new(), hangs: 0, abandoned: false })
     }
 
     /// The entry every slot of a table at `level` starts out with
@@ -189,12 +200,17 @@ impl Vm {
         if address % PAGE as u64 != 0 || pages == 0 || end > VA_SIZE {
             return Err(EINVAL);
         }
+        // The client uses the buffer (again, perhaps through another
+        // handle): a pending close no longer applies.
+        self.closing.retain(|(closing, _)| *closing != key(bo));
         match self.bound.get(&key(bo)).map(|b| b.at) {
             Some(Some(at)) if at == (address, pages) => return Ok(()),
             Some(Some((old, old_pages))) => self.clear(old, old_pages),
             Some(None) => {}
             None => {
-                if self.count >= MAX_BOUND {
+                // Buffers given up but not yet released count as well: they
+                // are still pinned.
+                if self.count + self.retired.len() >= MAX_BOUND {
                     return Err(ENOSPC);
                 }
                 // Room to retire every buffer later without allocating.
@@ -207,9 +223,6 @@ impl Vm {
         if let Some(binding) = self.bound.get_mut(&key(bo)) {
             binding.at = None;
         }
-        // The client uses the buffer again (through another handle): a
-        // pending close no longer applies.
-        self.closing.retain(|(closing, _)| *closing != key(bo));
         let mapped = (|| -> Result {
             let mut at = address;
             for entry in bo.sg_table(dev)?.iter() {
@@ -274,6 +287,26 @@ impl Vm {
                 i += 1;
             }
         }
+    }
+
+    /// One of the client's batches had to be stopped by a reset.
+    pub(crate) fn note_hang(&mut self) {
+        self.hangs = self.hangs.saturating_add(1);
+    }
+
+    /// True once the client's batches have hung so often that it gets to
+    /// run no more: each hang holds up every other client for seconds.
+    pub(crate) fn banned(&self) -> bool {
+        self.hangs >= MAX_HANGS
+    }
+
+    /// The client closed the device: what it still has pending need not run.
+    pub(crate) fn abandon(&mut self) {
+        self.abandoned = true;
+    }
+
+    pub(crate) fn abandoned(&self) -> bool {
+        self.abandoned
     }
 
     /// Jobs accepted and not yet done.

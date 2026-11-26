@@ -367,42 +367,51 @@ fn other_engines_run_batches() {
     }
 }
 
-/// A render context keeps its state from one batch to the next, whatever
-/// other contexts do in between: Mesa's Vulkan driver sets much of its
-/// state once per context. A general-purpose register stands for that state.
+/// A context keeps its state from one batch to the next, whatever other
+/// contexts do in between, and a new context does not start with what
+/// another left behind: Mesa's Vulkan driver sets much of its state once per
+/// context, and clients are not to see each other's. A general-purpose
+/// register of each engine stands for that state.
 #[test]
-fn render_contexts_keep_their_state() {
+fn contexts_keep_their_state_to_themselves() {
     const MI_LOAD_REGISTER_IMM: u32 = 0x22 << 23 | 1;
     const MI_STORE_REGISTER_MEM: u32 = 0x24 << 23 | 2;
-    /// The render engine's first general-purpose register.
-    const GPR0: u32 = 0x2600;
     let dev = device();
     if dev.is_native() {
         return; // the userspace driver runs the video engine only
     }
-    let ours = dev.create_context().unwrap();
-    let theirs = dev.create_context().unwrap();
-    let batch = dev.create_bo(4096).unwrap();
-    let target = dev.create_bo(4096).unwrap();
-    let load = |ctx: &i915_vdec::drm::Context, value: u32| {
-        let cmds = [MI_LOAD_REGISTER_IMM, GPR0, value, MI_NOOP, MI_BATCH_BUFFER_END, MI_NOOP];
-        batch.map().unwrap().write(0, &words(&cmds)).unwrap();
-        ctx.exec(Engine::Render, &batch, 24, &[]).unwrap();
-        assert!(batch.wait(5 * SECOND).unwrap());
-    };
-    let store = |ctx: &i915_vdec::drm::Context, offset: u64| {
-        let at = target.addr(offset).unwrap();
-        let cmds = [MI_STORE_REGISTER_MEM, GPR0, at as u32, (at >> 32) as u32, MI_BATCH_BUFFER_END, MI_NOOP];
-        batch.map().unwrap().write(0, &words(&cmds)).unwrap();
-        ctx.exec(Engine::Render, &batch, 24, &[Access::Write(&target)]).unwrap();
-        assert!(batch.wait(5 * SECOND).unwrap());
-        let mut out = [0u8; 4];
-        target.map().unwrap().read(offset as usize, &mut out).unwrap();
-        u32::from_le_bytes(out)
-    };
-    load(&ours, 0x1357_9bdf);
-    load(&theirs, 0x0246_8ace);
-    assert_eq!(store(&ours, 0), 0x1357_9bdf, "the first context lost its state");
-    assert_eq!(store(&theirs, 64), 0x0246_8ace, "the second context lost its state");
-    assert_eq!(store(&ours, 128), 0x1357_9bdf, "the first context lost its state later");
+    // Each engine's first general-purpose register.
+    for (engine, gpr0) in [(Engine::Render, 0x2600u32), (Engine::Video, 0x1c_0600), (Engine::Enhance, 0x1c_8600)] {
+        let ours = dev.create_context().unwrap();
+        let theirs = dev.create_context().unwrap();
+        let batch = dev.create_bo(4096).unwrap();
+        let target = dev.create_bo(4096).unwrap();
+        let load = |ctx: &i915_vdec::drm::Context, value: u32| {
+            let cmds = [MI_LOAD_REGISTER_IMM, gpr0, value, MI_NOOP, MI_BATCH_BUFFER_END, MI_NOOP];
+            batch.map().unwrap().write(0, &words(&cmds)).unwrap();
+            ctx.exec(engine, &batch, 24, &[]).unwrap();
+            assert!(batch.wait(5 * SECOND).unwrap());
+        };
+        let store = |ctx: &i915_vdec::drm::Context, offset: u64| {
+            let at = target.addr(offset).unwrap();
+            let cmds = [MI_STORE_REGISTER_MEM, gpr0, at as u32, (at >> 32) as u32, MI_BATCH_BUFFER_END, MI_NOOP];
+            batch.map().unwrap().write(0, &words(&cmds)).unwrap();
+            ctx.exec(engine, &batch, 24, &[Access::Write(&target)]).unwrap();
+            assert!(batch.wait(5 * SECOND).unwrap());
+            let mut out = [0u8; 4];
+            target.map().unwrap().read(offset as usize, &mut out).unwrap();
+            u32::from_le_bytes(out)
+        };
+        load(&ours, 0x1357_9bdf);
+        load(&theirs, 0x0246_8ace);
+        assert_eq!(store(&ours, 0), 0x1357_9bdf, "{engine:?}: the first context lost its state");
+        assert_eq!(store(&theirs, 64), 0x0246_8ace, "{engine:?}: the second context lost its state");
+        assert_eq!(store(&ours, 128), 0x1357_9bdf, "{engine:?}: the first context lost its state later");
+        if !dev.is_i915() {
+            // i915 does not promise this for the media engines.
+            let fresh = dev.create_context().unwrap();
+            let seen = store(&fresh, 192);
+            assert!(seen != 0x1357_9bdf && seen != 0x0246_8ace, "{engine:?}: a new context sees another's state ({seen:#x})");
+        }
+    }
 }

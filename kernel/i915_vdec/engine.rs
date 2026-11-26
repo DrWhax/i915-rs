@@ -203,6 +203,9 @@ pub(crate) struct Job {
     pub(crate) objects: KVec<ARef<Bo>>,
     /// Signalled when the job is done.
     pub(crate) fence: Fence,
+    /// Set if the job is not to run: it then fails with this error when
+    /// its turn comes, so that fences still signal in order.
+    pub(crate) error: Option<Error>,
 }
 
 /// The job the GPU is working on.
@@ -239,8 +242,8 @@ pub(crate) struct Engine<'bound> {
     interrupts: bool,
     /// Whether the power wells are being held awake.
     woken: bool,
-    /// The state new render contexts start from.
-    default_render: Option<ContextImage>,
+    /// The state new contexts start from, per engine.
+    defaults: [Option<ContextImage>; 3],
     /// Which subslices the GPU has, and which execution units in each.
     subslices: u8,
     units: u16,
@@ -263,9 +266,12 @@ impl<'bound> Engine<'bound> {
             })
         };
         let mut engine =
-            Self { pdev, bar, rings: [ring(0)?, ring(1)?, ring(2)?], ggtt_scratch: words(1)?, hangs: 0, dead: false, default_render: None, queue: KVec::new(), running: None, fence_context: Fence::new_context(), fence_seqno: 0, interrupts: false, woken: false, subslices: 0, units: 0 };
+            Self { pdev, bar, rings: [ring(0)?, ring(1)?, ring(2)?], ggtt_scratch: words(1)?, hangs: 0, dead: false, defaults: [None, None, None], queue: KVec::new(), running: None, fence_context: Fence::new_context(), fence_seqno: 0, interrupts: false, woken: false, subslices: 0, units: 0 };
         engine.start()?;
         engine.rest();
+        // The GPU has just been reset and answers: whatever an earlier
+        // binding gave up on, nothing is running out of control now.
+        crate::vm::clear_wedged();
         Ok(engine)
     }
 
@@ -437,7 +443,9 @@ impl<'bound> Engine<'bound> {
         self.start_engine(Which::Video)?;
         self.start_engine(Which::Enhance)?;
         self.start_engine(Which::Render)?;
-        self.record_default_state()?;
+        for which in [Which::Video, Which::Enhance, Which::Render] {
+            self.record_default_state(which)?;
+        }
         if self.interrupts {
             self.program_interrupts()?;
         }
@@ -515,7 +523,9 @@ impl<'bound> Engine<'bound> {
             self.wait_reg(GDRST, layout.reset_domain, 0, Delta::from_millis(100))?;
             self.wr(layout.base + RING_RESET_CTL, masked_disable(1))?;
             self.forcewake(None)?;
-            self.start_engine(which)
+            self.start_engine(which)?;
+            // The reset took the engine's interrupt settings with it.
+            if self.interrupts { self.program_interrupts() } else { Ok(()) }
         })();
         match engine_reset {
             Ok(()) => Ok(()),
@@ -604,6 +614,7 @@ impl<'bound> Engine<'bound> {
 
     /// Starts `job` on its engine. No job is running.
     fn begin(&mut self, job: Job) {
+        let which = job.image.lock().which;
         let started = (|| -> Result<(Which, u32)> {
             if self.dead {
                 return Err(ENODEV);
@@ -617,16 +628,28 @@ impl<'bound> Engine<'bound> {
                     self.flush_translations(None)?;
                     vm.reap();
                 }
+                if let Some(error) = job.error {
+                    return Err(error);
+                }
+                // A client whose batches keep hanging has had its share of
+                // everyone's time.
+                if vm.banned() {
+                    return Err(EIO);
+                }
+                // Nobody is left to care about the work of a client that
+                // has closed the device.
+                if vm.abandoned() {
+                    return Err(ECANCELED);
+                }
                 vm.pml4()
             };
             let mut image = job.image.lock();
-            let which = image.which;
             self.forcewake(Some(which))?;
-            // A render context without state of its own starts from the
-            // state recorded when the engine was brought up, not from
-            // whatever the context before it left in the engine: clients
-            // assume a clean start, and are not to see each other's state.
-            if let (Which::Render, true, Some(default)) = (which, image.fresh, &self.default_render) {
+            // A context without state of its own starts from the state
+            // recorded when the engine was brought up, not from whatever
+            // the context before it left in the engine: clients assume a
+            // clean start, and are not to see each other's state.
+            if let (true, Some(default)) = (image.fresh, &self.defaults[which as usize]) {
                 for i in 0..default.memory.len() {
                     let word = io_read!(default.memory, [try: i]);
                     io_write!(image.memory, [try: i], word);
@@ -643,6 +666,11 @@ impl<'bound> Engine<'bound> {
                 self.rest();
             }
             Err(e) => {
+                // The job's context image may be freed now: the engine must
+                // not be left looking at it.
+                if !self.dead && self.woken {
+                    let _ = self.map_context(which, None);
+                }
                 self.rest();
                 self.fail(job, e);
             }
@@ -674,6 +702,9 @@ impl<'bound> Engine<'bound> {
             if error.is_some() {
                 image.hung += 1;
             }
+        }
+        if error.is_some() {
+            running.job.vm.lock().note_hang();
         }
         if !self.dead {
             // The image belongs to its context again, which may free it.
@@ -714,7 +745,7 @@ impl<'bound> Engine<'bound> {
         if let Some(running) = self.running.take() {
             self.fail(running.job, error);
         }
-        while let Some(job) = self.queue.pop() {
+        while let Ok(job) = self.queue.remove(0) {
             self.fail(job, error);
         }
     }
@@ -728,11 +759,14 @@ impl<'bound> Engine<'bound> {
 
     fn program_interrupts(&self) -> Result {
         for layout in &LAYOUTS {
-            self.wr(layout.base + RING_IMR, !(CONTEXT_SWITCH | WATCHDOG))?;
+            self.wr(layout.base + RING_IMR, !(CONTEXT_SWITCH | WATCHDOG | COMMAND_ERROR))?;
+            // Report invalid instructions (and nothing else) as errors.
+            self.wr(layout.base + RING_EIR, !0)?;
+            self.wr(layout.base + RING_EMR, !1)?;
         }
         // One enable and one mask register per pair of engine classes; the
         // first engine of each pair has the upper half.
-        const EVENTS: u32 = CONTEXT_SWITCH | WATCHDOG;
+        const EVENTS: u32 = CONTEXT_SWITCH | WATCHDOG | COMMAND_ERROR;
         self.wr(RENDER_COPY_INTR_ENABLE, EVENTS << 16)?;
         self.wr(VCS_VECS_INTR_ENABLE, EVENTS << 16 | EVENTS)?;
         for mask in [RCS0_INTR_MASK, VCS0_INTR_MASK, VECS0_INTR_MASK] {
@@ -746,18 +780,27 @@ impl<'bound> Engine<'bound> {
         if self.dead {
             return;
         }
-        // A watchdog went off: the running batch has had its time. (Its
-        // engine is the only one with a watchdog running.)
-        if self.acknowledge().unwrap_or(false) && self.running.is_some() {
-            self.hang();
-        }
+        let raised = self.acknowledge().unwrap_or(0);
+        // Complete what is done before looking at the rest: a watchdog may
+        // have gone off for a job that then finished, and must not be held
+        // against the job after it.
         self.pump();
+        let Some(running) = &self.running else { return };
+        let overdue = running.started.elapsed().as_nanos() >= BATCH_TIMEOUT.as_nanos() / 10 * 9;
+        // An engine that met an invalid instruction has stopped for good
+        // (and with it its watchdog): there is nothing to wait for.
+        let stopped = raised & COMMAND_ERROR != 0
+            && self.rd(LAYOUTS[running.which as usize].base + RING_EIR).is_ok_and(|errors| errors & 1 != 0);
+        if (raised & WATCHDOG != 0 && overdue) || stopped {
+            self.hang();
+            self.pump();
+        }
     }
 
-    /// Clears what the GPU has raised so that it can interrupt again. True
-    /// if a watchdog was among it.
-    fn acknowledge(&self) -> Result<bool> {
-        let mut watchdog = false;
+    /// Clears what the GPU has raised so that it can interrupt again, and
+    /// returns the events its engines reported (of all engines together).
+    fn acknowledge(&self) -> Result<u32> {
+        let mut raised = 0;
         self.wr(GFX_MSTR_IRQ, 0)?;
         for group in 0..2 {
             let pending = self.rd(GT_INTR_DW + 4 * group)?;
@@ -771,7 +814,7 @@ impl<'bound> Engine<'bound> {
                     100,
                 );
                 if let Ok(identity) = identity {
-                    watchdog |= identity & WATCHDOG != 0;
+                    raised |= identity & 0xffff;
                     self.wr(INTR_IDENTITY_REG + 4 * group, identity)?;
                 }
             }
@@ -780,19 +823,23 @@ impl<'bound> Engine<'bound> {
             }
         }
         self.wr(GFX_MSTR_IRQ, 1 << 31)?;
-        Ok(watchdog)
+        Ok(raised)
     }
 
-    /// Records the state new render contexts start from: that of a context
-    /// which ran nothing, on an engine fresh out of reset.
-    fn record_default_state(&mut self) -> Result {
-        self.default_render = None;
-        let mut image = ContextImage::new(self.pdev.as_ref(), Which::Render)?;
+    /// Records the state new contexts of an engine start from: that of a
+    /// context which ran nothing, on an engine fresh out of reset.
+    fn record_default_state(&mut self, which: Which) -> Result {
+        self.defaults[which as usize] = None;
+        let mut image = ContextImage::new(self.pdev.as_ref(), which)?;
         // No batch, so nothing is looked up in the address space: a page of
         // absent entries serves as its top-level table.
         let nothing = self.ggtt_scratch.dma_address();
-        self.run(&mut image, nothing, None, Delta::from_millis(500))?;
-        self.default_render = Some(image);
+        if let Err(e) = self.run(&mut image, nothing, None, Delta::from_millis(500)) {
+            // The engine may still be writing to the image: it is never freed.
+            core::mem::forget(image);
+            return Err(e);
+        }
+        self.defaults[which as usize] = Some(image);
         Ok(())
     }
 
