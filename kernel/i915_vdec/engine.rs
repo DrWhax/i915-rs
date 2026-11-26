@@ -186,6 +186,8 @@ pub(crate) struct Engine<'bound> {
     /// Set when the GPU could not be brought back after a hang, or the
     /// driver is being unbound. Nothing runs after that.
     dead: bool,
+    /// Whether the power wells are being held awake.
+    woken: bool,
     /// The state new render contexts start from.
     default_render: Option<ContextImage>,
     /// Which subslices the GPU has, and which execution units in each.
@@ -210,8 +212,9 @@ impl<'bound> Engine<'bound> {
             })
         };
         let mut engine =
-            Self { pdev, bar, rings: [ring(0)?, ring(1)?, ring(2)?], ggtt_scratch: words(1)?, hangs: 0, dead: false, default_render: None, subslices: 0, units: 0 };
+            Self { pdev, bar, rings: [ring(0)?, ring(1)?, ring(2)?], ggtt_scratch: words(1)?, hangs: 0, dead: false, default_render: None, woken: false, subslices: 0, units: 0 };
         engine.start()?;
+        engine.rest();
         Ok(engine)
     }
 
@@ -229,32 +232,96 @@ impl<'bound> Engine<'bound> {
         Ok(())
     }
 
-    fn forcewake(&self) -> Result {
-        self.wr(FORCEWAKE_GT, masked_enable(1))?;
-        self.wait_reg(FORCEWAKE_ACK_GT, 1, 1, HANDSHAKE)?;
-        for layout in &LAYOUTS {
-            self.wr(layout.forcewake, masked_enable(1))?;
-            self.wait_reg(layout.forcewake_ack, 1, 1, HANDSHAKE)?;
+    /// Wakes the power wells of the GT (of one engine and what all engines
+    /// share, or of everything) and keeps them awake until [`Engine::rest`].
+    /// Registers of a well that sleeps read as zero and ignore writes, so
+    /// everything that touches an engine happens between the two.
+    fn forcewake(&mut self, only: Option<Which>) -> Result {
+        let engines = LAYOUTS.iter().enumerate().filter(|(i, _)| only.is_none_or(|which| which as usize == *i));
+        let engines = engines.map(|(_, l)| (l.forcewake, l.forcewake_ack));
+        let domains = Iterator::chain([(FORCEWAKE_GT, FORCEWAKE_ACK_GT)].into_iter(), engines);
+        for (request, ack) in domains {
+            if !self.woken {
+                // Let the release before this one settle first: its
+                // acknowledgement would be taken for the new one. (Carry on
+                // if it never does; the wait below then decides.)
+                let _ = self.wait_reg(ack, 1, 0, Delta::from_millis(2));
+            }
+            self.wr(request, masked_enable(1))?;
+            self.wait_reg(ack, 1, 1, HANDSHAKE)?;
         }
-        // No render-C6: the engines stay awake while the driver is bound.
-        self.wr(RC_CONTROL, 0)?;
-        // Ask for the highest GT frequency (the capability is in 50 MHz
-        // units, requests in thirds of that); left alone, the GT idles at
-        // its lowest. Frequency control is set the way i915 has it under
-        // load: with the hardware's own up/down stepping enabled, the GT
-        // settles below the request.
+        self.woken = true;
+        Ok(())
+    }
+
+    /// Lets the power wells sleep again when the hardware finds them idle.
+    fn rest(&mut self) {
+        for layout in &LAYOUTS {
+            let _ = self.wr(layout.forcewake, masked_disable(1));
+        }
+        let _ = self.wr(FORCEWAKE_GT, masked_disable(1));
+        self.woken = false;
+    }
+
+    /// Runs `f` with one engine awake, or all of them.
+    fn awake<T>(&mut self, only: Option<Which>, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.forcewake(only)?;
+        let result = f(self);
+        self.rest();
+        result
+    }
+
+    /// Asks for the highest GT frequency (the capability is in 50 MHz units,
+    /// requests in thirds of that); left alone, the GT idles at its lowest.
+    /// Frequency control is in the mode i915 has it in under load.
+    fn set_frequency(&self) -> Result {
         let max = self.rd(RP_STATE_CAP)? & 0xff;
         const NORMAL_MODE: u32 = 2 << 9;
         self.wr(RP_CONTROL, NORMAL_MODE)?;
         self.wr(RPNSWREQ, (max * 3) << 23)
     }
 
+    /// Lets the hardware power the GT down when it is idle (render C6) and
+    /// gate the power of the render and media blocks separately, with the
+    /// timings i915 uses. Besides saving power, this is what lets the GT
+    /// reach its highest frequency: with every block held up, the package's
+    /// peak-power limit caps it lower.
+    fn enable_power_saving(&self) -> Result {
+        self.wr(RC_CONTROL, 0)?;
+        // Wake-ups allowed per interval, for render and for media.
+        self.wr(0xa09c, 54 << 16 | 85)?;
+        self.wr(0xa0a0, 150)?;
+        // Evaluation interval and idle hysteresis, in units of 1.28 us.
+        self.wr(0xa0a8, 125_000)?;
+        self.wr(0xa0ac, 25)?;
+        for layout in &LAYOUTS {
+            self.wr(layout.base + 0x54, 10)?;
+        }
+        self.wr(0xc3e4, 0xa)?;
+        self.wr(0xa0b0, 0)?;
+        // Idle for 50 of every 125 ms before entering C6.
+        self.wr(0xa0b8, 50_000)?;
+        self.wr(0xa0c4, 60)?;
+        self.wr(0xa0c8, 60)?;
+        // Power gating of: render, media, media sampler, and the two
+        // halves of the video engine.
+        self.wr(PG_ENABLE, 0x1f)?;
+        const HARDWARE_CONTROL: u32 = 1 << 31;
+        const TIMER_MODE: u32 = 1 << 27;
+        const C6: u32 = 1 << 18;
+        self.wr(RC_CONTROL, HARDWARE_CONTROL | TIMER_MODE | C6)
+    }
+
     /// Full bring-up from whatever state the GPU is in.
     fn start(&mut self) -> Result {
-        self.forcewake()?;
+        self.forcewake(None)?;
+        self.wr(RC_CONTROL, 0)?;
+        self.wr(PG_ENABLE, 0)?;
         self.wr(GDRST, GRDOM_FULL)?;
         self.wait_reg(GDRST, GRDOM_FULL, 0, Delta::from_millis(500))?;
-        self.forcewake()?;
+        self.woken = false;
+        self.forcewake(None)?;
+        self.set_frequency()?;
 
         for (i, attribute) in PAT.into_iter().enumerate() {
             self.wr(PAT_INDEX + 4 * i, attribute)?;
@@ -308,7 +375,8 @@ impl<'bound> Engine<'bound> {
         self.start_engine(Which::Video)?;
         self.start_engine(Which::Enhance)?;
         self.start_engine(Which::Render)?;
-        self.record_default_state()
+        self.record_default_state()?;
+        self.enable_power_saving()
     }
 
     fn flush_ggtt(&self) -> Result {
@@ -381,7 +449,7 @@ impl<'bound> Engine<'bound> {
             self.wr(GDRST, layout.reset_domain)?;
             self.wait_reg(GDRST, layout.reset_domain, 0, Delta::from_millis(100))?;
             self.wr(layout.base + RING_RESET_CTL, masked_disable(1))?;
-            self.forcewake()?;
+            self.forcewake(None)?;
             self.start_engine(which)
         })();
         match engine_reset {
@@ -395,11 +463,20 @@ impl<'bound> Engine<'bound> {
     /// cached. Called with them idle, before memory they could reach is
     /// released and before every batch, so that page table changes always
     /// take effect.
-    pub(crate) fn invalidate_tlb(&self) -> Result {
+    pub(crate) fn invalidate_tlb(&mut self) -> Result {
         if self.dead {
             return Ok(());
         }
-        for layout in &LAYOUTS {
+        self.awake(None, |engine| engine.flush_translations(None))
+    }
+
+    /// Has one engine, or all, forget its cached translations. The engines
+    /// concerned must be awake.
+    fn flush_translations(&self, only: Option<Which>) -> Result {
+        for (i, layout) in LAYOUTS.iter().enumerate() {
+            if only.is_some_and(|which| which as usize != i) {
+                continue;
+            }
             self.wr(layout.tlb_invalidate, if layout.tlb_masked { masked_enable(1) } else { 1 })?;
             self.wait_reg(layout.tlb_invalidate, 1, 0, Delta::from_millis(4))?;
         }
@@ -426,6 +503,10 @@ impl<'bound> Engine<'bound> {
         if self.dead {
             return Err(ENODEV);
         }
+        self.awake(Some(image.which), |engine| engine.execute_awake(image, pml4, batch, limit))
+    }
+
+    fn execute_awake(&mut self, image: &mut ContextImage, pml4: u64, batch: u64, limit: Delta) -> Result {
         let which = image.which;
         // A render context without state of its own starts from the state
         // recorded when the engine was brought up, not from whatever the
@@ -482,7 +563,9 @@ impl<'bound> Engine<'bound> {
     /// than `limit`; the engine is then left as it is.
     fn run(&mut self, image: &mut ContextImage, pml4: u64, batch: Option<u64>, limit: Delta) -> Result {
         let which = image.which;
-        self.invalidate_tlb()?;
+        // Only this engine is known to be awake. The others invalidate
+        // their own translations before they next run.
+        self.flush_translations(Some(which))?;
         self.map_context(which, Some(image))?;
         // A render context that starts without state (the one the default
         // state is recorded from) gets the settings every render context
@@ -570,12 +653,12 @@ impl<'bound> Engine<'bound> {
     }
 
     /// The frequency the GPU is running at, in MHz.
-    pub(crate) fn frequency(&self) -> Result<u32> {
+    pub(crate) fn frequency(&mut self) -> Result<u32> {
         if self.dead {
             return Err(ENODEV);
         }
         // The status register counts in units of 50/3 MHz from bit 23.
-        Ok((self.rd(RPSTAT)? >> 23) * 50 / 3)
+        self.awake(Some(Which::Render), |engine| Ok((engine.rd(RPSTAT)? >> 23) * 50 / 3))
     }
 
     /// The GPU's subslices and the execution units in each, as bit masks.
@@ -666,21 +749,25 @@ impl<'bound> Engine<'bound> {
     }
 
     /// Reads the engine's running counter of time (for user-space queries).
-    pub(crate) fn timestamp(&self, which: Which) -> Result<u64> {
+    pub(crate) fn timestamp(&mut self, which: Which) -> Result<u64> {
         if self.dead {
             return Err(ENODEV);
         }
         let base = LAYOUTS[which as usize].base;
-        Ok(self.rd(base + 0x358)? as u64 | (self.rd(base + 0x35c)? as u64) << 32)
+        self.awake(Some(which), |engine| Ok(engine.rd(base + 0x358)? as u64 | (engine.rd(base + 0x35c)? as u64) << 32))
     }
 
     /// Verifies that the engines still use the driver's status pages and
     /// settings, and that the completion markers are the ones last asked
     /// for. `EIO` if not.
-    pub(crate) fn self_check(&self) -> Result {
+    pub(crate) fn self_check(&mut self) -> Result {
         if self.dead {
             return Err(ENODEV);
         }
+        self.awake(None, |engine| engine.check())
+    }
+
+    fn check(&self) -> Result {
         let mut intact = self.rd(PAT_INDEX + 16)? == PAT[4];
         for (layout, ring) in LAYOUTS.iter().zip(&self.rings) {
             intact &= self.rd(layout.base + RING_HWS_PGA)? == ring.ggtt
@@ -712,6 +799,9 @@ impl<'bound> Engine<'bound> {
         }
         self.dead = true;
         let stopped = (|| -> Result {
+            self.forcewake(None)?;
+            self.wr(RC_CONTROL, 0)?;
+            self.wr(PG_ENABLE, 0)?;
             self.wr(GDRST, GRDOM_FULL)?;
             self.wait_reg(GDRST, GRDOM_FULL, 0, Delta::from_millis(500))?;
             // No global GTT entry may outlive the memory behind it.
