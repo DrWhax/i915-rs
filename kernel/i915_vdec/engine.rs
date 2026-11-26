@@ -33,8 +33,10 @@ use kernel::{
             ordering::Relaxed,
             Atomic, //
         },
+        new_spinlock_irq,
         Arc,
-        Mutex, //
+        Mutex,
+        SpinLockIrq, //
     },
     time::{
         Delta,
@@ -130,7 +132,8 @@ const LAYOUTS: [Layout; 3] = [
 
 /// One engine's memory and bookkeeping.
 struct Ring {
-    hwsp: Coherent<[u32]>,
+    /// (Shared with the interrupt handler: see `Signals`.)
+    hwsp: Arc<Coherent<[u32]>>,
     ring: Coherent<[u32]>,
     /// Global GTT address of the status page. A window for the context
     /// image of the batch that is running follows it, then the ring.
@@ -239,6 +242,9 @@ pub(crate) struct Job {
     /// before this one starts: jobs that wrote what this one reads, or
     /// that use what this one writes.
     pub(crate) after: [u64; 3],
+    /// Set once the fence has been signalled (by the interrupt handler,
+    /// ahead of the rest of the job's completion).
+    pub(crate) signalled: bool,
 }
 
 /// A job the hardware has been given.
@@ -246,6 +252,8 @@ struct Flight {
     job: Job,
     /// What the engine leaves in its status page when the job is done.
     seqno: u32,
+    /// Whether the interrupt handler was told to signal the job's fence.
+    announced: bool,
 }
 
 /// The work of one engine. The engines run side by side; a job waits for
@@ -280,6 +288,73 @@ struct Lane {
     fences: u64,
     /// Number of the last job of this engine that is done.
     done: u64,
+}
+
+/// What the interrupt handler needs to tell those who wait for a job that
+/// it is done, the moment the GPU says so and without taking the engines'
+/// lock (which may be held across sleeps): per engine its status page, and
+/// the fences of the jobs in flight with the markers the engine leaves
+/// there, oldest first. Everything else that completing a job involves
+/// follows in the handler's thread (see `Engine::complete`).
+#[pin_data]
+pub(crate) struct Signals {
+    pages: [Arc<Coherent<[u32]>>; 3],
+    #[pin]
+    waiting: SpinLockIrq<[[Option<(u32, Fence)>; MAX_FLYING]; 3]>,
+}
+
+impl Signals {
+    fn new(pages: [Arc<Coherent<[u32]>>; 3]) -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                pages,
+                waiting <- new_spinlock_irq!(core::array::from_fn(|_| core::array::from_fn(|_| None))),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// A job was given to an engine, behind those it already has.
+    /// False if there was no room to note it (the fence is then signalled
+    /// with the rest of the job's completion).
+    fn expect(&self, lane: usize, seqno: u32, fence: &Fence) -> bool {
+        let fence = fence.clone();
+        let mut waiting = self.waiting.lock();
+        match waiting[lane].iter_mut().find(|place| place.is_none()) {
+            Some(place) => {
+                *place = Some((seqno, fence));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A job is no longer in flight. True if its fence was still waiting
+    /// here, false if the interrupt handler has signalled it.
+    fn forget(&self, lane: usize, seqno: u32) -> bool {
+        let mut waiting = self.waiting.lock();
+        let Some(index) = waiting[lane].iter().position(|place| place.as_ref().is_some_and(|(s, _)| *s == seqno)) else {
+            return false;
+        };
+        waiting[lane][index] = None;
+        waiting[lane][index..].rotate_left(1);
+        true
+    }
+
+    /// Signals the jobs the engines are done with. Called with interrupts off.
+    pub(crate) fn fire(&self) {
+        let mut waiting = self.waiting.lock();
+        for lane in 0..self.pages.len() {
+            let page = &*self.pages[lane];
+            let Ok(reached) = (|| -> Result<u32> { Ok(io_read!(page, [try: HWSP_SEQNO])) })() else { continue };
+            while waiting[lane][0].as_ref().is_some_and(|(seqno, _)| (reached.wrapping_sub(*seqno) as i32) >= 0) {
+                if let Some((_, fence)) = waiting[lane][0].take() {
+                    fence.signal(None);
+                }
+                waiting[lane].rotate_left(1);
+            }
+        }
+    }
 }
 
 /// Numbers jobs, across engines and bindings of the driver: buffers
@@ -320,6 +395,7 @@ pub(crate) struct Engine<'bound> {
     /// Which subslices the GPU has, and which execution units in each.
     subslices: u8,
     units: u16,
+    signals: Arc<Signals>,
 }
 
 /// Stops whatever the GPU is doing. For the start of a binding, before the
@@ -342,7 +418,7 @@ impl<'bound> Engine<'bound> {
             // Each engine's pages follow the previous engine's in the global GTT.
             let before: usize = LAYOUTS[..index].iter().map(|l| 1 + l.context_pages + RING_PAGES).sum();
             Ok(Ring {
-                hwsp: words(1)?,
+                hwsp: Arc::new(words(1)?, GFP_KERNEL)?,
                 ring: words(RING_PAGES)?,
                 ggtt: GGTT_BASE + (before * PAGE) as u32,
                 context_pages: LAYOUTS[index].context_pages,
@@ -362,8 +438,10 @@ impl<'bound> Engine<'bound> {
             // Every job numbered so far is done (or will never run).
             done: NUMBER.load(Relaxed) as u64,
         };
+        let rings = [ring(0)?, ring(1)?, ring(2)?];
+        let signals = Signals::new([rings[0].hwsp.clone(), rings[1].hwsp.clone(), rings[2].hwsp.clone()])?;
         let mut engine =
-            Self { pdev, bar, rings: [ring(0)?, ring(1)?, ring(2)?], ggtt_scratch: words(1)?, hangs: 0, dead: false, defaults: [None, None, None], lanes: [lane(), lane(), lane()], reap: KVec::new(), interrupts: false, woken: false, subslices: 0, units: 0 };
+            Self { pdev, bar, rings, signals, ggtt_scratch: words(1)?, hangs: 0, dead: false, defaults: [None, None, None], lanes: [lane(), lane(), lane()], reap: KVec::new(), interrupts: false, woken: false, subslices: 0, units: 0 };
         engine.start()?;
         engine.rest();
         // The GPU has just been reset and answers: whatever an earlier
@@ -693,6 +771,11 @@ impl<'bound> Engine<'bound> {
         Ok((Fence::new(self.lanes[which as usize].fences, number)?, number))
     }
 
+    /// What the interrupt handler signals finished jobs with.
+    pub(crate) fn signals(&self) -> Arc<Signals> {
+        self.signals.clone()
+    }
+
     /// The sequences the fences of the three engines belong to.
     pub(crate) fn fence_contexts(&self) -> [u64; 3] {
         [self.lanes[0].fences, self.lanes[1].fences, self.lanes[2].fences]
@@ -808,8 +891,9 @@ impl<'bound> Engine<'bound> {
         let Ok(job) = self.lanes[lane].queue.remove(0) else { return false };
         match self.follow(lane, &job) {
             Ok(seqno) => {
+                let announced = self.signals.expect(lane, seqno, &job.fence);
                 // (Room for it was made when the job was accepted.)
-                if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight { job, seqno }) {
+                if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight { job, seqno, announced }) {
                     core::mem::forget(refused);
                 }
                 true
@@ -859,7 +943,8 @@ impl<'bound> Engine<'bound> {
                 self.lanes[lane].tail = words;
                 self.lanes[lane].started = Instant::now();
                 self.park(lane, Some(job.image.clone()));
-                if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight { job, seqno }) {
+                let announced = self.signals.expect(lane, seqno, &job.fence);
+                if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight { job, seqno, announced }) {
                     core::mem::forget(refused);
                 }
             }
@@ -906,7 +991,9 @@ impl<'bound> Engine<'bound> {
     fn fail(&mut self, lane: usize, job: Job, error: Error) {
         job.vm.lock().job_done();
         self.lanes[lane].done = job.number;
-        job.fence.signal(Some(error));
+        if !job.signalled {
+            job.fence.signal(Some(error));
+        }
         Self::discard(job);
     }
 
@@ -921,7 +1008,8 @@ impl<'bound> Engine<'bound> {
     /// Completes the oldest job in flight, as failed if `error` is given.
     fn complete(&mut self, lane: usize, error: Option<Error>) {
         let Ok(flight) = self.lanes[lane].flying.remove(0) else { return };
-        let job = flight.job;
+        let mut job = flight.job;
+        job.signalled |= flight.announced && !self.signals.forget(lane, flight.seqno);
         let ended = self.lanes[lane].flying.is_empty();
         if error.is_some() {
             let mut image = job.image.lock();
@@ -951,7 +1039,11 @@ impl<'bound> Engine<'bound> {
             job.vm.lock().reaped();
         }
         self.lanes[lane].done = job.number;
-        job.fence.signal(error);
+        // (A job the interrupt handler has signalled got to its end, whatever
+        // became of the engine afterwards.)
+        if !job.signalled {
+            job.fence.signal(error);
+        }
         Self::discard(job);
     }
 
@@ -1017,7 +1109,8 @@ impl<'bound> Engine<'bound> {
     /// Puts the jobs in flight back at the head of the queue, in order:
     /// the engine is about to forget them.
     fn recall(&mut self, lane: usize) {
-        while let Some(flight) = self.lanes[lane].flying.pop() {
+        while let Some(mut flight) = self.lanes[lane].flying.pop() {
+            flight.job.signalled |= flight.announced && !self.signals.forget(lane, flight.seqno);
             // (Either list has room for every job of the engine.)
             if let Err(refused) = self.lanes[lane].queue.insert_within_capacity(0, flight.job) {
                 core::mem::forget(refused);
@@ -1035,7 +1128,12 @@ impl<'bound> Engine<'bound> {
         if self.lanes[lane].flying.is_empty() {
             return;
         }
-        let Ok(flight) = self.lanes[lane].flying.remove(0) else { return };
+        let Ok(mut flight) = self.lanes[lane].flying.remove(0) else { return };
+        // (Before the reset below, which leaves the status page saying that
+        // everything is done: the interrupt handler must not take this job
+        // for one that finished.)
+        flight.job.signalled |= flight.announced && !self.signals.forget(lane, flight.seqno);
+        flight.announced = false;
         let layout = &LAYOUTS[lane];
         self.hangs += 1;
         // Any client can cause this at will: do not let it fill the log.

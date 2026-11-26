@@ -265,6 +265,21 @@ impl Vm {
         // The client uses the buffer (again, perhaps through another
         // handle): a pending close no longer applies.
         self.closing.retain(|(closing, _)| *closing != key(bo));
+        // A buffer whose close is pending gives way at once to one that
+        // is placed over it: the client has done with it (it may know of
+        // the last job's end before the bookkeeping here has caught up),
+        // and when its turn came to be unbound it would take the new
+        // buffer's place with it.
+        let mut i = 0;
+        while i < self.closing.len() {
+            let closed = self.closing[i].0;
+            let overlaps = self.bound.get(&closed).and_then(|b| b.at).is_some_and(|(at, pages)| at < end && address < at + pages * PAGE as u64);
+            if overlaps && self.closing.remove(i).is_ok() {
+                self.unbind_key(closed);
+            } else {
+                i += 1;
+            }
+        }
         match self.bound.get(&key(bo)).map(|b| b.at) {
             Some(Some(at)) if at == (address, pages) => return Ok(()),
             Some(Some((old, old_pages))) => self.clear(old, old_pages),

@@ -51,9 +51,17 @@ pub(crate) struct RegData<'drm> {
 /// Called (in a thread of its own) when the GPU interrupts.
 pub(crate) struct Interrupt<'bound> {
     engine: Arc<Mutex<Engine<'bound>>>,
+    signals: Arc<crate::engine::Signals>,
 }
 
 impl irq::ThreadedHandler for Interrupt<'_> {
+    fn handle(&self) -> irq::ThreadedIrqReturn {
+        // Whoever waits for a job that is done learns of it here and now;
+        // the bookkeeping follows in the thread.
+        self.signals.fire();
+        irq::ThreadedIrqReturn::WakeThread
+    }
+
     fn handle_threaded(&self) -> irq::IrqReturn {
         let mut engine = self.engine.lock();
         engine.interrupt();
@@ -133,7 +141,8 @@ impl pci::Driver for VdecPciDriver {
         // the device data itself is dropped while the device is still bound.
         let stable: &'bound pci::IrqVectorRegistration<'bound> = unsafe { &*core::ptr::from_ref(&*vectors) };
         let request: irq::IrqRequest<'bound> = stable.index(0)?.into();
-        let handler = Interrupt { engine: engine.clone() };
+        let signals = engine.lock().signals();
+        let handler = Interrupt { engine: engine.clone(), signals };
         // SAFETY: the registration is stored in the driver's device data,
         // which the driver core drops when the device is unbound; it is
         // never leaked, so the handler cannot run after `'bound` ends.

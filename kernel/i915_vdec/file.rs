@@ -668,7 +668,7 @@ impl File {
             bo.schedule(lane, number, *write, &mut after);
         }
         vm.lock().job_submitted();
-        engine.submit(which, Job { image, vm, batch: batch_address, objects: kept, fence, error: announced.err(), number, after });
+        engine.submit(which, Job { image, vm, batch: batch_address, objects: kept, fence, error: announced.err(), number, after, signalled: false });
         announced.map(|()| 0)
     }
 
