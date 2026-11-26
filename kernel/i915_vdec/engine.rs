@@ -383,12 +383,18 @@ impl<'bound> Engine<'bound> {
 
     /// Polls `reg` until `(value & mask) == want`.
     fn wait_reg(&self, reg: usize, mask: u32, want: u32, limit: Delta) -> Result {
-        // The hardware usually answers within microseconds, far sooner than
-        // a sleep returns: look without sleeping first.
-        if read_poll_timeout_atomic(|| self.rd(reg), |v| v & mask == want, Delta::from_micros(1), 30).is_ok() {
+        // A well that has power answers within a microsecond or two, far
+        // sooner than a sleep returns: look without sleeping first. One
+        // that has to be powered up takes a hundred times longer, and
+        // spinning that long, for every job of a client that submits a few
+        // dozen times a second, adds up to a noticeable share of that
+        // client's CPU time: then sleep.
+        if read_poll_timeout_atomic(|| self.rd(reg), |v| v & mask == want, Delta::from_micros(1), 4).is_ok() {
             return Ok(());
         }
-        read_poll_timeout(|| self.rd(reg), |v| v & mask == want, Delta::from_micros(10), limit)?;
+        // (In steps long enough to be real sleeps: the kernel spins through
+        // waits of ten microseconds and less.)
+        read_poll_timeout(|| self.rd(reg), |v| v & mask == want, Delta::from_micros(25), limit)?;
         Ok(())
     }
 
