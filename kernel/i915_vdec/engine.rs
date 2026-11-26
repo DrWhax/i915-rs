@@ -453,8 +453,14 @@ impl<'bound> Engine<'bound> {
         self.wr(0xa0b0, 0)?;
         // Idle for 50 of every 125 ms before entering C6.
         self.wr(0xa0b8, 50_000)?;
-        self.wr(0xa0c4, 60)?;
-        self.wr(0xa0c8, 60)?;
+        // How long a block has to be idle before its power is gated, for
+        // media and render, in units of 1.28 us: 2 ms. (i915 has 77 us
+        // here, but then keeps the blocks awake itself for a millisecond
+        // after each use. With 77 us and nothing else, the media block
+        // powers down between the batches of one video frame and the next,
+        // and every batch waits for it to come back.)
+        self.wr(0xa0c4, 1600)?;
+        self.wr(0xa0c8, 1600)?;
         // Power gating of: render, media, media sampler, and the two
         // halves of the video engine.
         self.wr(PG_ENABLE, 0x1f)?;
