@@ -472,11 +472,25 @@ pub struct Context {
     id: Option<u32>,
 }
 
+/// The engines of the GPU's media block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    /// Video decode.
+    Video,
+    /// Video enhancement: scaling and format conversion of decoded pictures.
+    Enhance,
+}
+
 impl Context {
     /// Runs the first `batch_len` bytes of `batch` on the video engine.
     /// `buffers` lists every other buffer the batch refers to. With the
     /// native driver this returns once the batch has finished.
     pub fn exec_video(&self, batch: &Bo, batch_len: u32, buffers: &[Access]) -> io::Result<()> {
+        self.exec(Engine::Video, batch, batch_len, buffers)
+    }
+
+    /// Like [`Context::exec_video`], on the engine named.
+    pub fn exec(&self, engine: Engine, batch: &Bo, batch_len: u32, buffers: &[Access]) -> io::Result<()> {
         if batch_len == 0 || !batch_len.is_multiple_of(8) || batch_len as u64 > batch.size {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad batch length"));
         }
@@ -497,9 +511,16 @@ impl Context {
                     })
                     .collect();
                 objects.push(sys::ExecObject { handle: handle(batch), gpu_addr: batch.gpu_addr, write: false });
-                sys::execbuffer2(file.as_fd(), id, sys::EXEC_BSD, &objects, batch_len)
+                let ring = match engine {
+                    Engine::Video => sys::EXEC_BSD,
+                    Engine::Enhance => sys::EXEC_VEBOX,
+                };
+                sys::execbuffer2(file.as_fd(), id, ring, &objects, batch_len)
             }
             // Every live buffer is already mapped for the engine.
+            (Backend::Native(_), _) | (Backend::Kernel { .. }, _) if engine != Engine::Video => {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "this driver does not run the enhancement engine yet"))
+            }
             (Backend::Native(gpu), _) => gpu.borrow_mut().execute(batch.gpu_addr, NATIVE_TIMEOUT),
             // So is it with the i915-vdec driver, which also waits for the batch.
             (Backend::Kernel { file }, _) => match batch.storage.as_ref().expect("live buffer") {

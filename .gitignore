@@ -12,3 +12,4 @@ captures/*
 !captures/aom12
 tools/ihd-dump/*.so
 !captures/geom
+!captures/sfc1

@@ -26,6 +26,7 @@ pub const PARAM_HAS_BSD: i32 = 10;
 pub const PARAM_HAS_EXEC_SOFTPIN: i32 = 37;
 
 pub const EXEC_BSD: u64 = 2;
+pub const EXEC_VEBOX: u64 = 4;
 pub const EXEC_OBJECT_WRITE: u64 = 1 << 2;
 pub const EXEC_OBJECT_SUPPORTS_48B_ADDRESS: u64 = 1 << 3;
 pub const EXEC_OBJECT_PINNED: u64 = 1 << 4;

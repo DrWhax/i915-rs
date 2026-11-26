@@ -2,7 +2,7 @@
 //! and checks the decoded picture. Run with `--features replay`.
 #![cfg(feature = "replay")]
 
-use i915_vdec::drm::{Access, Bo, Device};
+use i915_vdec::drm::{Access, Bo, Device, Engine};
 use std::fs;
 
 const EXEC_OBJECT_WRITE: u64 = 1 << 2;
@@ -31,6 +31,10 @@ fn detile_nv12(surface: &[u8], pitch: usize, aligned_height: usize, w: usize, h:
 /// Recreates every buffer of capture `dir`, submits its batch and returns
 /// the contents of buffer `target` afterwards.
 fn replay(dir: &str, target: usize) -> Vec<u8> {
+    replay_on(Engine::Video, dir, target)
+}
+
+fn replay_on(engine: Engine, dir: &str, target: usize) -> Vec<u8> {
     let meta = fs::read_to_string(format!("{dir}/0001.txt")).unwrap();
     let mut lines = meta.lines();
     let batch_len = field(lines.next().unwrap(), "batch_len=") as u32;
@@ -41,14 +45,17 @@ fn replay(dir: &str, target: usize) -> Vec<u8> {
     let mut bos: Vec<(Bo, bool)> = Vec::new();
     for (i, line) in lines.enumerate() {
         let bo = dev.create_bo_at(field(line, "size="), field(line, "addr=")).unwrap();
-        let pre = fs::read(format!("{dir}/0001.pre.{i}")).unwrap();
-        bo.map().unwrap().write(0, &pre).unwrap();
+        // Buffers that were all zeros when captured are not stored.
+        match fs::read(format!("{dir}/0001.pre.{i}")) {
+            Ok(pre) => bo.map().unwrap().write(0, &pre).unwrap(),
+            Err(_) => bo.map().unwrap().write(0, &vec![0u8; bo.size() as usize]).unwrap(),
+        }
         bos.push((bo, field(line, "flags=") & EXEC_OBJECT_WRITE != 0));
     }
     let (batch, _) = bos.pop().unwrap(); // iHD puts the batch last
     let others: Vec<Access> =
         bos.iter().map(|(bo, w)| if *w { Access::Write(bo) } else { Access::Read(bo) }).collect();
-    ctx.exec_video(&batch, batch_len, &others).unwrap();
+    ctx.exec(engine, &batch, batch_len, &others).unwrap();
 
     let bo = &bos[target].0;
     assert!(bo.wait(5_000_000_000).unwrap(), "decode timed out");
@@ -75,4 +82,21 @@ fn replay_ihd_av1_intra_frame() {
     assert!(surface == fs::read(format!("{dir}/0001.post.34")).unwrap(), "surface differs from iHD's");
     let sw = fs::read(format!("{dir}/av1i1.sw.yuv")).unwrap();
     assert!(detile_nv12(&surface, 384, 256, 320, 240) == sw, "picture differs from software decode");
+}
+
+/// A job for the video enhancement engine as iHD submits it: a decoded
+/// 320x240 picture goes through VEBOX into the scaler and format converter
+/// and comes out as BGRA of the same size.
+#[test]
+fn replay_ihd_format_conversion() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/captures/sfc1");
+    if !Device::open(i915_vdec::test_device()).unwrap().is_i915() {
+        return; // fixed addresses need the i915 backend
+    }
+    let surface = replay_on(Engine::Enhance, dir, 2); // the output surface in SFC_STATE
+    assert!(surface.iter().any(|&b| b != 0), "surface untouched: the job did not run");
+    assert!(surface == fs::read(format!("{dir}/0001.post.2")).unwrap(), "output differs from iHD's");
+    let expected = fs::read(format!("{dir}/sfc1.bgra")).unwrap();
+    // The converter writes a plain (linear) surface: rows of 320 pixels, no tiling.
+    assert!(surface[..expected.len()] == expected[..], "picture differs from what ffmpeg got from iHD");
 }
