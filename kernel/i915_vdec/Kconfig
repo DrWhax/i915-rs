@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: MIT
 
 config DRM_I915_VDEC
-	tristate "Rust video decode driver for Intel Gen12 graphics"
+	tristate "Rust render and video driver for Intel Gen12 graphics"
 	depends on DRM=y
 	depends on PCI && MMU && X86_64
 	depends on RUST
 	select RUST_DRM_GEM_SHMEM_HELPER
 	default n
 	help
-	  Drives the video engine of Intel Gen12 integrated graphics (Tiger
-	  Lake to Alder Lake-N) for hardware video decoding, without GPU
-	  firmware. It offers user space buffers, batch submission and
-	  completion; it has no display support and does not coexist with
-	  i915 on the same device.
+	  Drives the render, video decode and video enhancement engines of
+	  Intel Gen12 integrated graphics (Alder Lake-N), without GPU
+	  firmware. It offers user space the part of i915's interface that
+	  Mesa and video decoders use; it has no display support and does
+	  not coexist with i915 on the same device.
 
 	  If M is selected, the module will be called i915_vdec.

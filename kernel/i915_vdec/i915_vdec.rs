@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-//! Video decode driver for Intel Gen12 integrated graphics.
+//! Driver for the engines of Intel Gen12 integrated graphics: render,
+//! video decode and video enhancement.
 //!
-//! Drives the video engine directly, without GPU firmware, and offers user
-//! space buffers, batch submission and completion. Each client gets its own
-//! GPU address space, in which only its own buffers are mapped.
+//! Drives the engines directly, without GPU firmware, and offers user space
+//! the part of i915's interface that Mesa's Intel drivers and this
+//! project's decoder use: buffers, contexts and batch submission. Each
+//! client gets its own GPU address space, in which only its own buffers
+//! are mapped. There is no display support.
 
 mod driver;
 mod engine;
@@ -17,6 +20,6 @@ kernel::module_pci_driver! {
     type: driver::VdecPciDriver,
     name: "i915_vdec",
     authors: ["The i915-vdec authors"],
-    description: "Video decode driver for Intel Gen12 graphics",
+    description: "Render and video driver for Intel Gen12 graphics",
     license: "Dual MIT/GPL",
 }
