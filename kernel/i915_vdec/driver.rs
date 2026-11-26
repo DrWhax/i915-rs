@@ -55,7 +55,15 @@ pub(crate) struct Interrupt<'bound> {
 
 impl irq::ThreadedHandler for Interrupt<'_> {
     fn handle_threaded(&self) -> irq::IrqReturn {
-        self.engine.lock().interrupt();
+        let mut engine = self.engine.lock();
+        engine.interrupt();
+        // With nothing left to do, the engines are let go at once. (Keeping
+        // them awake for the next job was tried: it saves the wake-up, but
+        // the GPU then runs slower, as it does whenever more of it is held
+        // awake than is at work.)
+        if engine.lingering() {
+            engine.settle();
+        }
         irq::IrqReturn::Handled
     }
 }

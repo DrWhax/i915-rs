@@ -253,8 +253,16 @@ struct Lane {
     flying: KVec<Flight>,
     /// Words of the ring used by the jobs in flight.
     tail: usize,
+    /// The context whose image the engine's context window shows: that of
+    /// the jobs in flight, or of the last ones until the engine is let go
+    /// (see `Engine::settle`).
+    parked: Option<Arc<Mutex<ContextImage>>>,
     /// When the engine got to the oldest job in flight.
     started: Instant<Monotonic>,
+    /// Whether the engine has run anything since its translations were
+    /// last flushed by register: only then can it hold translations to
+    /// buffers that were given up since (see `Engine::flush_used`).
+    used: bool,
     /// Names the sequence of this engine's fences.
     fences: u64,
     /// Number of the last job of this engine that is done.
@@ -332,6 +340,8 @@ impl<'bound> Engine<'bound> {
             queue: KVec::new(),
             flying: KVec::new(),
             tail: 0,
+            parked: None,
+            used: true,
             started: Instant::now(),
             fences: Fence::new_context(),
             // Every job numbered so far is done (or will never run).
@@ -784,8 +794,7 @@ impl<'bound> Engine<'bound> {
                 if idle && vm.has_retired() {
                     // Every engine is idle. With their translations gone,
                     // the buffers the client gave up can be released.
-                    self.forcewake(None)?;
-                    self.flush_translations(None)?;
+                    self.flush_used()?;
                     vm.reap();
                 }
                 vm.pml4()
@@ -803,26 +812,28 @@ impl<'bound> Engine<'bound> {
                 }
                 image.fresh = false;
             }
-            self.launch(&mut image, pml4, Some(job.batch))
+            let shown = self.lanes[lane].parked.as_ref().is_some_and(|parked| Arc::ptr_eq(parked, &job.image));
+            self.launch(&mut image, pml4, Some(job.batch), !shown)
         })();
         match started {
             Ok((seqno, words)) => {
+                self.lanes[lane].used = true;
                 self.lanes[lane].tail = words;
                 self.lanes[lane].started = Instant::now();
+                self.park(lane, Some(job.image.clone()));
                 if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight { job, seqno }) {
                     core::mem::forget(refused);
                 }
-                // Only engines with jobs stay awake.
-                self.rest();
             }
             Err(e) => {
-                // The job's context image may be freed now: the engine must
-                // not be left looking at it.
-                if !self.dead && self.woken {
+                // The engine must not be left looking at an image that may
+                // be freed.
+                if !self.dead {
                     let _ = self.map_context(which, None);
                 }
-                self.rest();
+                self.park(lane, None);
                 self.fail(lane, job, e);
+                self.settle();
             }
         }
     }
@@ -875,10 +886,8 @@ impl<'bound> Engine<'bound> {
             image.hung += 1;
         }
         if ended {
-            if !self.dead {
-                // The image belongs to its context again, which may free it.
-                let _ = self.map_context(LAYOUTS_WHICH[lane], None);
-            }
+            // (The engine stays awake and the context's image in its window
+            // for a moment: see `settle`.)
             self.lanes[lane].tail = 0;
         } else {
             self.lanes[lane].started = Instant::now();
@@ -898,11 +907,56 @@ impl<'bound> Engine<'bound> {
             job.vm.lock().reaped();
         }
         self.lanes[lane].done = job.number;
-        if ended {
-            self.rest();
-        }
         job.fence.signal(error);
         Self::discard(job);
+    }
+
+    /// Has every engine that has run anything since it last did so forget
+    /// the translations it has cached. All engines must be idle. An engine
+    /// that has not run since holds none that matter, and is left asleep:
+    /// waking the media engines for nothing costs the render engine speed.
+    fn flush_used(&mut self) -> Result {
+        for lane in 0..self.lanes.len() {
+            if self.lanes[lane].used {
+                let which = LAYOUTS_WHICH[lane];
+                self.forcewake(Some(which))?;
+                self.flush_translations(Some(which))?;
+                self.lanes[lane].used = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records which context's image an engine's window shows.
+    fn park(&mut self, lane: usize, image: Option<Arc<Mutex<ContextImage>>>) {
+        if let Some(old) = core::mem::replace(&mut self.lanes[lane].parked, image) {
+            if crate::vm::wedged() {
+                core::mem::forget(old);
+            }
+        }
+    }
+
+    /// True if the engines have nothing to do but are still awake, or still
+    /// have a context's image in their window: the state jobs leave behind
+    /// so that the next ones start quickly. See [`Engine::settle`].
+    pub(crate) fn lingering(&self) -> bool {
+        !self.dead
+            && self.lanes.iter().all(|lane| lane.flying.is_empty())
+            && (self.woken || self.lanes.iter().any(|lane| lane.parked.is_some()))
+    }
+
+    /// Lets engines without jobs sleep, their context windows empty.
+    pub(crate) fn settle(&mut self) {
+        for lane in 0..self.lanes.len() {
+            if self.lanes[lane].flying.is_empty() && self.lanes[lane].parked.is_some() {
+                if !self.dead {
+                    // The image belongs to its context alone again.
+                    let _ = self.map_context(LAYOUTS_WHICH[lane], None);
+                }
+                self.park(lane, None);
+            }
+        }
+        self.rest();
     }
 
     /// Releases the buffers that clients have given up, for the address
@@ -912,7 +966,7 @@ impl<'bound> Engine<'bound> {
         if self.reap.is_empty() || self.lanes.iter().any(|lane| !lane.flying.is_empty()) {
             return false;
         }
-        let flushed = self.dead || self.awake(None, |engine| engine.flush_translations(None)).is_ok();
+        let flushed = self.dead || self.flush_used().is_ok();
         while let Some(vm) = self.reap.pop() {
             let mut vm = vm.lock();
             if flushed {
@@ -920,6 +974,7 @@ impl<'bound> Engine<'bound> {
             }
             vm.reaped();
         }
+        self.rest();
         true
     }
 
@@ -966,12 +1021,25 @@ impl<'bound> Engine<'bound> {
         if self.forcewake(None).and_then(|()| self.recover(which)).is_err() {
             self.wedge();
         }
+        // The reset emptied the context windows of the engines it covered.
+        for other in 0..self.lanes.len() {
+            if other == lane || which != Which::Video {
+                if which == Which::Video && !self.dead {
+                    let _ = self.map_context(which, None);
+                }
+                self.park(other, None);
+            }
+        }
         // The culprit goes back as the only one in flight, to be completed
         // as failed.
         if let Err(refused) = self.lanes[lane].flying.insert_within_capacity(0, flight) {
             core::mem::forget(refused);
         }
         self.complete(lane, Some(EIO));
+        // (No interrupt may follow to do this.)
+        if self.lanes.iter().all(|lane| lane.flying.is_empty()) {
+            self.settle();
+        }
     }
 
     /// Ends every job, in flight or waiting, with `error`.
@@ -984,6 +1052,9 @@ impl<'bound> Engine<'bound> {
         }
         while let Some(vm) = self.reap.pop() {
             vm.lock().reaped();
+        }
+        for lane in 0..self.lanes.len() {
+            self.park(lane, None);
         }
     }
 
@@ -1098,7 +1169,7 @@ impl<'bound> Engine<'bound> {
     /// than `limit`; the engine is then left as it is.
     fn run(&mut self, image: &mut ContextImage, pml4: u64, batch: Option<u64>, limit: Delta) -> Result {
         let which = image.which;
-        let (seqno, _) = self.launch(image, pml4, batch)?;
+        let (seqno, _) = self.launch(image, pml4, batch, true)?;
         let ring = &self.rings[which as usize];
         // Most batches finish within tens of microseconds, less than a sleep
         // takes: look without sleeping for that long first.
@@ -1198,13 +1269,15 @@ impl<'bound> Engine<'bound> {
     /// nothing to do, to run in context `image` and the address space whose
     /// top-level page table is at bus address `pml4`. Returns the number
     /// the engine will leave in its status page when it is done, and how
-    /// much of the ring is used. The engine must be awake.
-    fn launch(&mut self, image: &mut ContextImage, pml4: u64, batch: Option<u64>) -> Result<(u32, usize)> {
+    /// much of the ring is used. The engine must be awake, and its context
+    /// window show the image unless `remap`.
+    fn launch(&mut self, image: &mut ContextImage, pml4: u64, batch: Option<u64>, remap: bool) -> Result<(u32, usize)> {
         let which = image.which;
-        // Only this engine is known to be awake. The others invalidate
-        // their own translations before they next run.
-        self.flush_translations(Some(which))?;
-        self.map_context(which, Some(image))?;
+        // (The engine forgets the translations it has cached at the start
+        // of every job: see `commands`.)
+        if remap {
+            self.map_context(which, Some(image))?;
+        }
         // A render context that starts without state (the one the default
         // state is recorded from) gets the settings every render context
         // must have (see `render_context_settings`).
