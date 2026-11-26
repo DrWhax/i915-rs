@@ -579,8 +579,13 @@ impl Av1Decoder {
         if !self.pipelined {
             return self.emit(p, grain);
         }
+        // (Whether a picture is of the layer that is put out is a matter of
+        // the moment it is shown, not of when it is read.)
+        if !self.output_layer {
+            return Ok(());
+        }
         match self.deferred.replace((p.clone(), grain.cloned())) {
-            Some((previous, grain)) => self.emit(&previous, grain.as_ref()),
+            Some((previous, grain)) => self.read_back(&previous, grain.as_ref()),
             None => Ok(()),
         }
     }
@@ -589,7 +594,7 @@ impl Av1Decoder {
     /// pipelined, the last one).
     pub fn flush(&mut self) -> Result<Vec<Frame>> {
         if let Some((previous, grain)) = self.deferred.take() {
-            self.emit(&previous, grain.as_ref())?;
+            self.read_back(&previous, grain.as_ref())?;
         }
         Ok(std::mem::take(&mut self.output))
     }
@@ -607,16 +612,29 @@ impl Av1Decoder {
         if !self.output_layer {
             return Ok(());
         }
+        self.read_back(p, grain)
+    }
+
+    /// Reads a picture back and queues it for output.
+    fn read_back(&mut self, p: &Picture, grain: Option<&crate::av1::frame::FilmGrain>) -> Result<()> {
         let (w, h) = (p.upscaled_width, p.height);
         let bytes_per_sample = if p.bit_depth > 8 { 2 } else { 1 };
         let crop = [0, p.layout.width - w * bytes_per_sample, 0, p.layout.height - h];
         // Into a buffer the caller gave back, if there is one: a fresh one
         // of this size costs a page fault for every page.
         let mut nv12 = self.spare.pop().unwrap_or_default();
-        nv12.clear();
         let map = p.surface.map()?;
-        let read = |at: usize, into: &mut [u8]| map.read(at, into);
-        if !p.layout.detile(p.surface.size(), read, crop, bytes_per_sample, &mut self.detile, &mut nv12)? {
+        // Straight from the surface into the frame where the cropping
+        // allows, else by way of working memory.
+        let done = match p.layout.detile_direct(p.surface.size(), |band, out| map.scatter(band, out), crop, &mut nv12)? {
+            Some(done) => done,
+            None => {
+                nv12.clear();
+                let read = |at: usize, into: &mut [u8]| map.read(at, into);
+                p.layout.detile(p.surface.size(), read, crop, bytes_per_sample, &mut self.detile, &mut nv12)?
+            }
+        };
+        if !done {
             return Err(Error::Invalid("bad frame size"));
         }
         drop(map);

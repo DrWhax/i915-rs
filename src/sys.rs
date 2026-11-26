@@ -357,6 +357,58 @@ impl Mapping {
     }
 }
 
+impl Mapping {
+    /// Copies pieces of `N` bytes out of the buffer to places a fixed
+    /// distance apart. The pieces come in `groups` groups of `per_group`
+    /// that follow one another from `offset`; of each group, `count` pieces
+    /// from the `first` on are copied. Piece `first + r` of group `g` goes
+    /// to `out[at + g * step + r * stride..]`. (This is how a picture stored
+    /// in tiles is read straight into rows, in the order it is stored.)
+    #[allow(clippy::too_many_arguments)]
+    pub fn scatter<const N: usize>(
+        &self,
+        offset: usize,
+        per_group: usize,
+        first: usize,
+        count: usize,
+        groups: usize,
+        out: &mut [u8],
+        at: usize,
+        stride: usize,
+        step: usize,
+    ) -> io::Result<()> {
+        let outside = || io::Error::new(io::ErrorKind::InvalidInput, "access outside buffer");
+        let group = per_group.checked_mul(N).ok_or_else(outside)?;
+        self.check(offset, groups.checked_mul(group).ok_or_else(outside)?)?;
+        if first.checked_add(count).is_none_or(|end| end > per_group) {
+            return Err(outside());
+        }
+        if groups == 0 || count == 0 {
+            return Ok(());
+        }
+        // The furthest place written lies inside `out` (and every place is
+        // checked again when it is sliced).
+        let last = (groups - 1).checked_mul(step).and_then(|g| Some(g + (count - 1).checked_mul(stride)?)).and_then(|l| l.checked_add(at)?.checked_add(N));
+        if last.is_none_or(|end| end > out.len()) {
+            return Err(outside());
+        }
+        for g in 0..groups {
+            let from = offset + g * group + first * N;
+            for r in 0..count {
+                // SAFETY: `from + r * N + N` is at most `offset + groups *
+                // group`, which was checked against the mapping; a byte
+                // array has no alignment and any bytes are valid for it.
+                // (Read by value: the GPU may write this memory, so no
+                // reference to it is made.)
+                let piece = unsafe { self.ptr.add(from + r * N).cast::<[u8; N]>().read_unaligned() };
+                let to = at + g * step + r * stride;
+                out[to..to + N].copy_from_slice(&piece);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: `ptr`/`len` are exactly what mmap returned; unmapped once.

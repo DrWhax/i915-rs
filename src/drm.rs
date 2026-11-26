@@ -5,6 +5,7 @@
 //! directory, the native driver in [`crate::native`] owns the GPU itself.
 
 use crate::native::gpu::Gpu;
+use crate::surface::Band;
 use crate::sys;
 use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
@@ -42,8 +43,9 @@ struct Idle {
     size: u64,
     gpu_addr: u64,
     storage: Storage,
-    /// See `Bo::used`.
+    /// See `Bo::used` and `Bo::written`.
     used: [u64; 3],
+    written: [u64; 3],
 }
 
 enum Backend {
@@ -65,6 +67,11 @@ struct Inner {
     /// runs its batches in order.)
     submitted: Cell<[u64; 3]>,
     completed: Cell<[u64; 3]>,
+    /// The batches not known to be done: engine, number, and the handle of
+    /// the buffer the batch is in, by which the kernel can be asked to wait
+    /// for just that batch. (A buffer is not destroyed while a batch uses
+    /// it, so the handle is good.)
+    flying: RefCell<Vec<(usize, u64, u32)>>,
 }
 
 impl Inner {
@@ -75,6 +82,32 @@ impl Inner {
             (Backend::I915 { file, .. }, Storage::I915 { handle, .. }) => sys::gem_busy(file.as_fd(), *handle).unwrap_or(true),
             _ => false,
         }
+    }
+
+    /// Notes that an engine is done with its batches up to `number`.
+    fn note_completed(&self, engine: usize, number: u64) {
+        let mut completed = self.completed.get();
+        if number > completed[engine] {
+            completed[engine] = number;
+            self.completed.set(completed);
+            self.flying.borrow_mut().retain(|&(e, n, _)| e != engine || n > number);
+        }
+    }
+
+    /// Waits for one batch to be done; false if it is not within the time
+    /// allowed.
+    fn wait_batch(&self, engine: usize, number: u64) -> io::Result<bool> {
+        if number <= self.completed.get()[engine] {
+            return Ok(true);
+        }
+        let handle = self.flying.borrow().iter().find(|&&(e, n, _)| e == engine && n == number).map(|f| f.2);
+        if let (Backend::I915 { file, .. }, Some(handle)) = (&self.backend, handle) {
+            if !sys::gem_wait(file.as_fd(), handle, SETTLE_TIMEOUT_NS)? {
+                return Ok(false);
+            }
+        }
+        self.note_completed(engine, number);
+        Ok(true)
     }
 
     /// Gives a buffer's memory back for good.
@@ -129,6 +162,7 @@ impl Device {
             reuse: Cell::new(true),
             submitted: Cell::new([0; 3]),
             completed: Cell::new([0; 3]),
+            flying: RefCell::new(Vec::new()),
         }))
     }
 
@@ -289,11 +323,9 @@ impl Device {
             // answer about the others too.
             if let Some(i) = pool.iter().position(|b| b.size == size) {
                 if !self.0.busy(&pool[i].storage) {
-                    let mut completed = completed;
-                    for (done, used) in completed.iter_mut().zip(pool[i].used) {
-                        *done = (*done).max(used);
+                    for (engine, number) in pool[i].used.into_iter().enumerate() {
+                        self.0.note_completed(engine, number);
                     }
-                    self.0.completed.set(completed);
                     found = Some(i);
                 }
             }
@@ -301,7 +333,7 @@ impl Device {
         if let Some(i) = found {
             let idle = pool.swap_remove(i);
             self.0.pooled_bytes.set(self.0.pooled_bytes.get() - size);
-            return Ok(Bo { dev: self.clone(), size, gpu_addr: idle.gpu_addr, fixed: false, shared: Cell::new(false), storage: Some(idle.storage), used: Cell::new(idle.used) });
+            return Ok(Bo { dev: self.clone(), size, gpu_addr: idle.gpu_addr, fixed: false, shared: Cell::new(false), storage: Some(idle.storage), used: Cell::new(idle.used), written: Cell::new(idle.written) });
         }
         drop(pool);
         let (gpu_addr, storage) = match &self.0.backend {
@@ -332,7 +364,7 @@ impl Device {
                 (Gpu::gpu_addr(offset), Storage::Native { offset })
             }
         };
-        Ok(Bo { dev: self.clone(), size, gpu_addr, fixed: false, shared: Cell::new(false), storage: Some(storage), used: Cell::new([0; 3]) })
+        Ok(Bo { dev: self.clone(), size, gpu_addr, fixed: false, shared: Cell::new(false), storage: Some(storage), used: Cell::new([0; 3]), written: Cell::new([0; 3]) })
     }
 
     /// Creates a buffer at a caller-chosen GPU address. Only for replaying
@@ -348,7 +380,7 @@ impl Device {
         };
         let handle = sys::gem_create(file.as_fd(), size)?;
         let storage = Storage::I915 { handle, mapping: RefCell::new(None) };
-        Ok(Bo { dev: self.clone(), size, gpu_addr, fixed: true, shared: Cell::new(false), storage: Some(storage), used: Cell::new([0; 3]) })
+        Ok(Bo { dev: self.clone(), size, gpu_addr, fixed: true, shared: Cell::new(false), storage: Some(storage), used: Cell::new([0; 3]), written: Cell::new([0; 3]) })
     }
 
     pub fn create_context(&self) -> io::Result<Context> {
@@ -375,8 +407,14 @@ pub struct Bo {
     storage: Option<Storage>,
     /// Per engine, the number of the last batch submitted without waiting
     /// that uses the buffer: until that batch is done, the GPU may read or
-    /// write it, and the CPU keeps away (see `settle`).
+    /// write it, and the CPU does not write it or give it another purpose
+    /// (see `settle`).
     used: Cell<[u64; 3]>,
+    /// The same for the last batch that writes the buffer: until that one
+    /// is done, the CPU does not read it either. (That batches read a
+    /// buffer is no reason not to read it too: a decoded picture is read
+    /// back while the next pictures are predicted from it.)
+    written: Cell<[u64; 3]>,
 }
 
 /// CPU access to a buffer, valid while the buffer is borrowed.
@@ -387,16 +425,43 @@ pub struct Map<'a> {
 impl Map<'_> {
     /// Copies `data` into the buffer at `offset`; fails if it does not fit.
     pub fn write(&mut self, offset: usize, data: &[u8]) -> io::Result<()> {
-        self.bo.access(offset, data.len(), |a| match a {
+        self.bo.access(offset, data.len(), true, |a| match a {
             Cpu::Mapping(m) => m.write(offset, data),
             Cpu::Arena(gpu, base) => gpu.write(base + offset, data),
         })
     }
     /// Fills `out` from the buffer at `offset`; fails if out of range.
     pub fn read(&self, offset: usize, out: &mut [u8]) -> io::Result<()> {
-        self.bo.access(offset, out.len(), |a| match a {
+        self.bo.access(offset, out.len(), false, |a| match a {
             Cpu::Mapping(m) => m.read(offset, out),
             Cpu::Arena(gpu, base) => gpu.read(base + offset, out),
+        })
+    }
+}
+
+impl Map<'_> {
+    /// Copies part of one row of Y tiles out of the buffer, straight to
+    /// the rows of pixels it holds (see [`Band`]).
+    pub fn scatter(&self, band: &Band, out: &mut [u8]) -> io::Result<()> {
+        const N: usize = Band::COLUMN_W;
+        const ROWS: usize = Band::COLUMN_ROWS;
+        self.bo.access(band.offset, band.columns * N * ROWS, false, |a| match a {
+            Cpu::Mapping(m) => m.scatter::<N>(band.offset, ROWS, band.first, band.rows, band.columns, out, band.at, band.stride, N),
+            Cpu::Arena(gpu, base) => {
+                if band.first + band.rows > ROWS {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "access outside buffer"));
+                }
+                let mut column = [0u8; N * ROWS];
+                for c in 0..band.columns {
+                    gpu.read(base + band.offset + c * N * ROWS, &mut column)?;
+                    for r in 0..band.rows {
+                        let to = band.at + c * N + r * band.stride;
+                        let place = out.get_mut(to..to + N).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "access outside buffer"))?;
+                        place.copy_from_slice(&column[(band.first + r) * N..][..N]);
+                    }
+                }
+                Ok(())
+            }
         })
     }
 }
@@ -437,18 +502,22 @@ impl Bo {
     }
 
     pub fn map(&self) -> io::Result<Map<'_>> {
-        self.access(0, 0, |_| Ok(()))?;
+        // (Reading and writing wait for the GPU as far as each needs to.)
+        self.access(0, 0, false, |_| Ok(()))?;
         Ok(Map { bo: self })
     }
 
     /// Runs `f` with CPU access to the buffer, after checking that
     /// `offset..offset + len` lies inside it.
-    fn access<R>(&self, offset: usize, len: usize, f: impl FnOnce(Cpu) -> io::Result<R>) -> io::Result<R> {
+    fn access<R>(&self, offset: usize, len: usize, write: bool, f: impl FnOnce(Cpu) -> io::Result<R>) -> io::Result<R> {
         if offset.checked_add(len).is_none_or(|end| end as u64 > self.size) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "access outside buffer"));
         }
-        // The CPU touches a buffer only once the GPU is done with it.
-        self.settle()?;
+        // The CPU writes a buffer only once the GPU is done with it, and
+        // reads it only once the GPU is done writing it.
+        if len > 0 {
+            self.settle(write)?;
+        }
         match (&self.dev.0.backend, self.storage.as_ref().expect("live buffer")) {
             (Backend::I915 { file, .. }, Storage::I915 { handle, mapping }) => {
                 let mut slot = mapping.borrow_mut();
@@ -487,11 +556,9 @@ impl Bo {
         if done {
             // The batches that use this buffer are done, and so are those
             // submitted to the same engines before them.
-            let (used, mut completed) = (self.used.get(), self.dev.0.completed.get());
-            for engine in 0..3 {
-                completed[engine] = completed[engine].max(used[engine]);
+            for (engine, number) in self.used.get().into_iter().enumerate() {
+                self.dev.0.note_completed(engine, number);
             }
-            self.dev.0.completed.set(completed);
         }
         Ok(done)
     }
@@ -503,11 +570,15 @@ impl Bo {
         (0..3).any(|engine| used[engine] > completed[engine])
     }
 
-    /// Waits until no batch uses the buffer any more.
-    fn settle(&self) -> io::Result<()> {
-        if self.busy() && !self.wait(SETTLE_TIMEOUT_NS)? {
-            self.dev.stop_reuse();
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "GPU did not finish the batch"));
+    /// Waits until no batch uses the buffer any more (`write`), or until
+    /// none writes it.
+    fn settle(&self, write: bool) -> io::Result<()> {
+        let last = if write { self.used.get() } else { self.written.get() };
+        for (engine, number) in last.into_iter().enumerate() {
+            if !self.dev.0.wait_batch(engine, number)? {
+                self.dev.stop_reuse();
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "GPU did not finish the batch"));
+            }
         }
         Ok(())
     }
@@ -515,11 +586,20 @@ impl Bo {
 
 impl Drop for Bo {
     fn drop(&mut self) {
-        let Some(storage) = self.storage.take() else { return };
+        if self.storage.is_none() {
+            return;
+        }
         let inner = &self.dev.0;
-        if !self.fixed && !self.shared.get() && inner.reuse.get() && inner.pooled_bytes.get() + self.size <= POOL_LIMIT {
+        let pooled = !self.fixed && !self.shared.get() && inner.reuse.get() && inner.pooled_bytes.get() + self.size <= POOL_LIMIT;
+        if !pooled && self.busy() {
+            // Its memory must outlive the batch, and its handle is how the
+            // batch is waited for.
+            let _ = self.wait(SETTLE_TIMEOUT_NS);
+        }
+        let Some(storage) = self.storage.take() else { return };
+        if pooled {
             inner.pooled_bytes.set(inner.pooled_bytes.get() + self.size);
-            inner.pool.borrow_mut().push(Idle { size: self.size, gpu_addr: self.gpu_addr, storage, used: self.used.get() });
+            inner.pool.borrow_mut().push(Idle { size: self.size, gpu_addr: self.gpu_addr, storage, used: self.used.get(), written: self.written.get() });
         } else {
             inner.destroy(self.size, storage);
         }
@@ -616,13 +696,20 @@ impl Context {
                 let mut submitted = self.dev.0.submitted.get();
                 submitted[lane] += 1;
                 self.dev.0.submitted.set(submitted);
+                self.dev.0.flying.borrow_mut().push((lane, submitted[lane], handle(batch)));
                 let users = buffers.iter().map(|a| match a {
-                    Access::Read(bo) | Access::Write(bo) => *bo,
+                    Access::Read(bo) => (*bo, false),
+                    Access::Write(bo) => (*bo, true),
                 });
-                for bo in users.chain([batch]) {
+                for (bo, write) in users.chain([(batch, false)]) {
                     let mut used = bo.used.get();
                     used[lane] = submitted[lane];
                     bo.used.set(used);
+                    if write {
+                        let mut written = bo.written.get();
+                        written[lane] = submitted[lane];
+                        bo.written.set(written);
+                    }
                 }
                 if !wait || !*own {
                     // (i915's callers wait for the batch themselves.)

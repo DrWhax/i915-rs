@@ -443,10 +443,18 @@ impl Decoder {
         // Into a buffer the caller gave back, if there is one: a fresh one
         // of this size costs a page fault for every page.
         let mut nv12 = self.spare.pop().unwrap_or_default();
-        nv12.clear();
         let map = surface.picture.map()?;
-        let read = |at: usize, into: &mut [u8]| map.read(at, into);
-        if !surface.layout.detile(surface.picture.size(), read, crop, 1, &mut self.detile, &mut nv12)? {
+        // Straight from the surface into the frame where the cropping
+        // allows, else by way of working memory.
+        let done = match surface.layout.detile_direct(surface.picture.size(), |band, out| map.scatter(band, out), crop, &mut nv12)? {
+            Some(done) => done,
+            None => {
+                nv12.clear();
+                let read = |at: usize, into: &mut [u8]| map.read(at, into);
+                surface.layout.detile(surface.picture.size(), read, crop, 1, &mut self.detile, &mut nv12)?
+            }
+        };
+        if !done {
             return Err(Error::Invalid("bad cropping"));
         }
         drop(map);

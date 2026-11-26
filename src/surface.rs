@@ -76,6 +76,61 @@ impl Nv12Layout {
         })
     }
 
+    /// Like [`Nv12Layout::detile`], but without working memory in between:
+    /// `scatter` copies each row of tiles straight from the surface to its
+    /// place in `out` (see [`Band`]), so every byte is moved once. `out` is
+    /// given the picture's size; what it held is overwritten. For cropping
+    /// that does not fall on whole tile columns (16 bytes) this does nothing
+    /// and returns `None`: use [`Nv12Layout::detile`] then.
+    pub fn detile_direct<E>(
+        &self,
+        surface_len: u64,
+        mut scatter: impl FnMut(&Band, &mut [u8]) -> Result<(), E>,
+        crop: [u32; 4],
+        out: &mut Vec<u8>,
+    ) -> Result<Option<bool>, E> {
+        if surface_len < self.size() {
+            return Ok(Some(false));
+        }
+        let [left, right, top, bottom] = crop;
+        let (Some(x1), Some(y1)) = (self.width.checked_sub(right), self.height.checked_sub(bottom)) else {
+            return Ok(Some(false));
+        };
+        let (x0, y0) = (left, top);
+        if x0 >= x1 || y0 >= y1 || x1 > self.pitch {
+            return Ok(Some(false));
+        }
+        let column = Band::COLUMN_W;
+        if x0 as usize % column != 0 || x1 as usize % column != 0 {
+            return Ok(None);
+        }
+        let tile_h = TILE_H as usize;
+        let tiles_per_row = (self.pitch / TILE_W) as usize;
+        let width = (x1 - x0) as usize;
+        let planes = [(0, y0, y1), (self.aligned_height, y0 / 2, y1.div_ceil(2))];
+        let rows: usize = planes.iter().map(|&(_, y0, y1)| (y1 - y0) as usize).sum();
+        // (No clearing first: every byte is written below.)
+        out.resize(width * rows, 0);
+        let mut at = 0;
+        for (first, y0, y1) in planes {
+            let (rows0, rows1) = ((first + y0) as usize, (first + y1) as usize);
+            for band in rows0 / tile_h..rows1.div_ceil(tile_h) {
+                let (r0, r1) = (rows0.max(band * tile_h) - band * tile_h, rows1.min((band + 1) * tile_h) - band * tile_h);
+                let place = Band {
+                    offset: band * tiles_per_row * 4096 + x0 as usize / column * column * tile_h,
+                    columns: width / column,
+                    first: r0,
+                    rows: r1 - r0,
+                    at,
+                    stride: width,
+                };
+                scatter(&place, out)?;
+                at += (r1 - r0) * width;
+            }
+        }
+        Ok(Some(true))
+    }
+
     /// Like [`Nv12Layout::detile`], handing the picture out row by row
     /// (the luma rows, then the chroma rows) instead of collecting it.
     pub fn detile_rows<E>(
@@ -131,6 +186,29 @@ impl Nv12Layout {
     }
 }
 
+/// Part of one row of Y tiles, and where its pixels go. The tiles of a row
+/// follow one another in the surface, each as eight columns of 16 bytes by
+/// 32 rows: so the row of tiles is a sequence of such columns, each 16
+/// bytes further right in the picture than the one before.
+pub struct Band {
+    /// Where the first column wanted starts in the surface.
+    pub offset: usize,
+    /// How many columns are wanted.
+    pub columns: usize,
+    /// The first row wanted of the 32, and how many.
+    pub first: usize,
+    pub rows: usize,
+    /// Where in the output the first of those rows starts, and how far
+    /// apart rows are there.
+    pub at: usize,
+    pub stride: usize,
+}
+
+impl Band {
+    pub const COLUMN_W: usize = 16;
+    pub const COLUMN_ROWS: usize = 32;
+}
+
 /// Working memory of [`Nv12Layout::detile`], to keep between pictures.
 #[derive(Default)]
 pub struct Detile {
@@ -138,4 +216,40 @@ pub struct Detile {
     tiles: Vec<u8>,
     /// The same as rows of pixels.
     rows: Vec<u8>,
+}
+
+#[cfg(test)]
+mod direct {
+    use super::*;
+
+    /// Reading straight into rows gives what reading through working
+    /// memory gives, for every cropping it accepts.
+    #[test]
+    fn direct_detiling_matches() {
+        let layout = Nv12Layout::new(400, 150);
+        let surface: Vec<u8> = (0..layout.size() as u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let scatter = |band: &Band, out: &mut [u8]| -> Result<(), ()> {
+            for c in 0..band.columns {
+                for r in 0..band.rows {
+                    let from = band.offset + (c * Band::COLUMN_ROWS + band.first + r) * Band::COLUMN_W;
+                    let to = band.at + c * Band::COLUMN_W + r * band.stride;
+                    out[to..to + Band::COLUMN_W].copy_from_slice(&surface[from..from + Band::COLUMN_W]);
+                }
+            }
+            Ok(())
+        };
+        let mut accepted = 0;
+        for crop in [[0, 0, 0, 0], [16, 0, 0, 0], [0, 16, 2, 0], [32, 48, 34, 7], [0, 0, 0, 149], [128, 144, 64, 20], [2, 0, 0, 0], [0, 6, 0, 0]] {
+            let mut out = vec![0xaa; 7];
+            let direct = layout.detile_direct(surface.len() as u64, scatter, crop, &mut out).unwrap();
+            let aligned = crop[0] % 16 == 0 && (layout.width - crop[1]) % 16 == 0;
+            assert_eq!(direct.is_some(), aligned, "{crop:?}");
+            if direct.is_some() {
+                assert_eq!(direct, Some(true));
+                assert!(Some(out) == layout.read_nv12(&surface, crop, 1), "{crop:?}");
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, 6);
+    }
 }
