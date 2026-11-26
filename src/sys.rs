@@ -108,7 +108,8 @@ const _: () = assert!(std::mem::size_of::<ExecBuffer2>() == 64);
 const _: () = assert!(std::mem::size_of::<GemMmapOffset>() == 32);
 
 /// Every ioctl request this crate issues; the sandbox allows exactly these.
-pub const IOCTL_REQUESTS: [u32; 9] = [
+pub const IOCTL_REQUESTS: [u32; 10] = [
+    iowr::<GemBusy>(DRM_COMMAND_BASE + 0x17),
     iowr::<ResetStats>(DRM_COMMAND_BASE + 0x32),
     iowr::<GetParam>(DRM_COMMAND_BASE + 0x06),
     iowr::<GemCreate>(DRM_COMMAND_BASE + 0x1b),
@@ -228,6 +229,20 @@ pub fn hung_batches(fd: BorrowedFd, ctx_id: u32) -> io::Result<u32> {
     Ok(arg.batch_active)
 }
 
+/// struct drm_i915_gem_busy.
+#[repr(C)]
+struct GemBusy {
+    handle: u32,
+    busy: u32,
+}
+
+/// True while a batch that uses the buffer is queued or running.
+pub fn gem_busy(fd: BorrowedFd, handle: u32) -> io::Result<bool> {
+    let mut arg = GemBusy { handle, busy: 0 };
+    ioctl(fd, iowr::<GemBusy>(DRM_COMMAND_BASE + 0x17), &mut arg)?;
+    Ok(arg.busy != 0)
+}
+
 /// Waits for all GPU work on `handle`. `Ok(false)` means the timeout expired.
 pub fn gem_wait(fd: BorrowedFd, handle: u32, timeout_ns: i64) -> io::Result<bool> {
     let mut arg = GemWait { bo_handle: handle, flags: 0, timeout_ns };
@@ -301,13 +316,15 @@ impl Mapping {
 
     /// Maps `len` bytes of the device at `offset`, as a buffer's ioctl gave it.
     pub fn at_offset(fd: BorrowedFd, offset: u64, len: usize) -> io::Result<Self> {
+        // Pre-faulted: the whole buffer is about to be read or written, and
+        // one request for all of its pages is far cheaper than a fault for each.
         // SAFETY: a fresh shared mapping at a kernel-chosen address; aliases nothing.
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 len,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
+                libc::MAP_SHARED | libc::MAP_POPULATE,
                 fd.as_raw_fd(),
                 offset as libc::off_t,
             )

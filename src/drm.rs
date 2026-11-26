@@ -68,6 +68,15 @@ struct Inner {
 }
 
 impl Inner {
+    /// Whether the kernel has a batch queued or running that uses the
+    /// buffer. (True if it cannot be asked.)
+    fn busy(&self, storage: &Storage) -> bool {
+        match (&self.backend, storage) {
+            (Backend::I915 { file, .. }, Storage::I915 { handle, .. }) => sys::gem_busy(file.as_fd(), *handle).unwrap_or(true),
+            _ => false,
+        }
+    }
+
     /// Gives a buffer's memory back for good.
     fn destroy(&self, size: u64, storage: Storage) {
         match (&self.backend, storage) {
@@ -271,9 +280,25 @@ impl Device {
         let mut pool = self.0.pool.borrow_mut();
         // (Not one the GPU may still be using for a batch that was not
         // waited for: its contents are not ours to change yet.)
+        let idle = |b: &Idle, completed: [u64; 3]| (0..3).all(|e| b.used[e] <= completed[e]);
         let completed = self.0.completed.get();
-        let idle = |b: &Idle| (0..3).all(|e| b.used[e] <= completed[e]);
-        if let Some(i) = pool.iter().position(|b| b.size == size && idle(b)) {
+        let mut found = pool.iter().position(|b| b.size == size && idle(b, completed));
+        if found.is_none() {
+            // None that is known to be idle. What is known lags behind the
+            // GPU, though: ask about the first candidate, and learn from the
+            // answer about the others too.
+            if let Some(i) = pool.iter().position(|b| b.size == size) {
+                if !self.0.busy(&pool[i].storage) {
+                    let mut completed = completed;
+                    for (done, used) in completed.iter_mut().zip(pool[i].used) {
+                        *done = (*done).max(used);
+                    }
+                    self.0.completed.set(completed);
+                    found = Some(i);
+                }
+            }
+        }
+        if let Some(i) = found {
             let idle = pool.swap_remove(i);
             self.0.pooled_bytes.set(self.0.pooled_bytes.get() - size);
             return Ok(Bo { dev: self.clone(), size, gpu_addr: idle.gpu_addr, fixed: false, shared: Cell::new(false), storage: Some(idle.storage), used: Cell::new(idle.used) });

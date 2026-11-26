@@ -96,7 +96,10 @@ pub fn enter(dev: &Device) -> io::Result<()> {
     let anonymous = libc::MAP_ANONYMOUS as u64;
     let mut mmap = vec![rule(vec![no_exec()?, masked(3, anonymous | pinning, anonymous)?])?];
     if let Some(buffers_fd) = dev.sandbox_mmap_fd() {
-        mmap.push(rule(vec![no_exec()?, eq(4, buffers_fd as u64).map_err(other)?, masked(3, pinning, 0)?])?);
+        // (Buffers may be mapped pre-faulted: that only brings in at once
+        // the pages that reading or writing the buffer would bring in.)
+        let locking = (libc::MAP_LOCKED | libc::MAP_HUGETLB) as u64;
+        mmap.push(rule(vec![no_exec()?, eq(4, buffers_fd as u64).map_err(other)?, masked(3, locking, 0)?])?);
     }
     rules.insert(libc::SYS_mmap, mmap);
     // The allocator returns memory with these two; the other advice values
