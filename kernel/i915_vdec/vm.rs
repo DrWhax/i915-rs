@@ -71,6 +71,9 @@ struct Table {
     entries: Coherent<[u64]>,
     /// Empty for the lowest level.
     children: KVec<Option<KBox<Table>>>,
+    /// In a table of the second-lowest level: which entries map 2 MiB
+    /// themselves (a bit per entry).
+    huge: [u64; ENTRIES / 64],
 }
 
 impl Table {
@@ -86,7 +89,7 @@ impl Table {
             }
         };
         // (From here on, dropping the table gives the pages back.)
-        let mut table = Self { entries, children: KVec::new() };
+        let mut table = Self { entries, children: KVec::new(), huge: [0; ENTRIES / 64] };
         for i in 0..ENTRIES {
             io_write!(table.entries, [try: i], fill);
         }
@@ -105,6 +108,15 @@ impl Table {
     fn set(&self, index: usize, value: u64) -> Result {
         io_write!(self.entries, [try: index], value);
         Ok(())
+    }
+
+    fn is_huge(&self, index: usize) -> bool {
+        self.huge[index / 64] >> (index % 64) & 1 == 1
+    }
+
+    fn mark_huge(&mut self, index: usize, huge: bool) {
+        self.huge[index / 64] &= !(1 << (index % 64));
+        self.huge[index / 64] |= (huge as u64) << (index % 64);
     }
 }
 
@@ -177,12 +189,21 @@ impl Vm {
         self.root.entries.dma_address()
     }
 
-    /// The lowest-level table covering `address`, made if `dev` is given.
-    fn leaf(&mut self, dev: Option<&Device<Bound>>, address: u64) -> Result<Option<&Table>> {
+    /// The table covering `address` that is `levels` below the top (3: the
+    /// lowest, with an entry per page; 2: the one above, with an entry per
+    /// 2 MiB), made if `dev` is given.
+    fn walk(&mut self, dev: Option<&Device<Bound>>, address: u64, levels: usize) -> Result<Option<&mut Table>> {
         let fills = [self.empty(3), self.empty(2), self.empty(1)];
         let mut table = &mut self.root;
-        for (step, shift) in [39u32, 30, 21].into_iter().enumerate() {
+        for (step, shift) in [39u32, 30, 21].into_iter().enumerate().take(levels) {
             let index = (address >> shift) as usize % ENTRIES;
+            if step == 2 && table.is_huge(index) {
+                // The way down is through an entry that maps 2 MiB itself:
+                // that mapping ends here, whatever it was for.
+                table.mark_huge(index, false);
+                let below = table.children[index].as_ref().map_or(fills[step], |child| child.address());
+                table.set(index, below)?;
+            }
             if table.children[index].is_none() {
                 let Some(dev) = dev else { return Ok(None) };
                 if self.tables >= MAX_TABLES {
@@ -203,15 +224,28 @@ impl Vm {
 
     /// Points `pages` pages from `address` on at the scratch page again.
     fn clear(&mut self, address: u64, pages: u64) {
-        let scratch = self.empty(1);
+        let (scratch, scratch_table) = (self.empty(1), self.empty(2));
         let end = address + pages * PAGE as u64;
         let mut at = address;
         while at < end {
+            // Where `bind` may have mapped 2 MiB with one entry.
+            if at % HUGE == 0 && end - at >= HUGE {
+                if let Ok(Some(directory)) = self.walk(None, at, 2) {
+                    let index = (at >> 21) as usize % ENTRIES;
+                    if directory.is_huge(index) {
+                        directory.mark_huge(index, false);
+                        let below = directory.children[index].as_ref().map_or(scratch_table, |child| child.address());
+                        let _ = directory.set(index, below);
+                        at += HUGE;
+                        continue;
+                    }
+                }
+            }
             // One lookup per table: its entries cover 2 MiB.
             let mut index = (at >> 12) as usize % ENTRIES;
-            let table = self.leaf(None, at).ok().flatten();
+            let table = self.walk(None, at, 3).ok().flatten();
             while at < end && index < ENTRIES {
-                if let Some(table) = table {
+                if let Some(table) = &table {
                     let _ = table.set(index, scratch);
                 }
                 at += PAGE as u64;
@@ -260,8 +294,21 @@ impl Vm {
                 let mut bus = entry.dma_address();
                 let mut left = entry.dma_len();
                 while left >= PAGE as u64 && at < end {
+                    // 2 MiB of memory in one piece, at an address the
+                    // tables can map with a single entry: the engines then
+                    // need one translation for it instead of 512.
+                    if at % HUGE == 0 && bus % HUGE == 0 && left >= HUGE && end - at >= HUGE {
+                        let directory = self.walk(Some(dev), at, 2)?.ok_or(ENOMEM)?;
+                        let index = (at >> 21) as usize % ENTRIES;
+                        directory.set(index, bus | PTE_PRESENT_RW | PDE_HUGE)?;
+                        directory.mark_huge(index, true);
+                        bus += HUGE;
+                        left -= HUGE;
+                        at += HUGE;
+                        continue;
+                    }
                     // One lookup per table: its entries cover 2 MiB.
-                    let table = self.leaf(Some(dev), at)?.ok_or(ENOMEM)?;
+                    let table = self.walk(Some(dev), at, 3)?.ok_or(ENOMEM)?;
                     let mut index = (at >> 12) as usize % ENTRIES;
                     while left >= PAGE as u64 && at < end && index < ENTRIES {
                         table.set(index, bus | PTE_PRESENT_RW | PTE_CACHED)?;

@@ -104,6 +104,10 @@ pub(crate) const CSB_ENTRIES: u32 = 12;
 pub(crate) const PTE_PRESENT_RW: u64 = 0b11;
 /// Page attribute index 4: write-back.
 pub(crate) const PTE_CACHED: u64 = 1 << 7;
+/// In an entry of the second-lowest level: it maps 2 MiB itself instead of
+/// pointing at a table.
+pub(crate) const PDE_HUGE: u64 = 1 << 7;
+pub(crate) const HUGE: u64 = 2 << 20;
 
 /// Value for a "masked" register that sets `bit`: the upper half selects
 /// which of the lower bits the write changes.

@@ -23,6 +23,9 @@ grep -q i915_vdec "$tree/rust/uapi/uapi_helper.h" ||
 # i915 interface definitions for the ioctls.
 cp "$here/tree/rust/kernel/drm/syncobj.rs" "$tree/rust/kernel/drm/"
 cp "$here/tree/rust/kernel/drm/fence.rs" "$tree/rust/kernel/drm/"
+cp "$here/tree/rust/kernel/drm/huge.rs" "$tree/rust/kernel/drm/"
+grep -q "pub mod huge" "$tree/rust/kernel/drm/mod.rs" ||
+  sed -i 's|^pub mod ioctl;|pub mod huge;\n&|' "$tree/rust/kernel/drm/mod.rs"
 cp "$here/tree/rust/kernel/meminfo.rs" "$tree/rust/kernel/"
 grep -q "pub mod meminfo" "$tree/rust/kernel/lib.rs" ||
   sed -i 's|^pub mod miscdevice;|pub mod meminfo;\n&|' "$tree/rust/kernel/lib.rs"

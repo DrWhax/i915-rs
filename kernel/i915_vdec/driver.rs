@@ -112,6 +112,10 @@ impl pci::Driver for VdecPciDriver {
         let engine = Arc::pin_init(new_mutex!(Engine::new(pdev, bar)?), GFP_KERNEL)?;
 
         let drm = drm::UnregisteredDevice::<VdecDrmDriver>::new(pdev, Ok(()))?;
+        // Large buffers get huge pages where the system has them to give;
+        // the GPU's page tables then map them 2 MiB at a time. Without,
+        // everything still works, in small pages.
+        let _ = drm::huge::use_huge_pages(&drm, c"within_size");
         let for_ioctls = engine.clone();
         let topology = engine.lock().topology();
         let fence_contexts = engine.lock().fence_contexts();
