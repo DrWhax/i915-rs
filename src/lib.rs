@@ -18,6 +18,7 @@ pub mod drm;
 pub mod error;
 pub mod h264;
 pub mod hcp;
+pub mod hevcdec;
 pub mod mfx;
 pub mod native;
 #[cfg(feature = "sandbox")]

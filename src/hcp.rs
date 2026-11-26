@@ -258,3 +258,302 @@ pub fn vp9_pic_state(b: &mut Batch, p: &Vp9Pic) {
     // after it, where later hardware has more fields.)
     b.emit(&w);
 }
+
+// ---- HEVC ----
+
+/// HCP_PIPE_MODE_SELECT: HEVC decode.
+pub fn pipe_mode_select_hevc(b: &mut Batch) {
+    b.emit(&[MFX_WAIT, header(0x7380_0000, 7), 0, 0, 0, 0, 0, 0, MFX_WAIT]);
+}
+
+/// The surface state that describes every reference picture of an HEVC frame.
+pub const SURFACE_REFERENCES: u32 = 5;
+
+/// The buffers of an HEVC frame, for HCP_PIPE_BUF_ADDR_STATE.
+pub struct HevcBuffers<'a> {
+    pub decoded: &'a Bo,
+    /// Working memory of the deblocking filter, of block metadata and of
+    /// the sample adaptive offset filter: each for the row above, for the
+    /// row above across a tile boundary, and for the column to the left
+    /// across one. Then one more row buffer of the offset filter.
+    pub deblock: [&'a Bo; 3],
+    pub metadata: [&'a Bo; 3],
+    pub offset_filter: [&'a Bo; 3],
+    pub offset_filter_rows: &'a Bo,
+    /// Motion vectors written for this picture.
+    pub motion: &'a Bo,
+    /// Up to eight reference pictures, each with the motion vectors that
+    /// were written when it was decoded.
+    pub references: &'a [(&'a Bo, &'a Bo)],
+}
+
+/// HCP_PIPE_BUF_ADDR_STATE for HEVC.
+pub fn pipe_buf_addr_hevc<'a>(b: &mut Batch<'a>, p: &HevcBuffers<'a>) -> Result<()> {
+    const WORDS: usize = 121;
+    let mut w = [0u32; WORDS];
+    w[0] = header(0x7382_0000, WORDS as u32);
+    fn put<'a>(b: &mut Batch<'a>, w: &mut [u32; WORDS], at: usize, bo: &'a Bo, write: bool, attr: Option<u32>) -> Result<()> {
+        let [lo, hi] = b.addr(bo, 0, write)?;
+        w[at] = lo;
+        w[at + 1] = hi;
+        if let Some(attr) = attr {
+            w[at + 2] = attr;
+        }
+        Ok(())
+    }
+    let w = &mut w;
+    put(b, w, 1, p.decoded, true, Some(ATTR_SURFACE))?;
+    for i in 0..3 {
+        put(b, w, 4 + 3 * i, p.deblock[i], true, Some(ATTR_BUFFER))?;
+        put(b, w, 13 + 3 * i, p.metadata[i], true, Some(ATTR_SURFACE))?;
+        put(b, w, 22 + 3 * i, p.offset_filter[i], true, Some(ATTR_SURFACE))?;
+    }
+    put(b, w, 31, p.motion, true, Some(ATTR_SURFACE))?;
+    // Eight places for references and their motion vectors; those not in
+    // use repeat the first reference (or, in a picture without any, the
+    // picture itself), as iHD fills them.
+    for i in 0..8 {
+        match p.references.get(i).or(p.references.first()) {
+            Some((picture, motion)) => {
+                put(b, w, 37 + 2 * i, picture, false, None)?;
+                put(b, w, 66 + 2 * i, motion, false, None)?;
+            }
+            None => put(b, w, 37 + 2 * i, p.decoded, true, None)?,
+        }
+    }
+    w[53] = ATTR_BUFFER;
+    w[82] = ATTR_SURFACE;
+    put(b, w, 95, p.offset_filter_rows, true, Some(ATTR_SURFACE))?;
+    b.emit(&w[..]);
+    Ok(())
+}
+
+/// HCP_QM_STATE: one scaling list. `size` is 0 for 4x4 up to 3 for 32x32;
+/// `inter` and `component` say which blocks it is for; `list` holds the
+/// factors in raster order (16 of them for 4x4, else 64) and `dc` the
+/// factor of the DC coefficient (16x16 and 32x32 only).
+pub fn qm_state(b: &mut Batch, size: u32, inter: bool, component: u32, dc: u8, list: &[u8]) {
+    let mut w = [0u32; 18];
+    w[0] = header(0x7384_0000, 18);
+    w[1] = inter as u32 | size << 1 | component << 3 | (dc as u32) << 5;
+    for (i, &factor) in list.iter().take(64).enumerate() {
+        w[2 + i / 4] |= (factor as u32) << (8 * (i % 4));
+    }
+    b.emit(&w);
+}
+
+pub struct HevcPic {
+    /// Picture size in minimum coding blocks.
+    pub width_min_cbs: u32,
+    pub height_min_cbs: u32,
+    /// Sizes as base-two logarithms: minimum coding block, coding tree
+    /// block, minimum and maximum transform block, minimum and maximum
+    /// PCM block.
+    pub log2_min_cb: u32,
+    pub log2_ctb: u32,
+    pub log2_min_tb: u32,
+    pub log2_max_tb: u32,
+    pub log2_min_pcm: u32,
+    pub log2_max_pcm: u32,
+    pub sample_adaptive_offset: bool,
+    pub pcm: bool,
+    pub cu_qp_delta: bool,
+    pub diff_cu_qp_delta_depth: u32,
+    pub pcm_loop_filter_disabled: bool,
+    pub constrained_intra_pred: bool,
+    pub log2_parallel_merge_level_minus2: u32,
+    pub sign_data_hiding: bool,
+    pub loop_filter_across_tiles: bool,
+    pub entropy_coding_sync: bool,
+    pub tiles: bool,
+    pub weighted_pred: bool,
+    pub weighted_bipred: bool,
+    pub transform_skip: bool,
+    pub amp: bool,
+    pub transquant_bypass: bool,
+    pub strong_intra_smoothing: bool,
+    pub cb_qp_offset: i32,
+    pub cr_qp_offset: i32,
+    pub max_transform_hierarchy_depth_intra: u32,
+    pub max_transform_hierarchy_depth_inter: u32,
+    pub pcm_bit_depth_luma_minus1: u32,
+    pub pcm_bit_depth_chroma_minus1: u32,
+}
+
+/// HCP_PIC_STATE (8-bit 4:2:0).
+pub fn hevc_pic_state(b: &mut Batch, p: &HevcPic) {
+    let bit = |on: bool, at: u32| (on as u32) << at;
+    let mut w = [0u32; 41];
+    w[0] = header(0x7390_0000, 41);
+    w[1] = (p.height_min_cbs - 1) << 16 | (p.width_min_cbs - 1);
+    const CHROMA_420: u32 = 1 << 29;
+    w[2] = (p.log2_min_cb - 3) & 3
+        | ((p.log2_ctb - 3) & 3) << 2
+        | ((p.log2_min_tb - 2) & 3) << 4
+        | ((p.log2_max_tb - 2) & 3) << 6
+        | (p.log2_min_pcm.wrapping_sub(3) & 3) << 8
+        | (p.log2_max_pcm.wrapping_sub(3) & 3) << 10
+        | CHROMA_420;
+    // (As iHD has it for every picture.)
+    w[3] = 1 << 21;
+    const FRAME: u32 = 1 << 21;
+    w[4] = bit(p.sample_adaptive_offset, 3)
+        | bit(p.pcm, 4)
+        | bit(p.cu_qp_delta, 5)
+        | (p.diff_cu_qp_delta_depth & 3) << 6
+        | bit(p.pcm_loop_filter_disabled, 8)
+        | bit(p.constrained_intra_pred, 9)
+        | (p.log2_parallel_merge_level_minus2 & 7) << 10
+        | bit(p.sign_data_hiding, 13)
+        | bit(p.loop_filter_across_tiles, 15)
+        | bit(p.entropy_coding_sync, 16)
+        | bit(p.tiles, 17)
+        | bit(p.weighted_bipred, 18)
+        | bit(p.weighted_pred, 19)
+        | FRAME
+        | bit(p.transform_skip, 22)
+        | bit(p.amp, 23)
+        | bit(p.transquant_bypass, 25)
+        | bit(p.strong_intra_smoothing, 26);
+    w[5] = (p.cb_qp_offset as u32 & 0x1f)
+        | (p.cr_qp_offset as u32 & 0x1f) << 5
+        | (p.max_transform_hierarchy_depth_intra & 7) << 10
+        | (p.max_transform_hierarchy_depth_inter & 7) << 13
+        | (p.pcm_bit_depth_chroma_minus1 & 0xf) << 16
+        | (p.pcm_bit_depth_luma_minus1 & 0xf) << 20;
+    b.emit(&w);
+}
+
+/// HCP_TILE_STATE: the first coding tree block of every tile column and row.
+pub fn hevc_tile_state(b: &mut Batch, column_starts: &[u32], row_starts: &[u32]) {
+    let mut w = [0u32; 17];
+    w[0] = header(0x7391_0000, 17);
+    w[1] = (row_starts.len() as u32 - 1) | (column_starts.len() as u32 - 1) << 5;
+    for (i, &start) in column_starts.iter().take(20).enumerate() {
+        w[2 + i / 4] |= (start & 0xff) << (8 * (i % 4));
+    }
+    for (i, &start) in row_starts.iter().take(22).enumerate() {
+        w[7 + i / 4] |= (start & 0xff) << (8 * (i % 4));
+    }
+    b.emit(&w);
+}
+
+/// One entry of a reference picture list.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HevcListEntry {
+    /// Which of the eight reference places the picture is in.
+    pub place: u32,
+    /// The picture's distance in output order (this picture's count minus
+    /// the reference's), clipped to a signed byte.
+    pub distance: i8,
+    pub long_term: bool,
+}
+
+/// HCP_REF_IDX_STATE: reference picture list 0 or 1 of a slice.
+pub fn hevc_ref_idx_state(b: &mut Batch, list: u32, entries: &[HevcListEntry]) {
+    let mut w = [0u32; 18];
+    w[0] = header(0x7392_0000, 18);
+    w[1] = list | (entries.len().saturating_sub(1) as u32 & 0xf) << 1;
+    const FRAME: u32 = 1 << 15;
+    for (i, e) in entries.iter().take(16).enumerate() {
+        w[2 + i] = e.distance as u8 as u32 | (e.place & 7) << 8 | (e.long_term as u32) << 13 | FRAME;
+    }
+    b.emit(&w);
+}
+
+/// Weighted prediction of one reference: the weight's difference from the
+/// default and the offset, for luma and for the two chroma components.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HevcWeight {
+    pub luma: (i8, i8),
+    pub chroma: [(i8, i8); 2],
+}
+
+/// HCP_WEIGHTOFFSET_STATE: the prediction weights of list 0 or 1 of a slice.
+pub fn hevc_weightoffset_state(b: &mut Batch, list: u32, weights: &[HevcWeight]) {
+    let mut w = [0u32; 42];
+    w[0] = header(0x7393_0000, 42);
+    w[1] = list;
+    let byte = |v: i8| v as u8 as u32;
+    // (Offsets are sixteen bits wide for the hardware, the upper byte kept
+    // apart from the lower: for these eight-bit ones it repeats the sign.)
+    let high = |v: i8| if v < 0 { 0xff } else { 0 };
+    for (i, weight) in weights.iter().take(16).enumerate() {
+        w[2 + i] = byte(weight.luma.0) | byte(weight.luma.1) << 8 | high(weight.luma.1) << 24;
+        let [cb, cr] = weight.chroma;
+        w[18 + i] = byte(cb.0) | byte(cb.1) << 8 | byte(cr.0) << 16 | byte(cr.1) << 24;
+        w[34 + i / 2] |= (high(cb.1) | high(cr.1) << 8) << (16 * (i % 2));
+    }
+    b.emit(&w);
+}
+
+pub struct HevcSliceState {
+    /// Where the slice segment starts, where the next one does (zero for
+    /// the last), and where the slice it belongs to started, each as
+    /// column and row of a coding tree block.
+    pub start: (u32, u32),
+    pub next: (u32, u32),
+    pub slice_start: (u32, u32),
+    /// 0 B, 1 P, 2 I.
+    pub slice_type: u32,
+    pub last: bool,
+    pub dependent: bool,
+    pub temporal_mvp: bool,
+    pub qp: i32,
+    pub cb_qp_offset: i32,
+    pub cr_qp_offset: i32,
+    pub deblocking_disabled: bool,
+    pub tc_offset_div2: i32,
+    pub beta_offset_div2: i32,
+    pub loop_filter_across_slices: bool,
+    pub sao_luma: bool,
+    pub sao_chroma: bool,
+    pub mvd_l1_zero: bool,
+    /// No reference of the slice comes after the picture in output order.
+    pub low_delay: bool,
+    pub collocated_from_l0: bool,
+    pub luma_log2_weight_denom: u32,
+    pub chroma_log2_weight_denom: u32,
+    pub cabac_init: bool,
+    pub max_merge_idx: u32,
+    /// The collocated picture: for the caller of the decoder its index in
+    /// the slice's list, for the hardware its place among the references.
+    pub collocated_ref_idx: u32,
+    /// Bytes from the start of the slice's NAL unit to its slice data.
+    pub header_bytes: u32,
+}
+
+/// HCP_SLICE_STATE.
+pub fn hevc_slice_state(b: &mut Batch, s: &HevcSliceState) {
+    let bit = |on: bool, at: u32| (on as u32) << at;
+    let at = |(x, y): (u32, u32)| (x & 0x3ff) | (y & 0x3ff) << 16;
+    let mut w = [0u32; 13];
+    w[0] = header(0x7394_0000, 13);
+    w[1] = at(s.start);
+    w[2] = at(s.next);
+    w[3] = (s.slice_type & 3)
+        | bit(s.last, 2)
+        | bit(s.qp < 0, 3)
+        | bit(s.dependent, 4)
+        | bit(s.temporal_mvp, 5)
+        | (s.qp.unsigned_abs() & 0x3f) << 6
+        | (s.cb_qp_offset as u32 & 0x1f) << 12
+        | (s.cr_qp_offset as u32 & 0x1f) << 17;
+    w[4] = bit(s.deblocking_disabled, 0)
+        | (s.tc_offset_div2 as u32 & 0xf) << 1
+        | (s.beta_offset_div2 as u32 & 0xf) << 5
+        | bit(s.loop_filter_across_slices, 10)
+        | bit(s.sao_chroma, 11)
+        | bit(s.sao_luma, 12)
+        | bit(s.mvd_l1_zero, 13)
+        | bit(s.low_delay, 14)
+        | bit(s.collocated_from_l0, 15)
+        | (s.chroma_log2_weight_denom & 7) << 16
+        | (s.luma_log2_weight_denom & 7) << 19
+        | bit(s.cabac_init, 22)
+        | (s.max_merge_idx & 7) << 23
+        | (s.collocated_ref_idx & 7) << 26;
+    w[5] = s.header_bytes & 0xffff;
+    w[11] = at(s.slice_start);
+    b.emit(&w);
+}

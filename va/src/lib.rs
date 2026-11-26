@@ -14,6 +14,7 @@
 mod ffi;
 
 mod av1;
+mod hevc;
 mod vp9;
 mod driver;
 mod mem;

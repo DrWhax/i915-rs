@@ -35,7 +35,8 @@ pub type Outcome<T> = Result<T, Status>;
 /// The pseudo-profile of video processing (scaling and format conversion).
 pub const PROCESSING: ffi::VAProfile = ffi::VAProfile_VAProfileNone;
 
-pub const PROFILES: [ffi::VAProfile; 6] = [
+pub const PROFILES: [ffi::VAProfile; 7] = [
+    ffi::VAProfile_VAProfileHEVCMain,
     ffi::VAProfile_VAProfileVP9Profile0,
     PROCESSING,
     ffi::VAProfile_VAProfileH264ConstrainedBaseline,
@@ -81,6 +82,8 @@ struct Target {
     av1: Option<(Decoded, Option<FilmGrain>)>,
     /// The VP9 frame this surface shows.
     vp9: Option<i915_vdec::vp9dec::Decoded>,
+    /// The HEVC picture this surface shows.
+    hevc: Option<i915_vdec::hevcdec::Decoded>,
     /// A linear copy of the picture for other devices to import, kept up to
     /// date after every decode once the surface has been exported. (The
     /// hardware decodes into a tiled layout only this GPU's own drivers read.)
@@ -165,6 +168,8 @@ pub struct Driver {
     av1: Option<Av1Decoder>,
     /// Made when the first VP9 picture arrives.
     vp9: Option<i915_vdec::vp9dec::Vp9Decoder>,
+    /// Made when the first HEVC picture arrives.
+    hevc: Option<i915_vdec::hevcdec::HevcDecoder>,
     /// Working buffers of the scaler, kept between frames of one size.
     scratch: Option<Scratch>,
     next_id: u32,
@@ -194,6 +199,7 @@ impl Driver {
             ctx,
             av1: None,
             vp9: None,
+            hevc: None,
             scratch: None,
             next_id: 1,
             configs: HashMap::new(),
@@ -253,7 +259,7 @@ impl Driver {
         let taken: Vec<u16> = self.surfaces.values().map(|t| t.picture_id).collect();
         let picture_id = (0..0xffffu16).find(|n| !taken.contains(n)).ok_or(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED)?;
         let id = self.id();
-        self.surfaces.insert(id, Target { h264: None, av1: None, vp9: None, export: None, stale: false, rgb, converted: None, picture_id, width, height });
+        self.surfaces.insert(id, Target { h264: None, av1: None, vp9: None, hevc: None, export: None, stale: false, rgb, converted: None, picture_id, width, height });
         Ok(id)
     }
 
@@ -399,6 +405,8 @@ impl Driver {
             self.decode_av1(target, &picture)
         } else if picture.profile == ffi::VAProfile_VAProfileVP9Profile0 {
             self.decode_vp9(target, &picture)
+        } else if picture.profile == ffi::VAProfile_VAProfileHEVCMain {
+            self.decode_hevc(target, &picture)
         } else {
             let decoded = self.prepare_h264(target, &picture).and_then(|()| self.decode_h264(target, &picture));
             if let Ok(open) = &decoded {
@@ -472,6 +480,11 @@ impl Driver {
                 let (buffer, layout) = decoded.surface();
                 (buffer, layout, decoded.size())
             }
+            _ if source.hevc.is_some() => {
+                let decoded = source.hevc.as_ref().expect("checked");
+                let (buffer, layout) = decoded.surface();
+                (buffer, layout, decoded.size())
+            }
             (Some((decoded, _)), _) if decoded.bit_depth() == 8 => {
                 let (buffer, layout) = decoded.surface();
                 (buffer, layout, decoded.size())
@@ -528,6 +541,60 @@ impl Driver {
         Ok(())
     }
 
+    /// Decodes an HEVC picture into the target surface.
+    fn decode_hevc(&mut self, target: u32, picture: &Picture) -> i915_vdec::Result<()> {
+        use i915_vdec::hevcdec::{HevcDecoder, HevcReference};
+        use i915_vdec::Error::Invalid;
+        let bad = |_| Invalid("parameter buffer too small");
+        let parameters = picture.parameters.as_deref().ok_or(Invalid("no picture parameters"))?;
+        let p: crate::hevc::PictureParameters = read(parameters).map_err(bad)?;
+        let matrices: Option<crate::hevc::Matrices> = match picture.matrices.as_deref() {
+            Some(bytes) => Some(read(bytes).map_err(bad)?),
+            None => None,
+        };
+        let params = crate::hevc::params(&p, matrices.as_ref())?;
+        let places = crate::hevc::references(&p)?;
+
+        // The slice segments, with their data put end to end.
+        let mut data = Vec::new();
+        let mut slices = Vec::new();
+        for batch in &picture.slices {
+            let bytes = batch.data.as_deref().ok_or(Invalid("slice parameters without data"))?;
+            let base = data.len();
+            if base + bytes.len() > MAX_BUFFER_BYTES {
+                return Err(Invalid("too much slice data"));
+            }
+            data.extend_from_slice(bytes);
+            let size = std::mem::size_of::<crate::hevc::SliceParameters>();
+            for element in batch.parameters.chunks_exact(size) {
+                let s: crate::hevc::SliceParameters = read(element).map_err(bad)?;
+                if slices.len() >= MAX_SLICES {
+                    return Err(Invalid("too many slices"));
+                }
+                slices.push(crate::hevc::slice(&p, &s, &places, base)?);
+            }
+        }
+
+        let mut references = Vec::new();
+        for &index in &places {
+            let r = &p.reference_frames[index];
+            let decoded = self.surfaces.get(&r.picture_id).and_then(|t| t.hevc.as_ref()).ok_or(Invalid("HEVC reference surface without a picture"))?;
+            references.push(HevcReference { picture: decoded, poc: r.pic_order_cnt, long_term: crate::hevc::long_term(r) });
+        }
+        if self.hevc.is_none() {
+            self.hevc = Some(HevcDecoder::new(self.dev.clone())?);
+        }
+        let Some(decoder) = self.hevc.as_mut() else { return Err(Invalid("no decoder")) };
+        let decoded = decoder.decode_stateless(&params, &references, &slices, &data, None)?;
+        if let Some(t) = self.surfaces.get_mut(&target) {
+            t.hevc = Some(decoded);
+            t.av1 = None;
+            t.vp9 = None;
+            t.stale = true;
+        }
+        Ok(())
+    }
+
     /// Decodes a VP9 frame into the target surface.
     fn decode_vp9(&mut self, target: u32, picture: &Picture) -> i915_vdec::Result<()> {
         use i915_vdec::Error::Invalid;
@@ -568,6 +635,7 @@ impl Driver {
         if let Some(t) = self.surfaces.get_mut(&target) {
             t.vp9 = Some(decoded);
             t.av1 = None;
+            t.hevc = None;
             t.stale = true;
         }
         Ok(())
@@ -638,6 +706,7 @@ impl Driver {
             if let Some(t) = self.surfaces.get_mut(&id) {
                 t.av1 = Some((decoded.clone(), grain));
                 t.vp9 = None;
+                t.hevc = None;
                 t.stale = true;
             }
         };
@@ -893,6 +962,12 @@ impl Driver {
                 let frame = decoder.read(decoded).map_err(failed)?;
                 (frame.nv12, frame.width as usize, frame.height as usize, 1)
             }
+            _ if target.hevc.is_some() => {
+                let decoded = target.hevc.as_ref().expect("checked");
+                let decoder = self.hevc.as_mut().ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
+                let frame = decoder.read(decoded, [0; 4]).map_err(failed)?;
+                (frame.nv12, frame.width as usize, frame.height as usize, 1)
+            }
             (Some((decoded, grain)), _) => {
                 let decoder = self.av1.as_mut().ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
                 let frame = decoder.read(decoded, grain.as_ref()).map_err(failed)?;
@@ -944,6 +1019,12 @@ impl Driver {
         let decoded = match (&target.av1, &target.h264) {
             _ if target.vp9.is_some() => {
                 let decoded = target.vp9.as_ref().expect("checked");
+                let (picture, layout) = decoded.surface();
+                let (w, h) = decoded.size();
+                Some((picture, layout, w, h, 1))
+            }
+            _ if target.hevc.is_some() => {
+                let decoded = target.hevc.as_ref().expect("checked");
                 let (picture, layout) = decoded.surface();
                 let (w, h) = decoded.size();
                 Some((picture, layout, w, h, 1))
@@ -1046,6 +1127,12 @@ impl Driver {
             _ if self.linear_exports => None,
             _ if target.vp9.is_some() => {
                 let decoded = target.vp9.as_ref().expect("checked");
+                let (buffer, layout) = decoded.surface();
+                let (w, h) = decoded.size();
+                Some((buffer, layout, w.min(target.width), h.min(target.height)))
+            }
+            _ if target.hevc.is_some() => {
+                let decoded = target.hevc.as_ref().expect("checked");
                 let (buffer, layout) = decoded.surface();
                 let (w, h) = decoded.size();
                 Some((buffer, layout, w.min(target.width), h.min(target.height)))
