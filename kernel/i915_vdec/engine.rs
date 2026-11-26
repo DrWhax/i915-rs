@@ -1423,7 +1423,18 @@ impl<'bound> Engine<'bound> {
             let flush = 1 << 28 | 1 << 27 | 1 << 13 | 1 << 12 | 1 << 7 | 1 << 5 | 1 << 0;
             emit(&[PIPE_CONTROL | 1 << 9, flush | CS_STALL | TLB_INVALIDATE, 0, 0, 0, 0]);
         }
-        emit(&[0x20 << 23 | 1 << 22 | 2, ring.ggtt + (HWSP_SEQNO * 4) as u32, 0, seqno]);
+        // The job's marker in the status page. A media engine writes it as
+        // part of a flush, so that it stands there only once everything
+        // the batch set in motion has reached memory: the video pipelines
+        // work on after the commands that started them are done with, and
+        // whoever waits for the job reads the picture next.
+        if which == Which::Render {
+            emit(&[0x20 << 23 | 1 << 22 | 2, ring.ggtt + (HWSP_SEQNO * 4) as u32, 0, seqno]);
+        } else {
+            const STORE: u32 = 1 << 14;
+            const GLOBAL_ADDRESS: u32 = 1 << 2;
+            emit(&[0x26 << 23 | STORE | 2, (ring.ggtt + (HWSP_SEQNO * 4) as u32) | GLOBAL_ADDRESS, 0, seqno]);
+        }
         // The job is done: interrupt.
         emit(&[0x02 << 23, 0]);
         Ok((words, count, seqno))
