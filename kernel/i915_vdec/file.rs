@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-client state and the ioctls.
+//! Per-client state and the ioctls: the part of the i915 interface that
+//! Mesa's Intel driver and this project's own decoder use. A client has one
+//! GPU address space, shared by its contexts, in which buffers are placed at
+//! the addresses the client names when it submits a batch.
 
 use kernel::{
     drm::{
@@ -9,55 +12,82 @@ use kernel::{
             shmem,
             BaseObject, //
         },
+        syncobj,
         Registered, //
     },
     new_mutex,
     page,
     prelude::*,
-    sync::{
-        atomic::{
-            ordering::Relaxed,
-            Atomic, //
-        },
-        Mutex, //
+    rbtree::RBTree,
+    sync::Mutex,
+    time::{
+        msecs_to_jiffies,
+        Delta, //
     },
-    time::Delta,
+    uaccess::{
+        UserPtr,
+        UserSlice, //
+    },
     uapi, //
 };
 
 use crate::{
-    engine::Which,
     driver::{
         RegData,
         VdecDevice,
         VdecDrmDriver, //
     },
-    gem::{
-        Bo,
-        BoArgs, //
+    engine::{
+        ContextImage,
+        Which, //
     },
-    regs::PAGE,
+    gem::Bo,
     vm::{
-        Vm,
         wedged,
-        VA_PAGES, //
+        Vm,
+        VA_SIZE, //
     },
 };
 
-static NEXT_CLIENT: Atomic<u64> = Atomic::new(1);
+/// Longest a batch may run. The engines are shared and the wait cannot be
+/// interrupted, so this is also how long one client can hold everyone else
+/// up with a batch that never ends.
+const BATCH_TIMEOUT: Delta = Delta::from_millis(2_000);
+const MAX_OBJECTS: usize = 1 << 14;
+const MAX_FENCES: usize = 1 << 10;
+const MAX_CONTEXTS: usize = 1 << 10;
+const MAX_ENGINES: usize = 16;
+const MAX_EXTENSIONS: usize = 16;
 
-/// Longest a batch may run, whatever the client asks for. The engine is
-/// shared and the wait cannot be interrupted, so this is also how long one
-/// client can hold everyone else up with a batch that never ends.
-const MAX_TIMEOUT_MS: u32 = 2_000;
+/// A getparam number of our own: has the driver check its engines.
+const PARAM_SELF_CHECK: i32 = 0x7664_0001;
 
-/// One open file: a client with its own GPU address space.
+/// A context: which engines its batches may name, and the state it has
+/// accumulated on each engine it has used.
+struct Context {
+    /// Engine classes by index, if the client set a map.
+    engines: Option<KVec<Which>>,
+    images: [Option<ContextImage>; 3],
+}
+
+impl Context {
+    fn new() -> Self {
+        Self { engines: None, images: [None, None, None] }
+    }
+}
+
+struct State {
+    vm: Option<Vm>,
+    contexts: RBTree<u32, Context>,
+    count: usize,
+    next_context: u32,
+}
+
+/// One open file: a client.
 #[pin_data(PinnedDrop)]
 pub(crate) struct File {
-    id: u64,
-    /// Created on first use, when the device is known to be bound.
     #[pin]
-    vm: Mutex<Option<Vm>>,
+    state: Mutex<State>,
 }
 
 pub(crate) type DrmFile = drm::File<File>;
@@ -66,10 +96,12 @@ impl drm::file::DriverFile for File {
     type Driver = VdecDrmDriver;
 
     fn open(_dev: &VdecDevice) -> Result<Pin<KBox<Self>>> {
+        let mut contexts = RBTree::new();
+        // Context 0 exists from the start.
+        contexts.try_create_and_insert(0, Context::new(), GFP_KERNEL)?;
         KBox::try_pin_init(
             try_pin_init!(Self {
-                id: NEXT_CLIENT.fetch_add(1, Relaxed),
-                vm <- new_mutex!(None),
+                state <- new_mutex!(State { vm: None, contexts, count: 1, next_context: 1 }),
             }),
             GFP_KERNEL,
         )
@@ -79,25 +111,37 @@ impl drm::file::DriverFile for File {
 #[pinned_drop]
 impl PinnedDrop for File {
     fn drop(self: Pin<&mut Self>) {
-        // No batch of this client is running: a running EXEC holds the file
+        // No batch of this client is running: a running one holds the file
         // open. So its buffers and page tables can go, unless a GPU is out
         // of control, in which case nothing it might reach is ever freed.
         if wedged() {
-            if let Some(vm) = self.vm.lock().take() {
+            let mut state = self.state.lock();
+            if let Some(vm) = state.vm.take() {
                 vm.leak();
             }
+            core::mem::forget(core::mem::replace(&mut state.contexts, RBTree::new()));
         }
     }
 }
 
-impl File {
-    pub(crate) fn id(&self) -> u64 {
-        self.id
-    }
+fn user(address: u64, length: usize) -> UserSlice {
+    UserSlice::new(UserPtr::from_addr(address as usize), length)
+}
 
-    /// Takes `bo` away from the GPU, if it is bound in this client's address space.
+/// The class an i915 engine class number stands for.
+fn class(number: u16) -> Result<Which> {
+    match number as i32 {
+        uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_RENDER => Ok(Which::Render),
+        uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_VIDEO => Ok(Which::Video),
+        uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_VIDEO_ENHANCE => Ok(Which::Enhance),
+        _ => Err(EINVAL),
+    }
+}
+
+impl File {
+    /// Takes `bo` away from the GPU in this client's address space.
     pub(crate) fn unbind(&self, bo: &Bo) {
-        if let Some(vm) = &mut *self.vm.lock() {
+        if let Some(vm) = &mut self.state.lock().vm {
             vm.unbind(bo);
         }
     }
@@ -105,122 +149,590 @@ impl File {
     pub(crate) fn getparam(
         _dev: &VdecDevice<Registered>,
         reg: &RegData<'_>,
-        req: &mut uapi::drm_i915_vdec_getparam,
-        file: &DrmFile,
+        req: &mut uapi::drm_i915_getparam,
+        _file: &DrmFile,
     ) -> Result<u32> {
-        req.value = match req.param as u32 {
-            uapi::I915_VDEC_PARAM_CHIPSET_ID => reg.pdev.device_id().into(),
-            uapi::I915_VDEC_PARAM_VA_SIZE => (VA_PAGES as u64) << 12,
-            uapi::I915_VDEC_PARAM_SELF_CHECK => {
-                // With the engine idle, so that nothing changes underneath.
-                let engine = reg.engine.lock();
-                engine.self_check()?;
-                if let Some(vm) = &*file.inner().vm.lock() {
-                    vm.self_check(reg.pdev.as_ref())?;
-                }
+        let value: i32 = match req.param as u32 {
+            uapi::I915_PARAM_CHIPSET_ID => reg.pdev.device_id().into(),
+            uapi::I915_PARAM_REVISION => reg.pdev.revision_id().into(),
+            uapi::I915_PARAM_HAS_EXECBUF2
+            | uapi::I915_PARAM_HAS_BSD
+            | uapi::I915_PARAM_HAS_VEBOX
+            | uapi::I915_PARAM_HAS_RELAXED_FENCING
+            | uapi::I915_PARAM_HAS_LLC
+            | uapi::I915_PARAM_HAS_WAIT_TIMEOUT
+            | uapi::I915_PARAM_HAS_SEMAPHORES
+            | uapi::I915_PARAM_HAS_EXEC_NO_RELOC
+            | uapi::I915_PARAM_HAS_EXEC_HANDLE_LUT
+            | uapi::I915_PARAM_HAS_EXEC_SOFTPIN
+            | uapi::I915_PARAM_HAS_EXEC_ASYNC
+            | uapi::I915_PARAM_HAS_EXEC_BATCH_FIRST
+            | uapi::I915_PARAM_HAS_EXEC_FENCE_ARRAY
+            | uapi::I915_PARAM_HAS_CONTEXT_ISOLATION
+            | uapi::I915_PARAM_MMAP_GTT_COHERENT
+            | uapi::I915_PARAM_HAS_COHERENT_RINGS
+            | uapi::I915_PARAM_HAS_GEN7_SOL_RESET
+            | uapi::I915_PARAM_HAS_EXEC_CONSTANTS => 1,
+            // Full 48-bit per-client address spaces.
+            uapi::I915_PARAM_HAS_ALIASING_PPGTT => 3,
+            uapi::I915_PARAM_MMAP_GTT_VERSION => 4,
+            uapi::I915_PARAM_MMAP_VERSION => 1,
+            // Ticks per second of the engines' timestamp counters.
+            uapi::I915_PARAM_CS_TIMESTAMP_FREQUENCY => 19_200_000,
+            uapi::I915_PARAM_HAS_BLT
+            | uapi::I915_PARAM_HAS_BSD2
+            | uapi::I915_PARAM_HAS_SECURE_BATCHES
+            | uapi::I915_PARAM_HAS_PINNED_BATCHES
+            | uapi::I915_PARAM_HAS_RESOURCE_STREAMER
+            | uapi::I915_PARAM_HAS_POOLED_EU
+            | uapi::I915_PARAM_HAS_EXEC_FENCE
+            | uapi::I915_PARAM_HAS_EXEC_CAPTURE
+            | uapi::I915_PARAM_HAS_EXEC_SUBMIT_FENCE
+            | uapi::I915_PARAM_HAS_EXEC_TIMELINE_FENCES
+            | uapi::I915_PARAM_HAS_USERPTR_PROBE
+            | uapi::I915_PARAM_HAS_SCHEDULER
+            | uapi::I915_PARAM_NUM_FENCES_AVAIL
+            | uapi::I915_PARAM_HAS_OVERLAY
+            | uapi::I915_PARAM_HAS_PAGEFLIPPING
+            | uapi::I915_PARAM_HAS_WT => 0,
+            _ if req.param == PARAM_SELF_CHECK => {
+                reg.engine.lock().self_check()?;
                 0
             }
+            _ => return Err(EINVAL),
+        };
+        user(req.value as u64, 4).writer().write(&value)?;
+        Ok(0)
+    }
+
+    fn new_object(dev: &VdecDevice<Registered>, size: u64, file: &DrmFile) -> Result<u32> {
+        let size = usize::try_from(size).map_err(|_| EINVAL)?;
+        let size = page::page_align(size).filter(|&s| s > 0 && s as u64 <= VA_SIZE / 2).ok_or(EINVAL)?;
+        let bo = Bo::new(dev, size, shmem::ObjectConfig::default(), ())?;
+        bo.create_handle(file)
+    }
+
+    pub(crate) fn gem_create(
+        dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_create,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        req.handle = Self::new_object(dev, req.size, file)?;
+        req.size = req.size.next_multiple_of(page::PAGE_SIZE as u64);
+        Ok(0)
+    }
+
+    pub(crate) fn gem_create_ext(
+        dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_create_ext,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        // Extensions: where to place the buffer (there is only system
+        // memory) and its cache attributes (there is one kind of mapping).
+        // Protected content is not offered.
+        let mut next = req.extensions;
+        for _ in 0..MAX_EXTENSIONS {
+            if next == 0 {
+                break;
+            }
+            let mut reader = user(next, 16).reader();
+            let following: u64 = reader.read()?;
+            let name: u32 = reader.read()?;
+            if name == uapi::I915_GEM_CREATE_EXT_PROTECTED_CONTENT {
+                return Err(ENODEV);
+            }
+            next = following;
+        }
+        if req.flags != 0 {
+            return Err(EINVAL);
+        }
+        req.handle = Self::new_object(dev, req.size, file)?;
+        req.size = req.size.next_multiple_of(page::PAGE_SIZE as u64);
+        Ok(0)
+    }
+
+    pub(crate) fn mmap_offset(
+        _dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_mmap_offset,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        // Every kind of mapping asked for is served by the same cached one.
+        let bo = Bo::lookup_handle(file, req.handle)?;
+        req.offset = bo.create_mmap_offset()?;
+        Ok(0)
+    }
+
+    /// Handles the parameters a context can be given. Most only tune a
+    /// scheduler this driver does not have, and are accepted as they are.
+    fn set_param(state: &mut State, id: u32, param: u64, value: u64, size: u32) -> Result {
+        let context = state.contexts.get_mut(&id).ok_or(ENOENT)?;
+        match param as u32 {
+            uapi::I915_CONTEXT_PARAM_ENGINES => {
+                // An extension pointer, then (class, instance) pairs.
+                let count = (size as usize).checked_sub(8).ok_or(EINVAL)? / 4;
+                if count == 0 || count > MAX_ENGINES {
+                    return Err(EINVAL);
+                }
+                let mut reader = user(value, size as usize).reader();
+                if reader.read::<u64>()? != 0 {
+                    return Err(EINVAL); // no balancing or bonding between engines
+                }
+                let mut engines = KVec::with_capacity(count, GFP_KERNEL)?;
+                for _ in 0..count {
+                    let number: u16 = reader.read()?;
+                    let instance: u16 = reader.read()?;
+                    if instance != 0 {
+                        return Err(EINVAL);
+                    }
+                    engines.push(class(number)?, GFP_KERNEL)?;
+                }
+                context.engines = Some(engines);
+                Ok(())
+            }
+            uapi::I915_CONTEXT_PARAM_RECOVERABLE
+            | uapi::I915_CONTEXT_PARAM_PERSISTENCE
+            | uapi::I915_CONTEXT_PARAM_PRIORITY
+            | uapi::I915_CONTEXT_PARAM_BANNABLE
+            | uapi::I915_CONTEXT_PARAM_NO_ERROR_CAPTURE
+            | uapi::I915_CONTEXT_PARAM_RINGSIZE
+            | uapi::I915_CONTEXT_PARAM_NO_ZEROMAP
+            | uapi::I915_CONTEXT_PARAM_VM => Ok(()),
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn new_context(state: &mut State) -> Result<u32> {
+        if state.count >= MAX_CONTEXTS {
+            return Err(ENOSPC);
+        }
+        let id = state.next_context;
+        state.contexts.try_create_and_insert(id, Context::new(), GFP_KERNEL)?;
+        state.next_context = state.next_context.checked_add(1).ok_or(ENOSPC)?;
+        state.count += 1;
+        Ok(id)
+    }
+
+    pub(crate) fn context_create_ext(
+        _dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_context_create_ext,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        // Read the extension chain before taking the lock: it is user memory.
+        let mut params = KVec::new();
+        let mut next = if req.flags & uapi::I915_CONTEXT_CREATE_FLAGS_USE_EXTENSIONS != 0 { req.extensions } else { 0 };
+        for _ in 0..MAX_EXTENSIONS {
+            if next == 0 {
+                break;
+            }
+            // struct i915_user_extension, then struct drm_i915_gem_context_param.
+            let mut reader = user(next, 56).reader();
+            let following: u64 = reader.read()?;
+            let name: u32 = reader.read()?;
+            if name != uapi::I915_CONTEXT_CREATE_EXT_SETPARAM {
+                return Err(EINVAL);
+            }
+            reader.skip(4 + 16)?;
+            let _id: u32 = reader.read()?;
+            let size: u32 = reader.read()?;
+            let param: u64 = reader.read()?;
+            let value: u64 = reader.read()?;
+            params.push((param, value, size), GFP_KERNEL)?;
+            next = following;
+        }
+        // Engine maps are user memory too.
+        let this = file.inner();
+        let mut state = this.state.lock();
+        let id = Self::new_context(&mut state)?;
+        for &(param, value, size) in params.iter() {
+            if let Err(e) = Self::set_param(&mut state, id, param, value, size) {
+                state.contexts.remove(&id);
+                state.count -= 1;
+                return Err(e);
+            }
+        }
+        req.ctx_id = id;
+        Ok(0)
+    }
+
+    pub(crate) fn context_destroy(
+        _dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_context_destroy,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        if req.ctx_id == 0 {
+            return Err(ENOENT);
+        }
+        let this = file.inner();
+        let mut state = this.state.lock();
+        state.contexts.remove(&req.ctx_id).ok_or(ENOENT)?;
+        state.count -= 1;
+        Ok(0)
+    }
+
+    pub(crate) fn context_setparam(
+        _dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_context_param,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        Self::set_param(&mut file.inner().state.lock(), req.ctx_id, req.param, req.value, req.size)?;
+        Ok(0)
+    }
+
+    pub(crate) fn context_getparam(
+        _dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_context_param,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        if file.inner().state.lock().contexts.get(&req.ctx_id).is_none() {
+            return Err(ENOENT);
+        }
+        req.size = 0;
+        req.value = match req.param as u32 {
+            uapi::I915_CONTEXT_PARAM_GTT_SIZE => VA_SIZE,
+            // The one address space every context of the client shares.
+            uapi::I915_CONTEXT_PARAM_VM => 1,
+            uapi::I915_CONTEXT_PARAM_RECOVERABLE | uapi::I915_CONTEXT_PARAM_BANNABLE => 1,
+            uapi::I915_CONTEXT_PARAM_PRIORITY
+            | uapi::I915_CONTEXT_PARAM_PERSISTENCE
+            | uapi::I915_CONTEXT_PARAM_NO_ERROR_CAPTURE
+            | uapi::I915_CONTEXT_PARAM_NO_ZEROMAP => 0,
             _ => return Err(EINVAL),
         };
         Ok(0)
     }
 
-    pub(crate) fn gem_create(
-        dev: &VdecDevice<Registered>,
+    pub(crate) fn vm_create(
+        _dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_vm_control,
+        _file: &DrmFile,
+    ) -> Result<u32> {
+        // A client has one address space; this names it.
+        req.vm_id = 1;
+        Ok(0)
+    }
+
+    pub(crate) fn vm_destroy(
+        _dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_vm_control,
+        _file: &DrmFile,
+    ) -> Result<u32> {
+        if req.vm_id == 1 { Ok(0) } else { Err(ENOENT) }
+    }
+
+    pub(crate) fn execbuffer2(
+        _dev: &VdecDevice<Registered>,
         reg: &RegData<'_>,
-        req: &mut uapi::drm_i915_vdec_gem_create,
+        req: &mut uapi::drm_i915_gem_execbuffer2,
         file: &DrmFile,
     ) -> Result<u32> {
-        let size = usize::try_from(req.size).map_err(|_| EINVAL)?;
-        let size = page::page_align(size).filter(|&s| s > 0).ok_or(EINVAL)?;
-        let pages = u32::try_from(size / PAGE).map_err(|_| EINVAL)?;
-        if pages > VA_PAGES {
+        let this = file.inner();
+        let flags = req.flags;
+        let known = uapi::I915_EXEC_RING_MASK as u64
+            | uapi::I915_EXEC_BSD_MASK as u64
+            | uapi::I915_EXEC_NO_RELOC as u64
+            | uapi::I915_EXEC_HANDLE_LUT as u64
+            | uapi::I915_EXEC_BATCH_FIRST as u64
+            | uapi::I915_EXEC_FENCE_ARRAY as u64
+            | uapi::I915_EXEC_CONSTANTS_MASK as u64;
+        if flags & !known != 0 {
             return Err(EINVAL);
         }
-        let this = file.inner();
+        let count = req.buffer_count as usize;
+        if count == 0 || count > MAX_OBJECTS {
+            return Err(EINVAL);
+        }
 
-        // Buffers the client closed stay allocated until the engine has
-        // forgotten them; do that now rather than let them pile up.
-        if (*this.vm.lock()).as_ref().is_some_and(Vm::has_retired) {
-            let engine = reg.engine.lock();
+        // The buffers of the batch: handle and the address the client wants
+        // each at. Relocations are not offered: every buffer must be pinned.
+        let mut objects = KVec::with_capacity(count, GFP_KERNEL)?;
+        let mut reader = user(req.buffers_ptr, count * 56).reader();
+        for _ in 0..count {
+            let first: u64 = reader.read()?;
+            reader.skip(16)?;
+            let offset: u64 = reader.read()?;
+            let object_flags: u64 = reader.read()?;
+            reader.skip(16)?;
+            let (handle, relocations) = (first as u32, (first >> 32) as u32);
+            if relocations != 0 || object_flags & uapi::EXEC_OBJECT_PINNED as u64 == 0 {
+                return Err(EINVAL);
+            }
+            // Addresses come sign-extended from bit 47.
+            let bo = Bo::lookup_handle(file, handle)?;
+            objects.push((bo, offset & (VA_SIZE - 1)), GFP_KERNEL)?;
+        }
+        let batch = if flags & uapi::I915_EXEC_BATCH_FIRST as u64 != 0 { 0 } else { count - 1 };
+        let (start, length) = (req.batch_start_offset as u64, req.batch_len as u64);
+        let batch_size = objects[batch].0.size() as u64;
+        if start % 8 != 0 || start >= batch_size || length > batch_size - start {
+            return Err(EINVAL);
+        }
+        let batch_address = objects[batch].1 + start;
+
+        // Sync objects to wait for before, and to signal after.
+        let mut fences = KVec::new();
+        if flags & uapi::I915_EXEC_FENCE_ARRAY as u64 != 0 {
+            let fence_count = req.num_cliprects as usize;
+            if fence_count > MAX_FENCES {
+                return Err(EINVAL);
+            }
+            let mut reader = user(req.cliprects_ptr, fence_count * 8).reader();
+            for _ in 0..fence_count {
+                let handle: u32 = reader.read()?;
+                let what: u32 = reader.read()?;
+                fences.push((handle, what), GFP_KERNEL)?;
+            }
+        }
+        for &(handle, what) in fences.iter() {
+            if what & uapi::I915_EXEC_FENCE_WAIT != 0 {
+                syncobj::wait(file, handle, msecs_to_jiffies(10_000))?;
+            }
+        }
+
+        // One batch at a time: the engines are ours until the batch is done.
+        let mut engine = reg.engine.lock();
+        let context_id = req.rsvd1 as u32;
+        let (mut image, pml4) = {
+            let mut state = this.state.lock();
+            let state = &mut *state;
+            let context = state.contexts.get_mut(&context_id).ok_or(ENOENT)?;
+            let selector = (flags & uapi::I915_EXEC_RING_MASK as u64) as usize;
+            let which = match &context.engines {
+                Some(engines) => *engines.get(selector).ok_or(EINVAL)?,
+                None => match selector as u32 {
+                    uapi::I915_EXEC_DEFAULT | uapi::I915_EXEC_RENDER => Which::Render,
+                    uapi::I915_EXEC_BSD => Which::Video,
+                    uapi::I915_EXEC_VEBOX => Which::Enhance,
+                    _ => return Err(EINVAL),
+                },
+            };
+            let vm = match &mut state.vm {
+                Some(vm) => vm,
+                none => none.insert(Vm::new(reg.pdev.as_ref())?),
+            };
+            // The engines are idle. Invalidate their translations, release
+            // what the client unbound earlier, then place the buffers.
             engine.invalidate_tlb()?;
-            if let Some(vm) = &mut *this.vm.lock() {
-                vm.reap();
+            vm.reap();
+            for (bo, address) in objects.iter() {
+                vm.bind(reg.pdev.as_ref(), bo, *address, bo.size())?;
             }
-        }
-
-        let mut guard = this.vm.lock();
-        let vm = match &mut *guard {
-            Some(vm) => vm,
-            none => none.insert(Vm::new(reg.pdev.as_ref())?),
+            let image = match context.images[which as usize].take() {
+                Some(image) => image,
+                None => ContextImage::new(reg.pdev.as_ref(), which)?,
+            };
+            (image, vm.pml4())
         };
-        let first = vm.reserve(pages)?;
-        let created = (|| -> Result<u32> {
-            let bo = Bo::new(dev, size, shmem::ObjectConfig::default(), BoArgs { owner: this.id, page: first })?;
-            let offset = bo.create_mmap_offset()?;
-            vm.bind(reg.pdev.as_ref(), (&*bo).into(), first, pages)?;
-            req.mmap_offset = offset;
-            Ok(0)
-        })();
-        if let Err(e) = created {
-            vm.unreserve(first, pages);
-            return Err(e);
+        // Without the client's lock, so that it can close handles meanwhile;
+        // those buffers only become scratch for the GPU.
+        let ran = engine.execute(&mut image, pml4, batch_address, BATCH_TIMEOUT);
+        if let Some(context) = this.state.lock().contexts.get_mut(&context_id) {
+            let which = image.which() as usize;
+            context.images[which] = Some(image);
         }
-        req.gpu_addr = Vm::address(first);
-        req.size = size as u64;
-        // From here on the address range belongs to the binding.
-        let bo = vm.bound_object(first).ok_or(EINVAL)?;
-        drop(guard);
-        // Creating the handle calls back into `BoData::open`; closing it, into
-        // `BoData::close`, which takes the vm lock.
-        match bo.create_handle(file) {
-            Ok(handle) => {
-                if let Some(vm) = &mut *this.vm.lock() {
-                    vm.set_handle(first, handle);
-                }
-                req.handle = handle;
-                Ok(0)
+        drop(engine);
+        // The work is done either way: nobody may wait for it any longer.
+        for &(handle, what) in fences.iter() {
+            if what & uapi::I915_EXEC_FENCE_SIGNAL != 0 {
+                syncobj::signal(file, handle)?;
             }
-            Err(e) => {
-                if let Some(vm) = &mut *this.vm.lock() {
-                    vm.unbind_page(first);
+        }
+        // A batch that hung is reported the way i915 reports it.
+        ran.map_err(|e| if e == ETIMEDOUT { EIO } else { e })?;
+        Ok(0)
+    }
+
+    pub(crate) fn gem_wait(
+        _dev: &VdecDevice<Registered>,
+        reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_wait,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        Bo::lookup_handle(file, req.bo_handle)?;
+        // Batches finish before their submission returns, so a buffer is
+        // idle once no submission is in progress.
+        drop(reg.engine.lock());
+        Ok(0)
+    }
+
+    pub(crate) fn gem_busy(
+        _dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_busy,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        Bo::lookup_handle(file, req.handle)?;
+        req.busy = 0;
+        Ok(0)
+    }
+
+    pub(crate) fn set_domain(
+        _dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_set_domain,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        // CPU and GPU share their caches here: nothing to flush.
+        Bo::lookup_handle(file, req.handle)?;
+        Ok(0)
+    }
+
+    pub(crate) fn madvise(
+        _dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_madvise,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        // Buffers are never purged, whatever the client says it needs.
+        Bo::lookup_handle(file, req.handle)?;
+        req.retained = 1;
+        Ok(0)
+    }
+
+    pub(crate) fn get_tiling(
+        _dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_get_tiling,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        Bo::lookup_handle(file, req.handle)?;
+        req.tiling_mode = uapi::I915_TILING_NONE;
+        req.swizzle_mode = uapi::I915_BIT_6_SWIZZLE_NONE;
+        req.phys_swizzle_mode = uapi::I915_BIT_6_SWIZZLE_NONE;
+        Ok(0)
+    }
+
+    pub(crate) fn set_tiling(
+        _dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_set_tiling,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        // Tiling is the client's business since there are no fence registers.
+        Bo::lookup_handle(file, req.handle)?;
+        req.swizzle_mode = uapi::I915_BIT_6_SWIZZLE_NONE;
+        Ok(0)
+    }
+
+    pub(crate) fn get_aperture(
+        _dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_gem_get_aperture,
+        _file: &DrmFile,
+    ) -> Result<u32> {
+        req.aper_size = 1 << 32;
+        req.aper_available_size = 1 << 32;
+        Ok(0)
+    }
+
+    pub(crate) fn reg_read(
+        _dev: &VdecDevice<Registered>,
+        reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_reg_read,
+        _file: &DrmFile,
+    ) -> Result<u32> {
+        // The one register user space may read: the render engine's timestamp.
+        const RENDER_TIMESTAMP: u64 = 0x2358;
+        if req.offset & !3 != RENDER_TIMESTAMP {
+            return Err(EINVAL);
+        }
+        req.val = reg.engine.lock().timestamp(Which::Render)?;
+        Ok(0)
+    }
+
+    pub(crate) fn reset_stats(
+        _dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_reset_stats,
+        file: &DrmFile,
+    ) -> Result<u32> {
+        if file.inner().state.lock().contexts.get(&req.ctx_id).is_none() {
+            return Err(ENOENT);
+        }
+        req.reset_count = 0;
+        req.batch_active = 0;
+        req.batch_pending = 0;
+        Ok(0)
+    }
+
+    pub(crate) fn query(
+        _dev: &VdecDevice<Registered>,
+        _reg: &RegData<'_>,
+        req: &mut uapi::drm_i915_query,
+        _file: &DrmFile,
+    ) -> Result<u32> {
+        let count = req.num_items as usize;
+        if req.flags != 0 || count > 64 {
+            return Err(EINVAL);
+        }
+        for i in 0..count {
+            // struct drm_i915_query_item: id, length, flags, data pointer.
+            let item = req.items_ptr + (i * 24) as u64;
+            let mut reader = user(item, 24).reader();
+            let id: u64 = reader.read()?;
+            let length: i32 = reader.read()?;
+            reader.skip(4)?;
+            let data: u64 = reader.read()?;
+            let answer = Self::query_item(id, length, data);
+            let length = match answer {
+                Ok(n) => n,
+                Err(e) => e.to_errno(),
+            };
+            user(item + 8, 4).writer().write(&length)?;
+        }
+        Ok(0)
+    }
+
+    /// Answers one query: the size of the answer if `length` is zero, else
+    /// the answer itself, written to `data`.
+    fn query_item(id: u64, length: i32, data: u64) -> Result<i32> {
+        match id as u32 {
+            uapi::DRM_I915_QUERY_ENGINE_INFO => {
+                // A 16-byte header, then 56 bytes per engine.
+                let engines = [
+                    uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_RENDER,
+                    uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_VIDEO,
+                    uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_VIDEO_ENHANCE,
+                ];
+                let size = 16 + 56 * engines.len();
+                if length == 0 {
+                    return Ok(size as i32);
                 }
-                Err(e)
+                if (length as usize) < size {
+                    return Err(EINVAL);
+                }
+                let mut writer = user(data, size).writer();
+                writer.write(&(engines.len() as u32))?;
+                writer.write(&[0u32; 3])?;
+                for class in engines {
+                    writer.write(&(class as u16))?; // class
+                    writer.write(&0u16)?; // instance
+                    writer.write(&0u32)?;
+                    writer.write(&0u64)?; // flags
+                    writer.write(&0u64)?; // capabilities
+                    writer.write(&[0u64; 4])?; // logical instance, reserved
+                }
+                Ok(size as i32)
             }
+            _ => Err(EINVAL),
         }
     }
 
-    pub(crate) fn exec(
+    /// For the numbers of the i915 interface that have no meaning here.
+    pub(crate) fn unused(
         _dev: &VdecDevice<Registered>,
-        reg: &RegData<'_>,
-        req: &mut uapi::drm_i915_vdec_exec,
-        file: &DrmFile,
+        _reg: &RegData<'_>,
+        _req: &mut uapi::drm_i915_vdec_unused,
+        _file: &DrmFile,
     ) -> Result<u32> {
-        let this = file.inner();
-        let which = Which::from_user(req.engine).ok_or(EINVAL)?;
-        let len = req.batch_len as usize;
-        let limit = Delta::from_millis(req.timeout_ms.clamp(1, MAX_TIMEOUT_MS).into());
-
-        // One batch at a time: the engine is ours until the batch is done.
-        let mut engine = reg.engine.lock();
-        let (pml4, batch) = {
-            let mut guard = this.vm.lock();
-            let vm = (*guard).as_mut().ok_or(ENOENT)?;
-            // The handle is looked up in our own records, never in the DRM
-            // handle table, which can hold objects that are not ours.
-            let (address, size) = vm.lookup(req.handle).ok_or(ENOENT)?;
-            if len == 0 || len % 8 != 0 || len > size {
-                return Err(EINVAL);
-            }
-            // The engine is idle. Invalidate its translations, then release
-            // what the client unbound earlier.
-            engine.invalidate_tlb()?;
-            vm.reap();
-            (vm.pml4(), address)
-        };
-        // Without the vm lock, so that the client can close handles
-        // meanwhile; those buffers only become scratch for the GPU.
-        engine.execute(which, this.id, pml4, batch, limit)?;
-        Ok(0)
+        Err(ENODEV)
     }
 }

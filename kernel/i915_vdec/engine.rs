@@ -10,7 +10,10 @@
 //! global GTT, which unprivileged batches cannot address.
 
 use kernel::{
-    device::Bound,
+    device::{
+        Bound,
+        Device, //
+    },
     dma::Coherent,
     io::{
         io_read,
@@ -108,15 +111,12 @@ const LAYOUTS: [Layout; 3] = [
 /// One engine's memory and bookkeeping.
 struct Ring {
     hwsp: Coherent<[u32]>,
-    context: Coherent<[u32]>,
     ring: Coherent<[u32]>,
-    /// Global GTT address of the status page; context and ring follow it.
+    /// Global GTT address of the status page. A window for the context
+    /// image of the batch that is running follows it, then the ring.
     ggtt: u32,
-    /// The client whose batch ran last: the context image carries its state.
-    last_client: u64,
+    context_pages: usize,
     seqno: u32,
-    /// True until the context has run once: there is no saved state to restore.
-    fresh_context: bool,
 }
 
 impl Ring {
@@ -125,11 +125,59 @@ impl Ring {
     }
 
     fn ring_ggtt(&self) -> u32 {
-        self.context_ggtt() + (self.context.len() * 4) as u32
+        self.context_ggtt() + (self.context_pages * PAGE) as u32
+    }
+}
+
+/// The state of one context on one engine, as the engine saves and restores
+/// it: a per-process status page, then register state in a fixed layout,
+/// then (for the render engine) all of its pipeline state.
+pub(crate) struct ContextImage {
+    which: Which,
+    memory: Coherent<[u32]>,
+    /// True until the context has run once: there is no saved state to restore.
+    fresh: bool,
+}
+
+impl ContextImage {
+    pub(crate) fn new(dev: &Device<Bound>, which: Which) -> Result<Self> {
+        let layout = &LAYOUTS[which as usize];
+        let memory = Coherent::<u32>::zeroed_slice(dev, layout.context_pages * PAGE / 4, GFP_KERNEL_ACCOUNT)?;
+        let image = Self { which, memory, fresh: true };
+        let base = layout.base as u32;
+        let load_registers = |count: u32| 0x22 << 23 | (2 * count - 1) | 1 << 12 | 1 << 19;
+        image.reg(1, load_registers(13))?;
+        let first = [0x244u32, 0x34, 0x30, 0x38, 0x3c, 0x168, 0x140, 0x110, 0x1c0, 0x1c4, 0x1c8, 0x180, 0x2b4];
+        for (i, r) in first.into_iter().enumerate() {
+            image.reg(2 + 2 * i, base + r)?;
+        }
+        image.reg(0x21, load_registers(9))?;
+        let second = [0x3a8u32, 0x28c, 0x288, 0x284, 0x280, 0x27c, 0x278, 0x274, 0x270];
+        for (i, r) in second.into_iter().enumerate() {
+            image.reg(0x22 + 2 * i, base + r)?;
+        }
+        if which == Which::Render {
+            // The render engine's image goes on: two more register groups,
+            // then state the engine fills in itself when it first saves.
+            image.reg(0x34, load_registers(3))?;
+            for (i, r) in [0x1b0u32, 0x5a8, 0x5ac].into_iter().enumerate() {
+                image.reg(0x35 + 2 * i, base + r)?;
+            }
+            image.reg(0x41, 0x22 << 23 | 1)?;
+            image.reg(0x42, base + 0xc8)?;
+        } else {
+            image.reg(0x34, 0x0a << 23 | 1)?;
+        }
+        image.reg(0x61, masked_disable(STOP_RING))?;
+        Ok(image)
     }
 
-    fn context_reg(&self, index: usize, value: u32) -> Result {
-        io_write!(self.context, [try: CONTEXT_REGS + index], value);
+    pub(crate) fn which(&self) -> Which {
+        self.which
+    }
+
+    fn reg(&self, index: usize, value: u32) -> Result {
+        io_write!(self.memory, [try: CONTEXT_REGS + index], value);
         Ok(())
     }
 }
@@ -157,12 +205,10 @@ impl<'bound> Engine<'bound> {
             let before: usize = LAYOUTS[..index].iter().map(|l| 1 + l.context_pages + RING_PAGES).sum();
             Ok(Ring {
                 hwsp: words(1)?,
-                context: words(LAYOUTS[index].context_pages)?,
                 ring: words(RING_PAGES)?,
                 ggtt: GGTT_BASE + (before * PAGE) as u32,
-                last_client: 0,
+                context_pages: LAYOUTS[index].context_pages,
                 seqno: 0,
-                fresh_context: true,
             })
         };
         let mut engine =
@@ -233,21 +279,17 @@ impl<'bound> Engine<'bound> {
             self.bar.try_write64(scratch, GGTT_PTES + index * 8)?;
         }
 
-        // Per engine: status page, context, ring, in that order.
+        // Per engine: its status page, a window for context images (which
+        // stays on the scratch page until a batch runs), and its ring.
         let mut last = (0, 0);
-        for (layout, ring) in LAYOUTS.iter().zip(&self.rings) {
-            let objects = [
-                (ring.hwsp.dma_address(), 1),
-                (ring.context.dma_address(), layout.context_pages),
-                (ring.ring.dma_address(), RING_PAGES),
-            ];
-            let mut index = (ring.ggtt >> 12) as usize;
-            for (address, pages) in objects {
+        for ring in &self.rings {
+            let objects = [(ring.hwsp.dma_address(), 1, ring.ggtt), (ring.ring.dma_address(), RING_PAGES, ring.ring_ggtt())];
+            for (address, pages, at) in objects {
                 for page in 0..pages {
+                    let index = (at >> 12) as usize + page;
                     let pte = (address + (page * PAGE) as u64) | 1;
                     self.bar.try_write64(pte, GGTT_PTES + index * 8)?;
                     last = (index, pte);
-                    index += 1;
                 }
             }
         }
@@ -297,43 +339,21 @@ impl<'bound> Engine<'bound> {
         for slot in 0..NONPRIV_SLOTS {
             self.wr(base + RING_FORCE_TO_NONPRIV + 4 * slot, 0)?;
         }
-        self.init_context(which)
+        Ok(())
     }
 
-    /// Writes a pristine context image: a per-process status page, then
-    /// register state in the layout the engine saves and restores. Done at
-    /// start and whenever the client changes, so that no engine state set by
-    /// one client's batches is restored for another.
-    fn init_context(&mut self, which: Which) -> Result {
-        let base = LAYOUTS[which as usize].base as u32;
-        let ring = &mut self.rings[which as usize];
-        Self::zero(&ring.context)?;
-        let load_registers = |count: u32| 0x22 << 23 | (2 * count - 1) | 1 << 12 | 1 << 19;
-        ring.context_reg(1, load_registers(13))?;
-        let first = [0x244u32, 0x34, 0x30, 0x38, 0x3c, 0x168, 0x140, 0x110, 0x1c0, 0x1c4, 0x1c8, 0x180, 0x2b4];
-        for (i, r) in first.into_iter().enumerate() {
-            ring.context_reg(2 + 2 * i, base + r)?;
+    /// Points an engine's context window at `image`, or at the scratch page.
+    fn map_context(&self, which: Which, image: Option<&ContextImage>) -> Result {
+        let ring = &self.rings[which as usize];
+        let first = (ring.context_ggtt() >> 12) as usize;
+        for page in 0..ring.context_pages {
+            let pte = match image {
+                Some(image) => image.memory.dma_address() + (page * PAGE) as u64,
+                None => self.ggtt_scratch.dma_address(),
+            };
+            self.bar.try_write64(pte | 1, GGTT_PTES + (first + page) * 8)?;
         }
-        ring.context_reg(0x21, load_registers(9))?;
-        let second = [0x3a8u32, 0x28c, 0x288, 0x284, 0x280, 0x27c, 0x278, 0x274, 0x270];
-        for (i, r) in second.into_iter().enumerate() {
-            ring.context_reg(0x22 + 2 * i, base + r)?;
-        }
-        if which == Which::Render {
-            // The render engine's image goes on: two more register groups,
-            // then state the engine fills in itself when it first saves.
-            ring.context_reg(0x34, load_registers(3))?;
-            for (i, r) in [0x1b0u32, 0x5a8, 0x5ac].into_iter().enumerate() {
-                ring.context_reg(0x35 + 2 * i, base + r)?;
-            }
-            ring.context_reg(0x41, 0x22 << 23 | 1)?;
-            ring.context_reg(0x42, base + 0xc8)?;
-        } else {
-            ring.context_reg(0x34, 0x0a << 23 | 1)?;
-        }
-        ring.context_reg(0x61, masked_disable(STOP_RING))?;
-        ring.fresh_context = true;
-        Ok(())
+        self.flush_ggtt()
     }
 
     /// Resets an engine after a hang and brings it back up.
@@ -391,19 +411,17 @@ impl<'bound> Engine<'bound> {
         Ok(io_read!(ring.hwsp, [try: HWSP_SEQNO]) == seqno && Self::idle(ring)?)
     }
 
-    /// Runs the batch at GPU address `batch` on engine `which`, in the
-    /// address space whose top-level page table is at bus address `pml4`,
-    /// and waits for it. `ETIMEDOUT` if it did not finish within `limit`;
-    /// the engine has then been reset.
-    pub(crate) fn execute(&mut self, which: Which, client: u64, pml4: u64, batch: u64, limit: Delta) -> Result {
+    /// Runs the batch at GPU address `batch` in context `image`, on the
+    /// engine the image is for, in the address space whose top-level page
+    /// table is at bus address `pml4`, and waits for it. `ETIMEDOUT` if it
+    /// did not finish within `limit`; the engine has then been reset.
+    pub(crate) fn execute(&mut self, image: &mut ContextImage, pml4: u64, batch: u64, limit: Delta) -> Result {
         if self.dead {
             return Err(ENODEV);
         }
+        let which = image.which;
         self.invalidate_tlb()?;
-        if client != self.rings[which as usize].last_client {
-            self.init_context(which)?;
-            self.rings[which as usize].last_client = client;
-        }
+        self.map_context(which, Some(image))?;
         let layout = &LAYOUTS[which as usize];
         let ring = &mut self.rings[which as usize];
         ring.seqno = ring.seqno.wrapping_add(1);
@@ -424,14 +442,14 @@ impl<'bound> Engine<'bound> {
             io_write!(ring.ring, [try: i], word);
         }
 
-        let restore = if ring.fresh_context { masked_enable(1) } else { masked_disable(1) };
-        ring.context_reg(0x03, masked_enable(1 << 3) | restore)?;
-        ring.context_reg(0x05, 0)?;
-        ring.context_reg(0x07, (words.len() * 4) as u32)?;
-        ring.context_reg(0x09, ring.ring_ggtt())?;
-        ring.context_reg(0x0b, ((RING_PAGES - 1) * PAGE) as u32 | 1)?;
-        ring.context_reg(0x31, (pml4 >> 32) as u32)?;
-        ring.context_reg(0x33, pml4 as u32)?;
+        let restore = if image.fresh { masked_enable(1) } else { masked_disable(1) };
+        image.reg(0x03, masked_enable(1 << 3) | restore)?;
+        image.reg(0x05, 0)?;
+        image.reg(0x07, (words.len() * 4) as u32)?;
+        image.reg(0x09, ring.ring_ggtt())?;
+        image.reg(0x0b, ((RING_PAGES - 1) * PAGE) as u32 | 1)?;
+        image.reg(0x31, (pml4 >> 32) as u32)?;
+        image.reg(0x33, pml4 as u32)?;
 
         // Context descriptor: valid, privileged ring, 4-level tables, force a
         // restore (so the page tables are loaded afresh); context id 1; the
@@ -459,13 +477,27 @@ impl<'bound> Engine<'bound> {
                     self.rd(base + RING_TAIL).unwrap_or(0)
                 );
             }
+            // What the engine saved, if anything, is not to be trusted.
+            image.fresh = true;
             if self.recover(which).is_err() {
                 self.wedge();
+            } else {
+                let _ = self.map_context(which, None);
             }
             return Err(ETIMEDOUT);
         }
-        self.rings[which as usize].fresh_context = false;
-        Ok(())
+        image.fresh = false;
+        // The image belongs to its context again, which may free it.
+        self.map_context(which, None)
+    }
+
+    /// Reads the engine's running counter of time (for user-space queries).
+    pub(crate) fn timestamp(&self, which: Which) -> Result<u64> {
+        if self.dead {
+            return Err(ENODEV);
+        }
+        let base = LAYOUTS[which as usize].base;
+        Ok(self.rd(base + 0x358)? as u64 | (self.rd(base + 0x35c)? as u64) << 32)
     }
 
     /// Verifies that the engines still use the driver's status pages and

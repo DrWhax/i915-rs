@@ -34,6 +34,13 @@ grep -q FEAT_SYNCOBJ "$tree/rust/kernel/drm/driver.rs" || {
   sed -i 's|^    const FEAT_RENDER: bool = false;|&\n\n    /// Sets the `DRIVER_SYNCOBJ` feature: user space can create sync objects\n    /// on this device and pass them to the driver.\n    const FEAT_SYNCOBJ: bool = false;|' "$tree/rust/kernel/drm/driver.rs"
   sed -i 's|^        if T::FEAT_RENDER {|        if T::FEAT_SYNCOBJ {\n            features \|= drm::driver::FEAT_SYNCOBJ;\n        }\n\n&|' "$tree/rust/kernel/drm/device.rs"
 }
+# The DRM core must not put objects into handle tables that the Rust side
+# did not make: handle lookup assumes the driver's own object type. Dumb
+# buffers and imports of other devices' buffers are made by C helpers as
+# plain shmem objects, so a shmem-based Rust driver must not offer them.
+sed -i 's|^        gem_prime_import_sg_table: Some(bindings::drm_gem_shmem_prime_import_sg_table),|        gem_prime_import_sg_table: None,|; s|^        dumb_create: Some(bindings::drm_gem_shmem_dumb_create),|        dumb_create: None,|' "$tree/rust/kernel/drm/gem/shmem.rs"
+grep -q "dumb_create: Some\|import_sg_table: Some" "$tree/rust/kernel/drm/gem/shmem.rs" &&
+  { echo "could not patch the kernel's Rust GEM support" >&2; exit 1; }
 grep -q i915_drm "$tree/rust/uapi/uapi_helper.h" ||
   sed -i 's|^#include <uapi/drm/drm.h>|&\n#include <uapi/drm/i915_drm.h>|' "$tree/rust/uapi/uapi_helper.h"
 grep -q FEAT_SYNCOBJ "$tree/rust/kernel/drm/device.rs" && grep -q "pub mod syncobj" "$tree/rust/kernel/drm/mod.rs" ||

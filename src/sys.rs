@@ -119,27 +119,6 @@ pub const IOCTL_REQUESTS: [u32; 8] = [
     iowr::<GemMmapOffset>(DRM_COMMAND_BASE + 0x24),
 ];
 
-// The i915-vdec kernel driver (kernel/i915_vdec_drm.h).
-#[repr(C)]
-struct VdecGetparam {
-    param: u64,
-    value: u64,
-}
-#[repr(C)]
-struct VdecGemCreate {
-    size: u64,
-    handle: u32,
-    pad: u32,
-    gpu_addr: u64,
-    mmap_offset: u64,
-}
-#[repr(C)]
-struct VdecExec {
-    handle: u32,
-    batch_len: u32,
-    timeout_ms: u32,
-    engine: u32,
-}
 /// struct drm_version, with the pointers as the kernel sees them.
 #[repr(C)]
 struct DrmVersion {
@@ -154,16 +133,9 @@ struct DrmVersion {
     desc: *mut u8,
 }
 
-pub const VDEC_PARAM_CHIPSET_ID: u64 = 0;
-pub const VDEC_PARAM_SELF_CHECK: u64 = 2;
-
-/// Every ioctl request issued to the i915-vdec kernel driver.
-pub const VDEC_IOCTL_REQUESTS: [u32; 4] = [
-    iowr::<VdecGetparam>(DRM_COMMAND_BASE),
-    iowr::<VdecGemCreate>(DRM_COMMAND_BASE + 1),
-    iow::<VdecExec>(DRM_COMMAND_BASE + 2),
-    iow::<GemClose>(0x09),
-];
+/// A parameter only this project's kernel driver knows: has it verify the
+/// engines' registers (kernel/i915_vdec_drm.h).
+pub const PARAM_SELF_CHECK: i32 = 0x7664_0001;
 
 /// Name of the kernel driver behind a DRM device, for example `i915`.
 pub fn driver_name(fd: BorrowedFd) -> io::Result<String> {
@@ -204,27 +176,6 @@ pub fn dumb_create(fd: BorrowedFd, width: u32, height: u32) -> io::Result<u32> {
     let mut arg = CreateDumb { height, width, bpp: 32, flags: 0, handle: 0, pitch: 0, size: 0 };
     ioctl(fd, iowr::<CreateDumb>(0xb2), &mut arg)?;
     Ok(arg.handle)
-}
-
-pub fn vdec_getparam(fd: BorrowedFd, param: u64) -> io::Result<u64> {
-    let mut arg = VdecGetparam { param, value: 0 };
-    ioctl(fd, VDEC_IOCTL_REQUESTS[0], &mut arg)?;
-    Ok(arg.value)
-}
-
-/// Creates a buffer; returns its handle, its GPU address and the offset to
-/// map it at.
-pub fn vdec_gem_create(fd: BorrowedFd, size: u64) -> io::Result<(u32, u64, u64)> {
-    let mut arg = VdecGemCreate { size, handle: 0, pad: 0, gpu_addr: 0, mmap_offset: 0 };
-    ioctl(fd, VDEC_IOCTL_REQUESTS[1], &mut arg)?;
-    Ok((arg.handle, arg.gpu_addr, arg.mmap_offset))
-}
-
-/// Runs a batch and waits for it; `TimedOut` if the GPU did not finish.
-/// `engine`: 0 for video decode, 1 for video enhancement.
-pub fn vdec_exec(fd: BorrowedFd, handle: u32, batch_len: u32, timeout_ms: u32, engine: u32) -> io::Result<()> {
-    let mut arg = VdecExec { handle, batch_len, timeout_ms, engine };
-    ioctl(fd, VDEC_IOCTL_REQUESTS[2], &mut arg)
 }
 
 fn ioctl<T>(fd: BorrowedFd, request: u32, arg: &mut T) -> io::Result<()> {

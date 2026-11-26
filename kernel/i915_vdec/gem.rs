@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! Buffers: shmem-backed GEM objects, each bound into the address space of
-//! the client that created it for as long as that client holds its handle.
+//! Buffers: shmem-backed GEM objects. A client binds a buffer into its own
+//! address space when it submits a batch that uses it, and loses the binding
+//! when it closes its handle.
 
 use kernel::{
     drm::gem::{
@@ -17,41 +18,21 @@ use crate::driver::{
 };
 
 #[pin_data]
-pub(crate) struct BoData {
-    /// Identity of the client that created the buffer.
-    pub(crate) owner: u64,
-    /// First page of the buffer in that client's address space.
-    pub(crate) page: u32,
-}
-
-pub(crate) struct BoArgs {
-    pub(crate) owner: u64,
-    pub(crate) page: u32,
-}
+pub(crate) struct BoData {}
 
 impl gem::DriverObject for BoData {
     type Driver = VdecDrmDriver;
-    type Args = BoArgs;
+    type Args = ();
 
-    fn new(_dev: &VdecDevice, _size: usize, args: BoArgs) -> impl PinInit<Self, Error> {
-        try_pin_init!(Self { owner: args.owner, page: args.page })
+    fn new(_dev: &VdecDevice, _size: usize, _args: ()) -> impl PinInit<Self, Error> {
+        try_pin_init!(Self {})
     }
 
-    /// A handle is being created. Only the creating client may have one: the
-    /// buffer lives in that client's address space and nowhere else.
-    fn open(obj: &Bo, file: &gem::DriverFile<Self>) -> Result {
-        if file.inner().id() == obj.owner {
-            Ok(())
-        } else {
-            Err(EACCES)
-        }
-    }
-
-    /// The client closed its handle: the GPU loses the buffer.
+    /// The client closed a handle to the buffer: the GPU loses it in that
+    /// client's address space. (Should the client hold another handle, the
+    /// next batch that names the buffer binds it again.)
     fn close(obj: &Bo, file: &gem::DriverFile<Self>) {
-        if file.inner().id() == obj.owner {
-            file.inner().unbind(obj);
-        }
+        file.inner().unbind(obj);
     }
 }
 

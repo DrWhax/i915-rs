@@ -303,9 +303,10 @@ fn unprivileged_batch_cannot_jump_into_the_global_gtt() {
     dev.self_check().unwrap();
 }
 
-/// The DRM core can put buffers into a client's handle table that are not
-/// the kernel driver's own objects ("dumb" buffers on the card node). The
-/// driver must refuse to run them, not mistake them for its own.
+/// Buffers that are not the kernel driver's own objects ("dumb" buffers on
+/// the card node) must not get into a client's handle table, where the
+/// driver would mistake them for its own: creating one must fail, and if it
+/// does not, running it must.
 #[test]
 fn kernel_driver_rejects_handles_it_did_not_create() {
     let render = device();

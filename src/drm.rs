@@ -31,8 +31,6 @@ enum Storage {
     I915 { handle: u32, mapping: RefCell<Option<sys::Mapping>> },
     /// An extent of the native driver's arena.
     Native { offset: usize },
-    /// A buffer of the i915-vdec kernel driver, mapped at `mmap_offset`.
-    Kernel { handle: u32, mmap_offset: u64, mapping: RefCell<Option<sys::Mapping>> },
 }
 
 /// An idle buffer waiting to be handed out again.
@@ -43,10 +41,10 @@ struct Idle {
 }
 
 enum Backend {
-    I915 { file: File, next_va: Cell<u64> },
+    /// A kernel driver that speaks the i915 interface: i915 itself, or this
+    /// project's own i915-vdec (`own`).
+    I915 { file: File, next_va: Cell<u64>, own: bool },
     Native(Box<RefCell<Gpu>>),
-    /// The i915-vdec kernel driver.
-    Kernel { file: File },
 }
 
 struct Inner {
@@ -66,9 +64,6 @@ impl Inner {
                 let _ = sys::gem_close(file.as_fd(), handle);
             }
             (Backend::Native(gpu), Storage::Native { offset }) => gpu.borrow_mut().release(offset, size as usize),
-            (Backend::Kernel { file }, Storage::Kernel { handle, .. }) => {
-                let _ = sys::gem_close(file.as_fd(), handle);
-            }
             _ => unreachable!("buffer from another backend"),
         }
     }
@@ -94,15 +89,14 @@ impl Device {
             Backend::Native(Box::new(RefCell::new(Gpu::open(sysfs, arena)?)))
         } else {
             let file = OpenOptions::new().read(true).write(true).open(path)?;
-            if sys::driver_name(file.as_fd())? == "i915-vdec" {
-                return Ok(Self::with(Backend::Kernel { file }));
-            }
             for (param, what) in [(sys::PARAM_HAS_BSD, "video engine"), (sys::PARAM_HAS_EXEC_SOFTPIN, "softpin")] {
                 if sys::getparam(file.as_fd(), param)? == 0 {
                     return Err(io::Error::new(io::ErrorKind::Unsupported, format!("device has no {what}")));
                 }
             }
-            Backend::I915 { file, next_va: Cell::new(VA_START) }
+            // Only this project's driver knows the self-check parameter.
+            let own = sys::getparam(file.as_fd(), sys::PARAM_SELF_CHECK).is_ok();
+            Backend::I915 { file, next_va: Cell::new(VA_START), own }
         };
         Ok(Self::with(backend))
     }
@@ -128,7 +122,6 @@ impl Device {
         use std::os::fd::AsRawFd;
         match &self.0.backend {
             Backend::I915 { file, .. } => Some((file.as_raw_fd(), &sys::IOCTL_REQUESTS)),
-            Backend::Kernel { file } => Some((file.as_raw_fd(), &sys::VDEC_IOCTL_REQUESTS)),
             Backend::Native(gpu) => gpu.borrow().sandbox_ioctl(),
         }
     }
@@ -138,7 +131,7 @@ impl Device {
     pub fn sandbox_mmap_fd(&self) -> Option<std::os::fd::RawFd> {
         use std::os::fd::AsRawFd;
         match &self.0.backend {
-            Backend::I915 { file, .. } | Backend::Kernel { file } => Some(file.as_raw_fd()),
+            Backend::I915 { file, .. } => Some(file.as_raw_fd()),
             Backend::Native(_) => None,
         }
     }
@@ -158,7 +151,7 @@ impl Device {
     /// for the GPU, for building a sandbox policy.
     pub fn sandbox_wait_fd(&self) -> Option<std::os::fd::RawFd> {
         match &self.0.backend {
-            Backend::I915 { .. } | Backend::Kernel { .. } => None,
+            Backend::I915 { .. } => None,
             Backend::Native(gpu) => gpu.borrow().wait_fd(),
         }
     }
@@ -167,7 +160,6 @@ impl Device {
     pub fn chipset_id(&self) -> io::Result<u32> {
         match &self.0.backend {
             Backend::I915 { file, .. } => Ok(sys::getparam(file.as_fd(), sys::PARAM_CHIPSET_ID)? as u32),
-            Backend::Kernel { file } => Ok(sys::vdec_getparam(file.as_fd(), sys::VDEC_PARAM_CHIPSET_ID)? as u32),
             Backend::Native(_) => Err(io::Error::new(io::ErrorKind::Unsupported, "not available on the native driver")),
         }
     }
@@ -179,7 +171,7 @@ impl Device {
     pub fn self_check(&self) -> io::Result<()> {
         match &self.0.backend {
             Backend::Native(gpu) => gpu.borrow().self_check(),
-            Backend::Kernel { file } => sys::vdec_getparam(file.as_fd(), sys::VDEC_PARAM_SELF_CHECK).map(|_| ()),
+            Backend::I915 { file, own: true, .. } => sys::getparam(file.as_fd(), sys::PARAM_SELF_CHECK).map(|_| ()),
             Backend::I915 { .. } => Err(io::Error::new(io::ErrorKind::Unsupported, "i915 offers no self-check")),
         }
     }
@@ -189,11 +181,12 @@ impl Device {
     /// batch. Returns the two results (creation, execution).
     #[doc(hidden)]
     pub fn exec_foreign_buffer(&self) -> io::Result<io::Result<()>> {
-        let Backend::Kernel { file } = &self.0.backend else {
+        let Backend::I915 { file, own: true, .. } = &self.0.backend else {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "not the i915-vdec driver"));
         };
         let handle = sys::dumb_create(file.as_fd(), 64, 64)?;
-        let ran = sys::vdec_exec(file.as_fd(), handle, 8, 100, 0);
+        let object = sys::ExecObject { handle, gpu_addr: VA_START, write: false };
+        let ran = sys::execbuffer2(file.as_fd(), 0, sys::EXEC_BSD, &[object], 8);
         let _ = sys::gem_close(file.as_fd(), handle);
         Ok(ran)
     }
@@ -202,15 +195,15 @@ impl Device {
     /// recovery and confinement; false when this project's own driver
     /// (native or i915-vdec) is in charge.
     pub fn is_i915(&self) -> bool {
-        matches!(self.0.backend, Backend::I915 { .. })
+        matches!(self.0.backend, Backend::I915 { own: false, .. })
     }
 
     /// GPU address of the first buffer a client can have (not through i915).
     pub fn first_address(&self) -> Option<u64> {
         match &self.0.backend {
-            Backend::I915 { .. } => None,
-            // Both lay address spaces out the same way.
-            Backend::Native(_) | Backend::Kernel { .. } => Some(crate::native::gpu::VA_BASE),
+            Backend::I915 { own: false, .. } => None,
+            Backend::I915 { own: true, .. } => Some(VA_START),
+            Backend::Native(_) => Some(crate::native::gpu::VA_BASE),
         }
     }
 
@@ -228,7 +221,7 @@ impl Device {
     /// batch, since it may then still be using buffers we think are idle.
     pub fn stop_reuse(&self) {
         // The native and i915-vdec drivers reset the engine on a hang, so nothing is in use.
-        if matches!(self.0.backend, Backend::I915 { .. }) {
+        if self.is_i915() {
             self.0.reuse.set(false);
         }
     }
@@ -263,7 +256,7 @@ impl Device {
         }
         drop(pool);
         let (gpu_addr, storage) = match &self.0.backend {
-            Backend::I915 { file, next_va } => {
+            Backend::I915 { file, next_va, .. } => {
                 let handle = sys::gem_create(file.as_fd(), size)?;
                 // Bump allocation with a guard page; an address stays with its buffer for life.
                 let gpu_addr = next_va.get();
@@ -281,18 +274,6 @@ impl Device {
                     }
                 };
                 (Gpu::gpu_addr(offset), Storage::Native { offset })
-            }
-            Backend::Kernel { file } => {
-                let first = sys::vdec_gem_create(file.as_fd(), size);
-                let (handle, gpu_addr, mmap_offset) = match first {
-                    Ok(created) => created,
-                    Err(_) => {
-                        // Out of address space or memory: give up the idle buffers and try once more.
-                        self.drain_pool();
-                        sys::vdec_gem_create(file.as_fd(), size)?
-                    }
-                };
-                (gpu_addr, Storage::Kernel { handle, mmap_offset, mapping: RefCell::new(None) })
             }
         };
         Ok(Bo { dev: self.clone(), size, gpu_addr, fixed: false, storage: Some(storage) })
@@ -317,9 +298,8 @@ impl Device {
     pub fn create_context(&self) -> io::Result<Context> {
         let id = match &self.0.backend {
             Backend::I915 { file, .. } => Some(sys::context_create(file.as_fd())?),
-            // The native driver has a single context, made at start-up; the
-            // i915-vdec driver keeps one per open device.
-            Backend::Native(_) | Backend::Kernel { .. } => None,
+            // The native driver has a single context, made at start-up.
+            Backend::Native(_) => None,
         };
         Ok(Context { dev: self.clone(), id })
     }
@@ -414,14 +394,6 @@ impl Bo {
                 f(Cpu::Mapping(m))
             }
             (Backend::Native(gpu), Storage::Native { offset: base }) => f(Cpu::Arena(&gpu.borrow(), *base)),
-            (Backend::Kernel { file }, Storage::Kernel { mmap_offset, mapping, .. }) => {
-                let mut slot = mapping.borrow_mut();
-                let m = match slot.as_mut() {
-                    Some(m) => m,
-                    None => slot.insert(sys::Mapping::at_offset(file.as_fd(), *mmap_offset, self.size as usize)?),
-                };
-                f(Cpu::Mapping(m))
-            }
             _ => unreachable!("buffer from another backend"),
         }
     }
@@ -431,8 +403,7 @@ impl Bo {
     /// kernel objects.
     pub fn export_dmabuf(&self) -> io::Result<std::os::fd::OwnedFd> {
         match (&self.dev.0.backend, self.storage.as_ref().expect("live buffer")) {
-            (Backend::I915 { file, .. }, Storage::I915 { handle, .. })
-            | (Backend::Kernel { file }, Storage::Kernel { handle, .. }) => sys::prime_handle_to_fd(file.as_fd(), *handle),
+            (Backend::I915 { file, .. }, Storage::I915 { handle, .. }) => sys::prime_handle_to_fd(file.as_fd(), *handle),
             _ => Err(io::Error::new(io::ErrorKind::Unsupported, "buffers of the native driver cannot be exported")),
         }
     }
@@ -497,7 +468,7 @@ impl Context {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad batch length"));
         }
         match (&self.dev.0.backend, self.id) {
-            (Backend::I915 { file, .. }, Some(id)) => {
+            (Backend::I915 { file, own, .. }, Some(id)) => {
                 let handle = |bo: &Bo| match bo.storage.as_ref().expect("live buffer") {
                     Storage::I915 { handle, .. } => *handle,
                     _ => unreachable!("buffer from another backend"),
@@ -518,25 +489,21 @@ impl Context {
                     Engine::Enhance => sys::EXEC_VEBOX,
                     Engine::Render => sys::EXEC_RENDER,
                 };
-                sys::execbuffer2(file.as_fd(), id, ring, &objects, batch_len)
+                let ran = sys::execbuffer2(file.as_fd(), id, ring, &objects, batch_len);
+                // Our own driver waits for the batch, and reports one that hung
+                // (after resetting the engine) the way i915 reports a lost GPU.
+                match ran {
+                    Err(e) if *own && e.raw_os_error() == Some(libc::EIO) => {
+                        Err(io::Error::new(io::ErrorKind::TimedOut, "the GPU did not finish the batch"))
+                    }
+                    other => other,
+                }
             }
             // Every live buffer is already mapped for the engine.
             (Backend::Native(_), _) if engine != Engine::Video => {
                 Err(io::Error::new(io::ErrorKind::Unsupported, "this driver does not run the enhancement engine yet"))
             }
             (Backend::Native(gpu), _) => gpu.borrow_mut().execute(batch.gpu_addr, NATIVE_TIMEOUT),
-            // So is it with the i915-vdec driver, which also waits for the batch.
-            (Backend::Kernel { file }, _) => match batch.storage.as_ref().expect("live buffer") {
-                Storage::Kernel { handle, .. } => {
-                    let which = match engine {
-                        Engine::Video => 0,
-                        Engine::Enhance => 1,
-                        Engine::Render => 2,
-                    };
-                    sys::vdec_exec(file.as_fd(), *handle, batch_len, NATIVE_TIMEOUT.as_millis() as u32, which)
-                }
-                _ => unreachable!("buffer from another backend"),
-            },
             _ => unreachable!("context from another backend"),
         }
     }

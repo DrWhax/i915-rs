@@ -88,7 +88,7 @@ impl pci::Driver for VdecPciDriver {
         // which the driver core drops when the device is unbound; it is
         // never leaked, so the registration data cannot outlive `'bound`.
         let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, reg_data, 0)? };
-        dev_info!(pdev, "video engine ready\n");
+        dev_info!(pdev, "render, video and enhancement engines ready\n");
         Ok(VdecData { _reg: reg, engine })
     }
 
@@ -100,11 +100,13 @@ impl pci::Driver for VdecPciDriver {
 }
 
 const INFO: drm::DriverInfo = drm::DriverInfo {
-    major: 0,
-    minor: 1,
+    // Mesa picks its Intel drivers by this name, and i915's interface is
+    // what this driver speaks.
+    major: 1,
+    minor: 6,
     patchlevel: 0,
-    name: c"i915-vdec",
-    desc: c"Video decode on Intel Gen12 graphics",
+    name: c"i915",
+    desc: c"Intel Graphics (i915-vdec, Rust)",
 };
 
 #[vtable]
@@ -117,10 +119,70 @@ impl drm::Driver for VdecDrmDriver {
 
     const INFO: drm::DriverInfo = INFO;
     const FEAT_RENDER: bool = true;
+    const FEAT_SYNCOBJ: bool = true;
 
+    // One entry per i915 ioctl number (see i915_vdec_drm.h).
     kernel::declare_drm_ioctls! {
-        (I915_VDEC_GETPARAM, drm_i915_vdec_getparam, ioctl::RENDER_ALLOW, File::getparam),
-        (I915_VDEC_GEM_CREATE, drm_i915_vdec_gem_create, ioctl::RENDER_ALLOW, File::gem_create),
-        (I915_VDEC_EXEC, drm_i915_vdec_exec, ioctl::RENDER_ALLOW, File::exec),
+        (I915_VDEC_00, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_01, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_02, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_03, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_04, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_05, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_06, drm_i915_getparam, ioctl::RENDER_ALLOW, File::getparam),
+        (I915_VDEC_07, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_08, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_09, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_0A, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_0B, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_0C, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_0D, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_0E, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_0F, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_10, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_11, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_12, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_13, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_14, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_15, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_16, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_17, drm_i915_gem_busy, ioctl::RENDER_ALLOW, File::gem_busy),
+        (I915_VDEC_18, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_19, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_1A, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_1B, drm_i915_gem_create, ioctl::RENDER_ALLOW, File::gem_create),
+        (I915_VDEC_1C, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_1D, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_1E, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_1F, drm_i915_gem_set_domain, ioctl::RENDER_ALLOW, File::set_domain),
+        (I915_VDEC_20, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_21, drm_i915_gem_set_tiling, ioctl::RENDER_ALLOW, File::set_tiling),
+        (I915_VDEC_22, drm_i915_gem_get_tiling, ioctl::RENDER_ALLOW, File::get_tiling),
+        (I915_VDEC_23, drm_i915_gem_get_aperture, ioctl::RENDER_ALLOW, File::get_aperture),
+        (I915_VDEC_24, drm_i915_gem_mmap_offset, ioctl::RENDER_ALLOW, File::mmap_offset),
+        (I915_VDEC_25, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_26, drm_i915_gem_madvise, ioctl::RENDER_ALLOW, File::madvise),
+        (I915_VDEC_27, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_28, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_29, drm_i915_gem_execbuffer2, ioctl::RENDER_ALLOW, File::execbuffer2),
+        (I915_VDEC_2A, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_2B, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_2C, drm_i915_gem_wait, ioctl::RENDER_ALLOW, File::gem_wait),
+        (I915_VDEC_2D, drm_i915_gem_context_create_ext, ioctl::RENDER_ALLOW, File::context_create_ext),
+        (I915_VDEC_2E, drm_i915_gem_context_destroy, ioctl::RENDER_ALLOW, File::context_destroy),
+        (I915_VDEC_2F, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_30, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_31, drm_i915_reg_read, ioctl::RENDER_ALLOW, File::reg_read),
+        (I915_VDEC_32, drm_i915_reset_stats, ioctl::RENDER_ALLOW, File::reset_stats),
+        (I915_VDEC_33, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_34, drm_i915_gem_context_param, ioctl::RENDER_ALLOW, File::context_getparam),
+        (I915_VDEC_35, drm_i915_gem_context_param, ioctl::RENDER_ALLOW, File::context_setparam),
+        (I915_VDEC_36, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_37, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_38, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_VDEC_39, drm_i915_query, ioctl::RENDER_ALLOW, File::query),
+        (I915_VDEC_3A, drm_i915_gem_vm_control, ioctl::RENDER_ALLOW, File::vm_create),
+        (I915_VDEC_3B, drm_i915_gem_vm_control, ioctl::RENDER_ALLOW, File::vm_destroy),
+        (I915_VDEC_3C, drm_i915_gem_create_ext, ioctl::RENDER_ALLOW, File::gem_create_ext),
     }
 }
