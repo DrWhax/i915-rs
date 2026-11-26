@@ -19,6 +19,7 @@ pub mod mfx;
 pub mod native;
 #[cfg(feature = "sandbox")]
 pub mod sandbox;
+pub mod sfc;
 pub mod stateless;
 pub mod surface;
 mod sys;

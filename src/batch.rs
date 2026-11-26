@@ -1,6 +1,6 @@
 //! Command buffer under construction.
 
-use crate::drm::{Access, Bo, Context, Device};
+use crate::drm::{Access, Bo, Context, Device, Engine};
 use crate::error::{Error, Result};
 use std::io;
 
@@ -56,7 +56,12 @@ impl<'a> Batch<'a> {
     }
 
     /// Terminates the batch, runs it on the video engine and waits for it.
-    pub fn run(mut self, dev: &Device, ctx: &Context, timeout_ns: i64) -> Result<()> {
+    pub fn run(self, dev: &Device, ctx: &Context, timeout_ns: i64) -> Result<()> {
+        self.run_on(dev, ctx, Engine::Video, timeout_ns)
+    }
+
+    /// Like [`Batch::run`], on the engine named.
+    pub fn run_on(mut self, dev: &Device, ctx: &Context, engine: Engine, timeout_ns: i64) -> Result<()> {
         self.words.push(MI_BATCH_BUFFER_END);
         if self.words.len() % 2 == 1 {
             self.words.push(MI_NOOP);
@@ -66,7 +71,7 @@ impl<'a> Batch<'a> {
         bo.map()?.write(0, &bytes)?;
         let access: Vec<Access> =
             self.buffers.iter().map(|&(b, w)| if w { Access::Write(b) } else { Access::Read(b) }).collect();
-        ctx.exec_video(&bo, bytes.len() as u32, &access)?;
+        ctx.exec(engine, &bo, bytes.len() as u32, &access)?;
         if !bo.wait(timeout_ns)? {
             dev.stop_reuse();
             return Err(Error::Io(io::Error::new(io::ErrorKind::TimedOut, "GPU did not finish the batch")));
