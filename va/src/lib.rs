@@ -134,6 +134,7 @@ unsafe extern "C" fn query_config_entrypoints(
 /// The value of a configuration attribute for a profile, or "not supported".
 fn attribute(profile: VAProfile, kind: VAConfigAttribType) -> u32 {
     match kind {
+        VAConfigAttribType_VAConfigAttribRTFormat if profile == VAProfile_VAProfileHEVCMain10 => VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10,
         VAConfigAttribType_VAConfigAttribRTFormat if profile == VAProfile_VAProfileAV1Profile0 => {
             VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10
         }

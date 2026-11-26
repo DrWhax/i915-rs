@@ -35,7 +35,8 @@ pub type Outcome<T> = Result<T, Status>;
 /// The pseudo-profile of video processing (scaling and format conversion).
 pub const PROCESSING: ffi::VAProfile = ffi::VAProfile_VAProfileNone;
 
-pub const PROFILES: [ffi::VAProfile; 7] = [
+pub const PROFILES: [ffi::VAProfile; 8] = [
+    ffi::VAProfile_VAProfileHEVCMain10,
     ffi::VAProfile_VAProfileHEVCMain,
     ffi::VAProfile_VAProfileVP9Profile0,
     PROCESSING,
@@ -405,7 +406,7 @@ impl Driver {
             self.decode_av1(target, &picture)
         } else if picture.profile == ffi::VAProfile_VAProfileVP9Profile0 {
             self.decode_vp9(target, &picture)
-        } else if picture.profile == ffi::VAProfile_VAProfileHEVCMain {
+        } else if picture.profile == ffi::VAProfile_VAProfileHEVCMain || picture.profile == ffi::VAProfile_VAProfileHEVCMain10 {
             self.decode_hevc(target, &picture)
         } else {
             let decoded = self.prepare_h264(target, &picture).and_then(|()| self.decode_h264(target, &picture));
@@ -480,6 +481,7 @@ impl Driver {
                 let (buffer, layout) = decoded.surface();
                 (buffer, layout, decoded.size())
             }
+            _ if source.hevc.as_ref().is_some_and(|d| d.bit_depth() > 8) => return Err(Unsupported("processing of 10-bit pictures")),
             _ if source.hevc.is_some() => {
                 let decoded = source.hevc.as_ref().expect("checked");
                 let (buffer, layout) = decoded.surface();
@@ -929,6 +931,7 @@ impl Driver {
         let target = self.surfaces.get(&id).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
         Ok(match &target.av1 {
             _ if target.rgb => ffi::VA_FOURCC_BGRA,
+            _ if target.hevc.as_ref().is_some_and(|d| d.bit_depth() > 8) => ffi::VA_FOURCC_P010,
             Some((decoded, _)) if decoded.bit_depth() > 8 => ffi::VA_FOURCC_P010,
             _ => ffi::VA_FOURCC_NV12,
         })
@@ -966,7 +969,8 @@ impl Driver {
                 let decoded = target.hevc.as_ref().expect("checked");
                 let decoder = self.hevc.as_mut().ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
                 let frame = decoder.read(decoded, [0; 4]).map_err(failed)?;
-                (frame.nv12, frame.width as usize, frame.height as usize, 1)
+                let sample = if frame.bit_depth > 8 { 2 } else { 1 };
+                (frame.nv12, frame.width as usize, frame.height as usize, sample)
             }
             (Some((decoded, grain)), _) => {
                 let decoder = self.av1.as_mut().ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
@@ -1027,7 +1031,7 @@ impl Driver {
                 let decoded = target.hevc.as_ref().expect("checked");
                 let (picture, layout) = decoded.surface();
                 let (w, h) = decoded.size();
-                Some((picture, layout, w, h, 1))
+                Some((picture, layout, w, h, if decoded.bit_depth() > 8 { 2 } else { 1 }))
             }
             (Some((decoded, None)), _) => {
                 let (picture, layout) = decoded.surface();

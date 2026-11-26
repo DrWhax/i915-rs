@@ -521,9 +521,9 @@ impl Vp9Decoder {
         hcp::force_wakeup(&mut batch);
         hcp::vd_control_initialize(&mut batch);
         hcp::pipe_mode_select_vp9(&mut batch);
-        hcp::surface_state(&mut batch, hcp::SURFACE_DECODED, layout.pitch, layout.aligned_height);
+        hcp::surface_state(&mut batch, hcp::SURFACE_DECODED, layout.pitch, layout.aligned_height, false);
         for (r, id) in refs.iter().zip([hcp::SURFACE_LAST, hcp::SURFACE_GOLDEN, hcp::SURFACE_ALTERNATE]) {
-            hcp::surface_state(&mut batch, id, r.layout.pitch, r.layout.aligned_height);
+            hcp::surface_state(&mut batch, id, r.layout.pitch, r.layout.aligned_height, false);
         }
         let reference_buffers = match refs.as_slice() {
             [last, golden, alternate] => [&last.surface, &golden.surface, &alternate.surface],

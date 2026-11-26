@@ -1,4 +1,5 @@
-//! HEVC pictures decoded from parsed parameters: Main profile (8 bit, 4:2:0).
+//! HEVC pictures decoded from parsed parameters: the Main and Main 10
+//! profiles (4:2:0, 8 or 10 bits).
 //!
 //! This is the part of an HEVC decoder that talks to the hardware. It is
 //! given what the parameter sets and slice headers of a picture say, the
@@ -29,6 +30,7 @@ struct Picture {
     motion: Bo,
     width: u32,
     height: u32,
+    bit_depth: u8,
 }
 
 /// A decoded picture, to pass back as a reference and to read.
@@ -40,6 +42,11 @@ impl Decoded {
         (self.0.width, self.0.height)
     }
 
+    pub fn bit_depth(&self) -> u8 {
+        self.0.bit_depth
+    }
+
+    /// The buffer and its layout (widths in bytes: two per sample above 8 bits).
     pub fn surface(&self) -> (&Bo, &Nv12Layout) {
         (&self.0.surface, &self.0.layout)
     }
@@ -62,7 +69,6 @@ pub struct ScalingLists {
 pub struct HevcParams {
     pub width: u32,
     pub height: u32,
-    pub bit_depth: u32,
     pub chroma_format_idc: u32,
     pub pic: HevcPic,
     /// Widths of the tile columns and heights of the tile rows, in coding
@@ -94,7 +100,7 @@ pub struct HevcSlice {
 }
 
 struct Scratch {
-    key: (u32, u32),
+    key: (u32, u32, bool),
     deblock: [Bo; 3],
     metadata: [Bo; 3],
     offset_filter: [Bo; 3],
@@ -134,7 +140,8 @@ impl HevcDecoder {
         if left + right >= p.width || top + bottom >= p.height {
             return invalid("HEVC cropping");
         }
-        let crop = [left, p.layout.width - p.width + right, top, p.layout.height - p.height + bottom];
+        let sample = if p.bit_depth > 8 { 2 } else { 1 };
+        let crop = [left * sample, p.layout.width - (p.width - right) * sample, top, p.layout.height - p.height + bottom];
         let mut nv12 = self.spare.pop().unwrap_or_default();
         let map = p.surface.map()?;
         let done = match p.layout.detile_direct(p.surface.size(), |band, out| map.scatter(band, out), crop, &mut nv12)? {
@@ -142,25 +149,27 @@ impl HevcDecoder {
             None => {
                 nv12.clear();
                 let read = |at: usize, into: &mut [u8]| map.read(at, into);
-                p.layout.detile(p.surface.size(), read, crop, 1, &mut self.detile, &mut nv12)?
+                p.layout.detile(p.surface.size(), read, crop, sample, &mut self.detile, &mut nv12)?
             }
         };
         if !done {
             return invalid("HEVC picture size");
         }
-        Ok(Frame { width: p.width - left - right, height: p.height - top - bottom, bit_depth: 8, nv12 })
+        Ok(Frame { width: p.width - left - right, height: p.height - top - bottom, bit_depth: p.bit_depth, nv12 })
     }
 
-    fn scratch(&mut self, width: u32, height: u32) -> Result<()> {
-        let key = (width, height);
+    fn scratch(&mut self, width: u32, height: u32, ten_bit: bool) -> Result<()> {
+        let key = (width, height, ten_bit);
         if self.scratch.as_ref().is_some_and(|s| s.key == key) {
             return Ok(());
         }
         // Generous for every buffer: iHD's sizes come to at most 64 bytes
         // per column of pixels for the row buffers and 80 per row for the
         // column buffers.
-        let rows = || self.dev.create_bo(width.next_multiple_of(64) as u64 * 128 + 16384);
-        let columns = || self.dev.create_bo(height.next_multiple_of(64) as u64 * 160 + 16384);
+        // (Twice that for ten-bit samples.)
+        let wide = if ten_bit { 2 } else { 1 };
+        let rows = || self.dev.create_bo(width.next_multiple_of(64) as u64 * 128 * wide + 16384);
+        let columns = || self.dev.create_bo(height.next_multiple_of(64) as u64 * 160 * wide + 16384);
         self.scratch = Some(Scratch {
             key,
             deblock: [rows()?, rows()?, columns()?],
@@ -181,10 +190,12 @@ impl HevcDecoder {
         data: &[u8],
         reuse: Option<Bo>,
     ) -> Result<Decoded> {
-        if p.bit_depth != 8 || p.chroma_format_idc != 1 {
-            return Err(Error::Unsupported("HEVC other than 8-bit 4:2:0"));
-        }
         let pic = &p.pic;
+        let depth_fits = pic.bit_depth_luma == pic.bit_depth_chroma && (pic.bit_depth_luma == 8 || pic.bit_depth_luma == 10);
+        if !depth_fits || p.chroma_format_idc != 1 {
+            return Err(Error::Unsupported("HEVC other than 4:2:0 with 8 or 10 bits"));
+        }
+        let ten_bit = pic.bit_depth_luma > 8;
         // Block sizes, as the specification bounds them.
         if !(3..=6).contains(&pic.log2_min_cb) || !(4..=6).contains(&pic.log2_ctb) || pic.log2_min_cb > pic.log2_ctb {
             return invalid("HEVC coding block sizes");
@@ -228,7 +239,7 @@ impl HevcDecoder {
         if references.len() > MAX_REFERENCES {
             return Err(Error::Unsupported("HEVC pictures with more than eight references"));
         }
-        if references.iter().any(|r| r.picture.size() != (p.width, p.height)) {
+        if references.iter().any(|r| r.picture.size() != (p.width, p.height) || r.picture.bit_depth() as u32 != pic.bit_depth_luma) {
             return invalid("HEVC reference of another size");
         }
         if slices.is_empty() || slices.len() > MAX_SLICES || data.len() > 64 << 20 {
@@ -289,14 +300,14 @@ impl HevcDecoder {
         }
 
         // Buffers.
-        let layout = Nv12Layout::new(p.width, p.height);
+        let layout = Nv12Layout::new(p.width * if ten_bit { 2 } else { 1 }, p.height);
         let surface = match reuse {
             Some(buffer) if buffer.size() >= layout.size() => buffer,
             _ => self.dev.create_bo(layout.size())?,
         };
         let motion_units = (p.width.div_ceil(64) * p.height.div_ceil(16)).next_multiple_of(2);
         let motion = self.dev.create_bo(motion_units as u64 * 64 * 2)?;
-        self.scratch(p.width, p.height)?;
+        self.scratch(p.width, p.height, ten_bit)?;
         let bitstream = self.dev.create_bo(data.len().next_multiple_of(4096) as u64)?;
         bitstream.map()?.write(0, data)?;
 
@@ -305,8 +316,8 @@ impl HevcDecoder {
         hcp::force_wakeup(&mut batch);
         hcp::vd_control_initialize(&mut batch);
         hcp::pipe_mode_select_hevc(&mut batch);
-        hcp::surface_state(&mut batch, hcp::SURFACE_DECODED, layout.pitch, layout.aligned_height);
-        hcp::surface_state(&mut batch, hcp::SURFACE_REFERENCES, layout.pitch, layout.aligned_height);
+        hcp::surface_state(&mut batch, hcp::SURFACE_DECODED, layout.pitch, layout.aligned_height, ten_bit);
+        hcp::surface_state(&mut batch, hcp::SURFACE_REFERENCES, layout.pitch, layout.aligned_height, ten_bit);
         let reference_buffers: Vec<(&Bo, &Bo)> = references.iter().map(|r| (&r.picture.0.surface, &r.picture.0.motion)).collect();
         hcp::pipe_buf_addr_hevc(
             &mut batch,
@@ -409,7 +420,7 @@ impl HevcDecoder {
         }
         hcp::finish(&mut batch);
         batch.run(&self.dev, &self.ctx, TIMEOUT_NS)?;
-        Ok(Decoded(Rc::new(Picture { surface, layout, motion, width: p.width, height: p.height })))
+        Ok(Decoded(Rc::new(Picture { surface, layout, motion, width: p.width, height: p.height, bit_depth: pic.bit_depth_luma as u8 })))
     }
 }
 

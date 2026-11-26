@@ -46,11 +46,13 @@ pub const SURFACE_LAST: u32 = 2;
 pub const SURFACE_GOLDEN: u32 = 3;
 pub const SURFACE_ALTERNATE: u32 = 4;
 
-/// HCP_SURFACE_STATE for a Y-tiled NV12 surface: `pitch` in bytes,
-/// `chroma_row` the row at which the chroma plane starts.
-pub fn surface_state(b: &mut Batch, surface_id: u32, pitch: u32, chroma_row: u32) {
+/// HCP_SURFACE_STATE for a Y-tiled NV12 (8-bit) or P010 (10-bit) surface:
+/// `pitch` in bytes, `chroma_row` the row at which the chroma plane starts.
+pub fn surface_state(b: &mut Batch, surface_id: u32, pitch: u32, chroma_row: u32, ten_bit: bool) {
     const PLANAR_420_8: u32 = 4 << 27;
-    b.emit(&[header(0x7381_0000, 5), surface_id << 28 | (pitch - 1), PLANAR_420_8 | chroma_row, 0xffff, 0]);
+    const P010: u32 = 13 << 27;
+    let format = if ten_bit { P010 } else { PLANAR_420_8 };
+    b.emit(&[header(0x7381_0000, 5), surface_id << 28 | (pitch - 1), format | chroma_row, 0xffff, 0]);
 }
 
 /// The buffers of a VP9 frame, for HCP_PIPE_BUF_ADDR_STATE.
@@ -378,9 +380,11 @@ pub struct HevcPic {
     pub max_transform_hierarchy_depth_inter: u32,
     pub pcm_bit_depth_luma_minus1: u32,
     pub pcm_bit_depth_chroma_minus1: u32,
+    pub bit_depth_luma: u32,
+    pub bit_depth_chroma: u32,
 }
 
-/// HCP_PIC_STATE (8-bit 4:2:0).
+/// HCP_PIC_STATE (4:2:0, 8 or 10 bits).
 pub fn hevc_pic_state(b: &mut Batch, p: &HevcPic) {
     let bit = |on: bool, at: u32| (on as u32) << at;
     let mut w = [0u32; 41];
@@ -420,7 +424,9 @@ pub fn hevc_pic_state(b: &mut Batch, p: &HevcPic) {
         | (p.max_transform_hierarchy_depth_intra & 7) << 10
         | (p.max_transform_hierarchy_depth_inter & 7) << 13
         | (p.pcm_bit_depth_chroma_minus1 & 0xf) << 16
-        | (p.pcm_bit_depth_luma_minus1 & 0xf) << 20;
+        | (p.pcm_bit_depth_luma_minus1 & 0xf) << 20
+        | ((p.bit_depth_chroma - 8) & 7) << 24
+        | ((p.bit_depth_luma - 8) & 7) << 27;
     b.emit(&w);
 }
 

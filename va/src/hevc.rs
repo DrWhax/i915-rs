@@ -186,7 +186,6 @@ pub fn params(p: &PictureParameters, matrices: Option<&Matrices>) -> Result<Hevc
     Ok(HevcParams {
         width,
         height,
-        bit_depth: p.bit_depth_luma_minus8.max(p.bit_depth_chroma_minus8) as u32 + 8,
         chroma_format_idc: f & 3,
         pic: HevcPic {
             width_min_cbs: width >> log2_min_cb,
@@ -220,6 +219,8 @@ pub fn params(p: &PictureParameters, matrices: Option<&Matrices>) -> Result<Hevc
             max_transform_hierarchy_depth_inter: p.max_transform_hierarchy_depth_inter as u32,
             pcm_bit_depth_luma_minus1: p.pcm_sample_bit_depth_luma_minus1 as u32,
             pcm_bit_depth_chroma_minus1: p.pcm_sample_bit_depth_chroma_minus1 as u32,
+            bit_depth_luma: p.bit_depth_luma_minus8 as u32 + 8,
+            bit_depth_chroma: p.bit_depth_chroma_minus8 as u32 + 8,
         },
         tile_columns: sizes(p.num_tile_columns_minus1, &p.column_width_minus1, width.div_ceil(ctb))?,
         tile_rows: sizes(p.num_tile_rows_minus1, &p.row_height_minus1, height.div_ceil(ctb))?,
