@@ -261,7 +261,7 @@ impl Device {
         if let Some(i) = pool.iter().position(|b| b.size == size) {
             let idle = pool.swap_remove(i);
             self.0.pooled_bytes.set(self.0.pooled_bytes.get() - size);
-            return Ok(Bo { dev: self.clone(), size, gpu_addr: idle.gpu_addr, fixed: false, storage: Some(idle.storage) });
+            return Ok(Bo { dev: self.clone(), size, gpu_addr: idle.gpu_addr, fixed: false, shared: Cell::new(false), storage: Some(idle.storage) });
         }
         drop(pool);
         let (gpu_addr, storage) = match &self.0.backend {
@@ -292,7 +292,7 @@ impl Device {
                 (Gpu::gpu_addr(offset), Storage::Native { offset })
             }
         };
-        Ok(Bo { dev: self.clone(), size, gpu_addr, fixed: false, storage: Some(storage) })
+        Ok(Bo { dev: self.clone(), size, gpu_addr, fixed: false, shared: Cell::new(false), storage: Some(storage) })
     }
 
     /// Creates a buffer at a caller-chosen GPU address. Only for replaying
@@ -308,7 +308,7 @@ impl Device {
         };
         let handle = sys::gem_create(file.as_fd(), size)?;
         let storage = Storage::I915 { handle, mapping: RefCell::new(None) };
-        Ok(Bo { dev: self.clone(), size, gpu_addr, fixed: true, storage: Some(storage) })
+        Ok(Bo { dev: self.clone(), size, gpu_addr, fixed: true, shared: Cell::new(false), storage: Some(storage) })
     }
 
     pub fn create_context(&self) -> io::Result<Context> {
@@ -328,6 +328,9 @@ pub struct Bo {
     gpu_addr: u64,
     /// Placed at a caller-chosen address (replay only); never recycled.
     fixed: bool,
+    /// Handed to others as a dma-buf, who may still use it when it is
+    /// released here: never recycled either.
+    shared: Cell<bool>,
     /// Always present until the buffer is dropped.
     storage: Option<Storage>,
 }
@@ -419,7 +422,11 @@ impl Bo {
     /// kernel objects.
     pub fn export_dmabuf(&self) -> io::Result<std::os::fd::OwnedFd> {
         match (&self.dev.0.backend, self.storage.as_ref().expect("live buffer")) {
-            (Backend::I915 { file, .. }, Storage::I915 { handle, .. }) => sys::prime_handle_to_fd(file.as_fd(), *handle),
+            (Backend::I915 { file, .. }, Storage::I915 { handle, .. }) => {
+                let fd = sys::prime_handle_to_fd(file.as_fd(), *handle)?;
+                self.shared.set(true);
+                Ok(fd)
+            }
             _ => Err(io::Error::new(io::ErrorKind::Unsupported, "buffers of the native driver cannot be exported")),
         }
     }
@@ -438,7 +445,7 @@ impl Drop for Bo {
     fn drop(&mut self) {
         let Some(storage) = self.storage.take() else { return };
         let inner = &self.dev.0;
-        if !self.fixed && inner.reuse.get() && inner.pooled_bytes.get() + self.size <= POOL_LIMIT {
+        if !self.fixed && !self.shared.get() && inner.reuse.get() && inner.pooled_bytes.get() + self.size <= POOL_LIMIT {
             inner.pooled_bytes.set(inner.pooled_bytes.get() + self.size);
             inner.pool.borrow_mut().push(Idle { size: self.size, gpu_addr: self.gpu_addr, storage });
         } else {

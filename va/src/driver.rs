@@ -103,6 +103,10 @@ struct Export {
     pitch: usize,
 }
 
+/// DRM format modifiers: rows one after another, and Intel's Y tiling.
+const LINEAR: u64 = 0;
+const Y_TILED: u64 = 1 << 56 | 2;
+
 /// What `vaExportSurfaceHandle` hands out.
 pub struct Exported {
     pub fd: std::os::fd::OwnedFd,
@@ -113,6 +117,8 @@ pub struct Exported {
     /// Byte offset of the chroma plane.
     pub chroma: u32,
     pub size: u32,
+    /// The DRM format modifier: how the pixels are arranged in the buffer.
+    pub modifier: u64,
 }
 
 pub struct Image {
@@ -160,6 +166,9 @@ pub struct Driver {
     contexts: HashMap<u32, Picture>,
     surfaces: HashMap<u32, Target>,
     buffers: HashMap<u32, Buffer>,
+    /// Set (by `VDEC_VA_LINEAR_EXPORT`) to always export copies in a plain
+    /// layout, for consumers that cannot read the tiled one.
+    linear_exports: bool,
     /// Memory of buffers that were destroyed while mapped (see `bury`).
     graveyard: Vec<Shared>,
     images: HashMap<u32, Image>,
@@ -182,6 +191,7 @@ impl Driver {
             contexts: HashMap::new(),
             surfaces: HashMap::new(),
             buffers: HashMap::new(),
+            linear_exports: std::env::var_os("VDEC_VA_LINEAR_EXPORT").is_some(),
             graveyard: Vec::new(),
             images: HashMap::new(),
             open_top_field: None,
@@ -544,13 +554,20 @@ impl Driver {
             }
         }
 
+        // The picture goes into the buffer the surface showed its last
+        // picture in, if nothing else needs that picture: whoever was
+        // handed the buffer then sees the new picture in it.
+        let kept = p.ref_frame_map.contains(&p.current_frame);
+        let previous = self.surfaces.get_mut(&p.current_frame).filter(|_| !kept).and_then(|t| t.av1.take());
+        let reuse = previous.and_then(|(decoded, _)| decoded.into_surface());
+
         let slot = |i: usize| self.surfaces.get(&p.ref_frame_map[i]).and_then(|t| t.av1.as_ref()).map(|(d, _)| d);
         let slots: [Option<&Decoded>; 8] = std::array::from_fn(slot);
         if self.av1.is_none() {
             self.av1 = Some(Av1Decoder::new(self.dev.clone())?);
         }
         let Some(decoder) = self.av1.as_mut() else { return Err(Invalid("no decoder")) };
-        let decoded = decoder.decode_stateless(&sequence, &header, tiles, slots)?;
+        let decoded = decoder.decode_stateless(&sequence, &header, tiles, slots, reuse)?;
 
         // With film grain the application names two surfaces: one to keep
         // for reference, and one to show, which gets the grain when read.
@@ -882,9 +899,10 @@ impl Driver {
         Ok(())
     }
 
-    /// Exports a surface's picture as a dma-buf in a plain (linear) layout
-    /// that any device can import. The same buffer is handed out every time
-    /// and follows what is decoded into the surface afterwards.
+    /// Exports a surface's picture as a dma-buf: the buffer the hardware
+    /// decoded into where possible, else a copy in a plain (linear) layout
+    /// that any device can import, which follows what is decoded into the
+    /// surface afterwards.
     pub fn export_surface(&mut self, surface: u32) -> Outcome<Exported> {
         let fourcc = self.surface_fourcc(surface)?;
         if fourcc == ffi::VA_FOURCC_BGRA {
@@ -903,10 +921,46 @@ impl Driver {
                 pitch: *pitch,
                 chroma: 0,
                 size: buffer.size() as u32,
+                modifier: LINEAR,
             });
         }
         let sample = if fourcc == ffi::VA_FOURCC_P010 { 2 } else { 1 };
         let target = self.surfaces.get(&surface).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
+        // The buffer the hardware decoded into, handed out as it is: no
+        // copy, in the tiled layout Intel's own drivers read. Not possible
+        // while there is no picture yet, nor for a picture that gets film
+        // grain (which is added on the CPU when the picture is read).
+        let decoded = match (&target.av1, &target.h264) {
+            _ if self.linear_exports => None,
+            (Some((decoded, None)), _) => {
+                let (buffer, layout) = decoded.surface();
+                let (w, h) = decoded.size();
+                Some((buffer, layout, w.min(target.width), h.min(target.height)))
+            }
+            (Some(_), _) => None,
+            (None, Some(picture)) => Some((picture.picture(), &picture.layout, target.width, target.height)),
+            (None, None) => None,
+        };
+        if let Some((buffer, layout, width, height)) = decoded {
+            let fd = buffer.export_dmabuf().map_err(|e| {
+                log("export", &e);
+                if e.kind() == std::io::ErrorKind::Unsupported {
+                    ffi::VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE
+                } else {
+                    ffi::VA_STATUS_ERROR_OPERATION_FAILED
+                }
+            })?;
+            return Ok(Exported {
+                fd,
+                fourcc,
+                width,
+                height,
+                pitch: layout.pitch,
+                chroma: layout.pitch * layout.aligned_height,
+                size: buffer.size() as u32,
+                modifier: Y_TILED,
+            });
+        }
         let (width, height) = (target.width as usize, target.height as usize);
         let pitch = (width * sample).next_multiple_of(64);
         let size = pitch * (height + height.div_ceil(2));
@@ -940,6 +994,7 @@ impl Driver {
             pitch: pitch as u32,
             chroma: (pitch * height) as u32,
             size: export.buffer.size() as u32,
+            modifier: LINEAR,
         })
     }
 }

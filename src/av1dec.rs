@@ -69,6 +69,13 @@ impl Decoded {
         self.0.bit_depth
     }
 
+    /// The buffer that held the picture, if nothing else refers to the
+    /// picture any more: to decode a later picture into (see `reuse` of
+    /// [`Av1Decoder::decode_stateless`]).
+    pub fn into_surface(self) -> Option<Bo> {
+        Rc::try_unwrap(self.0).ok().map(|picture| picture.surface)
+    }
+
     /// The buffer holding the picture and its layout (Y-tiled NV12, with
     /// widths in bytes: two per sample above 8 bits). Film grain is not in it.
     pub fn surface(&self) -> (&Bo, &Nv12Layout) {
@@ -139,6 +146,8 @@ pub struct Av1Decoder {
     backlog_at: usize,
     /// The picture `decode_frame` produced last.
     last: Option<Rc<Picture>>,
+    /// A buffer to decode the next picture into, if it is large enough.
+    reuse: Option<Bo>,
     trace: Option<Vec<Trace>>,
 }
 
@@ -236,6 +245,7 @@ impl Av1Decoder {
             backlog: Vec::new(),
             backlog_at: 0,
             last: None,
+            reuse: None,
             trace: None,
         })
     }
@@ -343,12 +353,16 @@ impl Av1Decoder {
     /// for output: use [`Av1Decoder::read`] on the result.
     ///
     /// The header is as untrusted as a bitstream, and is checked like one.
+    /// The picture goes into `reuse` if that is given and large enough:
+    /// a caller that shows pictures by handing out their buffers can thus
+    /// keep one buffer per place it shows them in.
     pub fn decode_stateless(
         &mut self,
         seq: &SequenceHeader,
         header: &FrameHeader,
         tiles: Vec<StatelessTile>,
         slots: [Option<&Decoded>; NUM_REF_FRAMES],
+        reuse: Option<Bo>,
     ) -> Result<Decoded> {
         if let Some(why) = unsupported(seq) {
             return Err(Error::Unsupported(why));
@@ -403,7 +417,9 @@ impl Av1Decoder {
             })
             .collect();
         self.last = None;
+        self.reuse = reuse;
         let decoded = self.decode_frame(&h, &pending);
+        self.reuse = None;
         self.slots = Default::default();
         decoded?;
         self.last.take().map(Decoded).ok_or(Error::Invalid("no picture"))
@@ -618,7 +634,11 @@ impl Av1Decoder {
         let bytes_per_sample = if ten_bit { 2 } else { 1 };
         let layout =
             Nv12Layout::new(h.upscaled_width.next_multiple_of(8) * bytes_per_sample, h.frame_height.next_multiple_of(8));
-        let surface = self.dev.create_bo(layout.size())?;
+        // (A buffer the caller wants the picture in, if it is large enough.)
+        let surface = match self.reuse.take() {
+            Some(buffer) if buffer.size() >= layout.size() => buffer,
+            _ => self.dev.create_bo(layout.size())?,
+        };
         let (up_sb_cols, up_sb_rows) = sb_dims(seq, 2 * ((h.upscaled_width + 7) >> 3), mi_rows);
         let sbs = ((up_sb_cols + 1) * (up_sb_rows + 1)) as u64;
         let per_sb = if seq.use_128x128_superblock { 4 } else { 1 };

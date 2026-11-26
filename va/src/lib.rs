@@ -4,7 +4,8 @@
 //! This file is the C boundary and nothing else: each function checks the
 //! pointers libva passes, copies values in and out, and calls into
 //! [`driver::Driver`], which is safe Rust. Decoded pictures are read back as
-//! NV12 images (`vaGetImage` / `vaDeriveImage`); there is no zero-copy export.
+//! NV12 images (`vaGetImage` / `vaDeriveImage`) or handed out as dma-bufs
+//! (`vaExportSurfaceHandle`), the hardware's own buffer where possible.
 
 #![allow(non_upper_case_globals)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -647,7 +648,7 @@ unsafe extern "C" fn export_surface_handle(
             // The descriptor passes to the application, which closes it.
             d.objects[0].fd = std::os::fd::IntoRawFd::into_raw_fd(exported.fd);
             d.objects[0].size = exported.size;
-            d.objects[0].drm_format_modifier = 0; // linear
+            d.objects[0].drm_format_modifier = exported.modifier;
             if rgb {
                 d.num_layers = 1;
                 d.layers[0].drm_format = fourcc(b"AR24");
