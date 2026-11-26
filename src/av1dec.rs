@@ -143,6 +143,10 @@ pub struct Av1Decoder {
     /// caller is done with (see `recycle`).
     detile: Detile,
     spare: Vec<Vec<u8>>,
+    /// See `set_pipelined`.
+    pipelined: bool,
+    /// The picture decoded last, not yet read back (when pipelined).
+    deferred: Option<(Rc<Picture>, Option<crate::av1::frame::FilmGrain>)>,
     /// OBUs fed but not yet decoded, and how far into them we are. Decoding
     /// pauses when enough frames are waiting to be collected, so that a
     /// small input cannot pile up output without bound.
@@ -252,6 +256,8 @@ impl Av1Decoder {
             reuse: None,
             detile: Detile::default(),
             spare: Vec::new(),
+            pipelined: false,
+            deferred: None,
             trace: None,
         })
     }
@@ -553,7 +559,7 @@ impl Av1Decoder {
     fn show_existing(&mut self, h: &FrameHeader) -> Result<()> {
         let idx = h.frame_to_show_map_idx as usize;
         let picture = self.slots[idx].clone().ok_or(Error::Invalid("show_existing_frame of an empty slot"))?;
-        self.emit(&picture, h.film_grain.as_ref())?;
+        self.show(&picture, h.film_grain.as_ref())?;
         if h.refresh_frame_flags != 0 {
             // A shown key frame takes over every reference slot.
             let info = self.ref_info[idx].clone();
@@ -567,6 +573,36 @@ impl Av1Decoder {
 
     /// Reads a picture back and queues it for output, with film grain added
     /// if the frame header asks for it.
+    /// Puts a picture out: read back now, or, when pipelined, once the
+    /// picture after it has been handed to the GPU.
+    fn show(&mut self, p: &Rc<Picture>, grain: Option<&crate::av1::frame::FilmGrain>) -> Result<()> {
+        if !self.pipelined {
+            return self.emit(p, grain);
+        }
+        match self.deferred.replace((p.clone(), grain.cloned())) {
+            Some((previous, grain)) => self.emit(&previous, grain.as_ref()),
+            None => Ok(()),
+        }
+    }
+
+    /// The frames that are still to come when the input has ended (when
+    /// pipelined, the last one).
+    pub fn flush(&mut self) -> Result<Vec<Frame>> {
+        if let Some((previous, grain)) = self.deferred.take() {
+            self.emit(&previous, grain.as_ref())?;
+        }
+        Ok(std::mem::take(&mut self.output))
+    }
+
+    /// Lets the GPU decode a picture while the CPU reads the one before it
+    /// back, instead of doing one after the other: faster wherever reading
+    /// back takes a good part of the time. Each frame then comes out one
+    /// picture later than it otherwise would, the last one from
+    /// [`Av1Decoder::flush`]. Not for [`Av1Decoder::decode_stateless`].
+    pub fn set_pipelined(&mut self, on: bool) {
+        self.pipelined = on;
+    }
+
     fn emit(&mut self, p: &Picture, grain: Option<&crate::av1::frame::FilmGrain>) -> Result<()> {
         if !self.output_layer {
             return Ok(());
@@ -584,6 +620,11 @@ impl Av1Decoder {
             return Err(Error::Invalid("bad frame size"));
         }
         drop(map);
+        if self.pipelined {
+            // (Without waiting for each batch, this is where a batch that
+            // had to be stopped is noticed.)
+            self.ctx.check()?;
+        }
         if let Some(g) = grain {
             // Grain works on sample values per plane; P010 keeps them in the high bits.
             let shift = if p.bit_depth > 8 { 16 - p.bit_depth as u32 } else { 0 };
@@ -1021,7 +1062,11 @@ impl Av1Decoder {
         if let Some(trace) = &mut self.trace {
             trace.push(Trace { words: batch.words().to_vec(), buffers: batch.buffers() });
         }
-        batch.run(&self.dev, &self.ctx, TIMEOUT_NS)?;
+        if self.pipelined {
+            batch.submit(&self.dev, &self.ctx)?;
+        } else {
+            batch.run(&self.dev, &self.ctx, TIMEOUT_NS)?;
+        }
 
         let picture = Rc::new(Picture {
             surface,
@@ -1041,7 +1086,7 @@ impl Av1Decoder {
         });
         self.last = Some(picture.clone());
         if h.show_frame {
-            self.emit(&picture, h.film_grain.as_ref())?;
+            self.show(&picture, h.film_grain.as_ref())?;
         }
         let info = h.ref_info();
         for i in 0..NUM_REF_FRAMES {

@@ -16,6 +16,8 @@ use std::time::Duration;
 
 const PAGE: u64 = 4096;
 /// First GPU virtual address handed out (i915 backend). Address 0 is never used.
+/// How long the CPU waits for the GPU to be done with a buffer it wants.
+const SETTLE_TIMEOUT_NS: i64 = 5_000_000_000;
 const VA_START: u64 = 0x0010_0000;
 /// End of the GPU addresses buffers are placed at (the lower half of 48 bits).
 const VA_END: u64 = 1 << 47;
@@ -40,6 +42,8 @@ struct Idle {
     size: u64,
     gpu_addr: u64,
     storage: Storage,
+    /// See `Bo::used`.
+    used: [u64; 3],
 }
 
 enum Backend {
@@ -56,6 +60,11 @@ struct Inner {
     pool: RefCell<Vec<Idle>>,
     pooled_bytes: Cell<u64>,
     reuse: Cell<bool>,
+    /// Per engine: how many batches were submitted without waiting for
+    /// them, and up to which of them they are known to be done. (An engine
+    /// runs its batches in order.)
+    submitted: Cell<[u64; 3]>,
+    completed: Cell<[u64; 3]>,
 }
 
 impl Inner {
@@ -109,6 +118,8 @@ impl Device {
             pool: RefCell::new(Vec::new()),
             pooled_bytes: Cell::new(0),
             reuse: Cell::new(true),
+            submitted: Cell::new([0; 3]),
+            completed: Cell::new([0; 3]),
         }))
     }
 
@@ -258,10 +269,14 @@ impl Device {
         let step = (size.checked_next_power_of_two().ok_or_else(too_large)? / 8).max(PAGE);
         let size = size.checked_next_multiple_of(step).ok_or_else(too_large)?;
         let mut pool = self.0.pool.borrow_mut();
-        if let Some(i) = pool.iter().position(|b| b.size == size) {
+        // (Not one the GPU may still be using for a batch that was not
+        // waited for: its contents are not ours to change yet.)
+        let completed = self.0.completed.get();
+        let idle = |b: &Idle| (0..3).all(|e| b.used[e] <= completed[e]);
+        if let Some(i) = pool.iter().position(|b| b.size == size && idle(b)) {
             let idle = pool.swap_remove(i);
             self.0.pooled_bytes.set(self.0.pooled_bytes.get() - size);
-            return Ok(Bo { dev: self.clone(), size, gpu_addr: idle.gpu_addr, fixed: false, shared: Cell::new(false), storage: Some(idle.storage) });
+            return Ok(Bo { dev: self.clone(), size, gpu_addr: idle.gpu_addr, fixed: false, shared: Cell::new(false), storage: Some(idle.storage), used: Cell::new(idle.used) });
         }
         drop(pool);
         let (gpu_addr, storage) = match &self.0.backend {
@@ -292,7 +307,7 @@ impl Device {
                 (Gpu::gpu_addr(offset), Storage::Native { offset })
             }
         };
-        Ok(Bo { dev: self.clone(), size, gpu_addr, fixed: false, shared: Cell::new(false), storage: Some(storage) })
+        Ok(Bo { dev: self.clone(), size, gpu_addr, fixed: false, shared: Cell::new(false), storage: Some(storage), used: Cell::new([0; 3]) })
     }
 
     /// Creates a buffer at a caller-chosen GPU address. Only for replaying
@@ -308,7 +323,7 @@ impl Device {
         };
         let handle = sys::gem_create(file.as_fd(), size)?;
         let storage = Storage::I915 { handle, mapping: RefCell::new(None) };
-        Ok(Bo { dev: self.clone(), size, gpu_addr, fixed: true, shared: Cell::new(false), storage: Some(storage) })
+        Ok(Bo { dev: self.clone(), size, gpu_addr, fixed: true, shared: Cell::new(false), storage: Some(storage), used: Cell::new([0; 3]) })
     }
 
     pub fn create_context(&self) -> io::Result<Context> {
@@ -333,6 +348,10 @@ pub struct Bo {
     shared: Cell<bool>,
     /// Always present until the buffer is dropped.
     storage: Option<Storage>,
+    /// Per engine, the number of the last batch submitted without waiting
+    /// that uses the buffer: until that batch is done, the GPU may read or
+    /// write it, and the CPU keeps away (see `settle`).
+    used: Cell<[u64; 3]>,
 }
 
 /// CPU access to a buffer, valid while the buffer is borrowed.
@@ -403,6 +422,8 @@ impl Bo {
         if offset.checked_add(len).is_none_or(|end| end as u64 > self.size) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "access outside buffer"));
         }
+        // The CPU touches a buffer only once the GPU is done with it.
+        self.settle()?;
         match (&self.dev.0.backend, self.storage.as_ref().expect("live buffer")) {
             (Backend::I915 { file, .. }, Storage::I915 { handle, mapping }) => {
                 let mut slot = mapping.borrow_mut();
@@ -433,11 +454,37 @@ impl Bo {
 
     /// Blocks until the GPU is done with this buffer. `Ok(false)` on timeout.
     pub fn wait(&self, timeout_ns: i64) -> io::Result<bool> {
-        match (&self.dev.0.backend, self.storage.as_ref().expect("live buffer")) {
-            (Backend::I915 { file, .. }, Storage::I915 { handle, .. }) => sys::gem_wait(file.as_fd(), *handle, timeout_ns),
+        let done = match (&self.dev.0.backend, self.storage.as_ref().expect("live buffer")) {
+            (Backend::I915 { file, .. }, Storage::I915 { handle, .. }) => sys::gem_wait(file.as_fd(), *handle, timeout_ns)?,
             // Native submission is synchronous.
-            _ => Ok(true),
+            _ => true,
+        };
+        if done {
+            // The batches that use this buffer are done, and so are those
+            // submitted to the same engines before them.
+            let (used, mut completed) = (self.used.get(), self.dev.0.completed.get());
+            for engine in 0..3 {
+                completed[engine] = completed[engine].max(used[engine]);
+            }
+            self.dev.0.completed.set(completed);
         }
+        Ok(done)
+    }
+
+    /// True while a batch that was submitted without waiting may be using
+    /// the buffer.
+    fn busy(&self) -> bool {
+        let (used, completed) = (self.used.get(), self.dev.0.completed.get());
+        (0..3).any(|engine| used[engine] > completed[engine])
+    }
+
+    /// Waits until no batch uses the buffer any more.
+    fn settle(&self) -> io::Result<()> {
+        if self.busy() && !self.wait(SETTLE_TIMEOUT_NS)? {
+            self.dev.stop_reuse();
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "GPU did not finish the batch"));
+        }
+        Ok(())
     }
 }
 
@@ -447,7 +494,7 @@ impl Drop for Bo {
         let inner = &self.dev.0;
         if !self.fixed && !self.shared.get() && inner.reuse.get() && inner.pooled_bytes.get() + self.size <= POOL_LIMIT {
             inner.pooled_bytes.set(inner.pooled_bytes.get() + self.size);
-            inner.pool.borrow_mut().push(Idle { size: self.size, gpu_addr: self.gpu_addr, storage });
+            inner.pool.borrow_mut().push(Idle { size: self.size, gpu_addr: self.gpu_addr, storage, used: self.used.get() });
         } else {
             inner.destroy(self.size, storage);
         }
@@ -489,6 +536,31 @@ impl Context {
 
     /// Like [`Context::exec_video`], on the engine named.
     pub fn exec(&self, engine: Engine, batch: &Bo, batch_len: u32, buffers: &[Access]) -> io::Result<()> {
+        self.submit(engine, batch, batch_len, buffers, true)
+    }
+
+    /// Like [`Context::exec`], but returns as soon as the batch is queued
+    /// where the kernel driver allows: the buffers are then the GPU's until
+    /// the batch is done, which [`Bo::wait`] waits for, and which every CPU
+    /// access to one of them waits for by itself. A batch that had to be
+    /// stopped shows in [`Context::check`].
+    pub fn exec_async(&self, engine: Engine, batch: &Bo, batch_len: u32, buffers: &[Access]) -> io::Result<()> {
+        self.submit(engine, batch, batch_len, buffers, false)
+    }
+
+    /// Fails if a batch of this context had to be stopped since the last
+    /// call (our own kernel driver tells; i915 does its own recovery).
+    pub fn check(&self) -> io::Result<()> {
+        if let (Backend::I915 { file, own: true, .. }, Some(id)) = (&self.dev.0.backend, self.id) {
+            let hung = sys::hung_batches(file.as_fd(), id)?;
+            if hung != self.hung.replace(hung) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "the GPU did not finish the batch"));
+            }
+        }
+        Ok(())
+    }
+
+    fn submit(&self, engine: Engine, batch: &Bo, batch_len: u32, buffers: &[Access], wait: bool) -> io::Result<()> {
         if batch_len == 0 || !batch_len.is_multiple_of(8) || batch_len as u64 > batch.size {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad batch length"));
         }
@@ -509,24 +581,33 @@ impl Context {
                     })
                     .collect();
                 objects.push(sys::ExecObject { handle: handle(batch), gpu_addr: batch.gpu_addr, write: false });
-                let ring = match engine {
-                    Engine::Video => sys::EXEC_BSD,
-                    Engine::Enhance => sys::EXEC_VEBOX,
-                    Engine::Render => sys::EXEC_RENDER,
+                let (ring, lane) = match engine {
+                    Engine::Video => (sys::EXEC_BSD, 0),
+                    Engine::Enhance => (sys::EXEC_VEBOX, 1),
+                    Engine::Render => (sys::EXEC_RENDER, 2),
                 };
                 sys::execbuffer2(file.as_fd(), id, ring, &objects, batch_len)?;
-                if !*own {
+                // From here until the batch is done its buffers are the GPU's.
+                let mut submitted = self.dev.0.submitted.get();
+                submitted[lane] += 1;
+                self.dev.0.submitted.set(submitted);
+                let users = buffers.iter().map(|a| match a {
+                    Access::Read(bo) | Access::Write(bo) => *bo,
+                });
+                for bo in users.chain([batch]) {
+                    let mut used = bo.used.get();
+                    used[lane] = submitted[lane];
+                    bo.used.set(used);
+                }
+                if !wait || !*own {
+                    // (i915's callers wait for the batch themselves.)
                     return Ok(());
                 }
                 // Our own driver is asked to stop a batch that hangs, and
                 // the callers want to know: wait for the batch and see
                 // whether it was stopped.
-                sys::gem_wait(file.as_fd(), handle(batch), -1)?;
-                let hung = sys::hung_batches(file.as_fd(), id)?;
-                if hung != self.hung.replace(hung) {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "the GPU did not finish the batch"));
-                }
-                Ok(())
+                batch.wait(-1)?;
+                self.check()
             }
             // Every live buffer is already mapped for the engine.
             (Backend::Native(_), _) if engine != Engine::Video => {

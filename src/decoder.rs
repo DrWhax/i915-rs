@@ -88,6 +88,15 @@ struct Pair {
     field: Structure,
 }
 
+/// A decoded picture that is to be read back and put out.
+struct Deferred {
+    surface: Rc<Surface>,
+    crop: [u32; 4],
+    display: (u32, u32),
+    key: (u64, i32),
+    lone_field: Option<Structure>,
+}
+
 pub struct Decoder {
     dev: Device,
     ctx: Context,
@@ -108,6 +117,10 @@ pub struct Decoder {
     /// caller is done with (see `recycle`).
     detile: Detile,
     spare: Vec<Vec<u8>>,
+    /// See `set_pipelined`.
+    pipelined: bool,
+    /// The picture decoded last, not yet read back (when pipelined).
+    deferred: Option<Deferred>,
     /// Frames to hold back before the lowest one is certain to be next.
     reorder_depth: usize,
     /// Frames whose turn has come.
@@ -152,6 +165,8 @@ impl Decoder {
             output: Vec::new(),
             detile: Detile::default(),
             spare: Vec::new(),
+            pipelined: false,
+            deferred: None,
             reorder_depth: 16,
             ready: Vec::new(),
             buffer: Vec::new(),
@@ -188,6 +203,15 @@ impl Decoder {
     /// How many pictures or NAL units were skipped as undecodable so far.
     pub fn dropped(&self) -> usize {
         self.dropped
+    }
+
+    /// Lets the GPU decode a picture while the CPU reads the one before it
+    /// back, instead of doing one after the other: faster wherever reading
+    /// back takes a good part of the time. Each frame then comes out one
+    /// picture later than it otherwise would, the last one from
+    /// [`Decoder::flush`].
+    pub fn set_pipelined(&mut self, on: bool) {
+        self.pipelined = on;
     }
 
     /// Takes back a frame the caller is done with, to reuse its memory for
@@ -266,6 +290,7 @@ impl Decoder {
             self.nal(nal)?;
         }
         self.finish_picture(true)?;
+        self.drain()?;
         // A lone field at the very end is half a frame; like ffmpeg, leave it out.
         self.pair = None;
         self.release(0, u64::MAX);
@@ -376,7 +401,7 @@ impl Decoder {
     /// memory is shown.
     fn emit(
         &mut self,
-        surface: &Surface,
+        surface: &Rc<Surface>,
         crop: [u32; 4],
         display: (u32, u32),
         key: (u64, i32),
@@ -390,6 +415,31 @@ impl Decoder {
         if self.output_from.is_none_or(|from| key < from) {
             return Ok(());
         }
+        let this = Deferred { surface: surface.clone(), crop, display, key, lone_field };
+        if !self.pipelined {
+            return self.read_back(this);
+        }
+        // The picture was only just handed to the GPU. Reading it now would
+        // mean waiting for it; instead the picture before it is read, which
+        // has had the time, and this one when the next has been handed over.
+        match self.deferred.replace(this) {
+            Some(previous) => self.read_back(previous),
+            None => Ok(()),
+        }
+    }
+
+    /// Reads the picture that is still waiting to be read, if any.
+    fn drain(&mut self) -> Result<()> {
+        match self.deferred.take() {
+            Some(previous) => self.read_back(previous),
+            None => Ok(()),
+        }
+    }
+
+    /// Reads a decoded picture back and queues it for output.
+    fn read_back(&mut self, picture: Deferred) -> Result<()> {
+        let Deferred { surface, crop, display, key, lone_field } = picture;
+        let surface = &*surface;
         // Into a buffer the caller gave back, if there is one: a fresh one
         // of this size costs a page fault for every page.
         let mut nv12 = self.spare.pop().unwrap_or_default();
@@ -398,6 +448,12 @@ impl Decoder {
         let read = |at: usize, into: &mut [u8]| map.read(at, into);
         if !surface.layout.detile(surface.picture.size(), read, crop, 1, &mut self.detile, &mut nv12)? {
             return Err(Error::Invalid("bad cropping"));
+        }
+        drop(map);
+        if self.pipelined {
+            // (Without waiting for each batch, this is where a batch that
+            // had to be stopped is noticed.)
+            self.ctx.check()?;
         }
         if let Some(field) = lone_field {
             let (w, h) = (display.0 as usize, display.1 as usize);
@@ -605,7 +661,11 @@ impl Decoder {
         if let Some(trace) = &mut self.trace {
             trace.push(Trace { words: batch.words().to_vec(), buffers: batch.buffers() });
         }
-        batch.run(&self.dev, &self.ctx, TIMEOUT_NS)?;
+        if self.pipelined {
+            batch.submit(&self.dev, &self.ctx)?;
+        } else {
+            batch.run(&self.dev, &self.ctx, TIMEOUT_NS)?;
+        }
 
         let referenced_ids = refs.iter().map(|r| r.id).collect();
         drop(refs);

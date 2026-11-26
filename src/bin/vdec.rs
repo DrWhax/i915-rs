@@ -63,6 +63,10 @@ fn run() -> Res<()> {
     let dev = Device::open(&device)?;
     let mut h264 = Decoder::new(dev.clone())?;
     let mut av1dec = Av1Decoder::new(dev.clone())?;
+    // Frames are only written out: the GPU can be at the next picture
+    // while the last one is read back.
+    h264.set_pipelined(true);
+    av1dec.set_pipelined(true);
     if sandboxed {
         if sandbox::running_as_root() {
             dev.prepare_to_drop_privileges()?;
@@ -170,6 +174,9 @@ fn run() -> Res<()> {
         if !buf.is_empty() {
             return Err("truncated OBU".into());
         }
+    }
+    for f in write(av1dec.flush()?)? {
+        av1dec.recycle(f);
     }
     out.flush()?;
     let dropped = h264.dropped() + av1dec.dropped();

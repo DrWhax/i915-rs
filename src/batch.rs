@@ -60,8 +60,27 @@ impl<'a> Batch<'a> {
         self.run_on(dev, ctx, Engine::Video, timeout_ns)
     }
 
+    /// Terminates the batch and queues it on the video engine without
+    /// waiting for it (see [`Context::exec_async`]).
+    pub fn submit(mut self, dev: &Device, ctx: &Context) -> Result<()> {
+        let (bo, len, access) = self.finish(dev)?;
+        ctx.exec_async(Engine::Video, &bo, len, &access)?;
+        Ok(())
+    }
+
     /// Like [`Batch::run`], on the engine named.
     pub fn run_on(mut self, dev: &Device, ctx: &Context, engine: Engine, timeout_ns: i64) -> Result<()> {
+        let (bo, len, access) = self.finish(dev)?;
+        ctx.exec(engine, &bo, len, &access)?;
+        if !bo.wait(timeout_ns)? {
+            dev.stop_reuse();
+            return Err(Error::Io(io::Error::new(io::ErrorKind::TimedOut, "GPU did not finish the batch")));
+        }
+        Ok(())
+    }
+
+    /// Ends the commands and puts them into a buffer of their own.
+    fn finish(&mut self, dev: &Device) -> Result<(Bo, u32, Vec<Access<'a>>)> {
         self.words.push(MI_BATCH_BUFFER_END);
         if self.words.len() % 2 == 1 {
             self.words.push(MI_NOOP);
@@ -69,13 +88,7 @@ impl<'a> Batch<'a> {
         let bytes: Vec<u8> = self.words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let bo = dev.create_bo(bytes.len() as u64)?;
         bo.map()?.write(0, &bytes)?;
-        let access: Vec<Access> =
-            self.buffers.iter().map(|&(b, w)| if w { Access::Write(b) } else { Access::Read(b) }).collect();
-        ctx.exec(engine, &bo, bytes.len() as u32, &access)?;
-        if !bo.wait(timeout_ns)? {
-            dev.stop_reuse();
-            return Err(Error::Io(io::Error::new(io::ErrorKind::TimedOut, "GPU did not finish the batch")));
-        }
-        Ok(())
+        let access = self.buffers.iter().map(|&(b, w)| if w { Access::Write(b) } else { Access::Read(b) }).collect();
+        Ok((bo, bytes.len() as u32, access))
     }
 }

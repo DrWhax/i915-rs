@@ -95,3 +95,48 @@ fn push_hands_out_a_few_pictures_at_a_time() {
     assert!(calls > 2, "all the input was decoded in one go");
     assert!(out == reference.repeat(8), "output differs from software decode");
 }
+
+/// With the GPU decoding one picture while the CPU reads back the one
+/// before, the frames are the same as when each picture is waited for.
+#[test]
+fn pipelined_decoding_gives_the_same_frames() {
+    for clip in ["b8", "ms", "p5"] {
+        let stream = fs::read(format!("{CAPTURES}/{clip}/{clip}.h264")).unwrap();
+        let reference = fs::read(format!("{CAPTURES}/{clip}/{clip}.sw.yuv")).unwrap();
+        let mut decoder = Decoder::new(device()).unwrap();
+        decoder.set_pipelined(true);
+        let mut out = Vec::new();
+        for chunk in stream.chunks(4096) {
+            for f in decoder.push(chunk).unwrap() {
+                out.extend_from_slice(&f.nv12);
+                decoder.recycle(f);
+            }
+        }
+        for f in decoder.flush().unwrap() {
+            out.extend_from_slice(&f.nv12);
+        }
+        assert!(out == reference, "{clip} decoded pipelined differs from software decode");
+    }
+    for clip in ["av1p8", "aom12"] {
+        let file = fs::read(format!("{CAPTURES}/{clip}/{clip}.ivf")).unwrap();
+        let reference = fs::read(format!("{CAPTURES}/{clip}/{clip}.sw.yuv")).unwrap();
+        let mut decoder = Av1Decoder::new(device()).unwrap();
+        decoder.set_pipelined(true);
+        let mut out = Vec::new();
+        for unit in av1::chunks(&file).unwrap() {
+            for f in decoder.push(unit).unwrap() {
+                out.extend_from_slice(&f.nv12);
+                decoder.recycle(f);
+            }
+            while decoder.has_backlog() {
+                for f in decoder.push(&[]).unwrap() {
+                    out.extend_from_slice(&f.nv12);
+                }
+            }
+        }
+        for f in decoder.flush().unwrap() {
+            out.extend_from_slice(&f.nv12);
+        }
+        assert!(out == reference, "{clip} decoded pipelined differs from software decode");
+    }
+}
