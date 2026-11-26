@@ -67,6 +67,8 @@ const MAX_EXTENSIONS: usize = 16;
 
 /// A getparam number of our own: has the driver check its engines.
 const PARAM_SELF_CHECK: i32 = 0x7664_0001;
+/// Another: the frequency the GPU is running at, in MHz.
+const PARAM_FREQUENCY: i32 = 0x7664_0002;
 
 /// A context: which engines its batches may name, and the state it has
 /// accumulated on each engine it has used.
@@ -222,6 +224,7 @@ impl File {
             }
             // Performance counters and frequency hints: not offered.
             uapi::I915_PARAM_PERF_REVISION | uapi::I915_PARAM_HAS_CONTEXT_FREQ_HINT => return Err(ENODEV),
+            _ if req.param == PARAM_FREQUENCY => reg.engine.lock().frequency()? as i32,
             _ => return Err(unknown(reg, "parameter", req.param as u64)),
         };
         user(req.value as u64, 4).writer().write(&value)?;
@@ -545,10 +548,13 @@ impl File {
                 Some(vm) => vm,
                 none => none.insert(Vm::new(reg.pdev.as_ref())?),
             };
-            // The engines are idle. Invalidate their translations, release
-            // what the client unbound earlier, then place the buffers.
-            engine.invalidate_tlb()?;
-            vm.reap();
+            // The engines are idle. Invalidate their translations and release
+            // what the client unbound earlier, then place the buffers (the
+            // translations are invalidated again before the batch runs).
+            if vm.has_retired() {
+                engine.invalidate_tlb()?;
+                vm.reap();
+            }
             for (bo, address) in objects.iter() {
                 vm.bind(reg.pdev.as_ref(), bo, *address, bo.size())?;
             }

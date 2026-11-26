@@ -23,6 +23,9 @@ extern "C" {
  */
 #define I915_VDEC_PARAM_SELF_CHECK	0x76640001
 
+/* The frequency the GPU is running at, in MHz. */
+#define I915_VDEC_PARAM_FREQUENCY	0x76640002
+
 /* Argument of the ioctl numbers that are not available. */
 struct drm_i915_vdec_unused {
 	__u64 pad;

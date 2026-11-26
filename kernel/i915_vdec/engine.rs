@@ -18,7 +18,10 @@ use kernel::{
     io::{
         io_read,
         io_write,
-        poll::read_poll_timeout,
+        poll::{
+            read_poll_timeout,
+            read_poll_timeout_atomic, //
+        },
         Io, //
     },
     pci,
@@ -45,16 +48,6 @@ pub(crate) enum Which {
     Render = 2,
 }
 
-impl Which {
-    pub(crate) fn from_user(value: u32) -> Option<Self> {
-        match value {
-            0 => Some(Self::Video),
-            1 => Some(Self::Enhance),
-            2 => Some(Self::Render),
-            _ => None,
-        }
-    }
-}
 
 /// What differs between the engines.
 struct Layout {
@@ -245,16 +238,12 @@ impl<'bound> Engine<'bound> {
         self.wr(RC_CONTROL, 0)?;
         // Ask for the highest GT frequency (the capability is in 50 MHz
         // units, requests in thirds of that); left alone, the GT idles at
-        // its lowest. Frequency control runs in the mode i915 uses, so that
-        // the request is honoured.
+        // its lowest. Frequency control is set the way i915 has it under
+        // load: with the hardware's own up/down stepping enabled, the GT
+        // settles below the request.
         let max = self.rd(RP_STATE_CAP)? & 0xff;
         const NORMAL_MODE: u32 = 2 << 9;
-        const MEDIA_IS_GFX: u32 = 1 << 8;
-        const ENABLE: u32 = 1 << 7;
-        const UP_BUSY_AVG: u32 = 2 << 3;
-        const DOWN_IDLE_AVG: u32 = 2;
-        self.wr(RP_IDLE_HYSTERESIS, 0xa)?;
-        self.wr(RP_CONTROL, NORMAL_MODE | MEDIA_IS_GFX | ENABLE | UP_BUSY_AVG | DOWN_IDLE_AVG)?;
+        self.wr(RP_CONTROL, NORMAL_MODE)?;
         self.wr(RPNSWREQ, (max * 3) << 23)
     }
 
@@ -467,7 +456,10 @@ impl<'bound> Engine<'bound> {
         self.wr(base + RING_EXECLIST_SQ_CONTENTS + 4, (descriptor >> 32) as u32)?;
         self.wr(base + RING_EXECLIST_CONTROL, 1)?;
 
-        let done = read_poll_timeout(|| Self::finished(ring, seqno), |&done| done, Delta::from_micros(50), limit);
+        // Most batches finish within tens of microseconds, less than a sleep
+        // takes: look without sleeping for that long first.
+        let done = read_poll_timeout_atomic(|| Self::finished(ring, seqno), |&done| done, Delta::from_micros(2), 40)
+            .or_else(|_| read_poll_timeout(|| Self::finished(ring, seqno), |&done| done, Delta::from_micros(50), limit));
         if let Err(e) = done {
             self.hangs += 1;
             // Any client can cause this at will: do not let it fill the log.
@@ -493,6 +485,15 @@ impl<'bound> Engine<'bound> {
         image.fresh = false;
         // The image belongs to its context again, which may free it.
         self.map_context(which, None)
+    }
+
+    /// The frequency the GPU is running at, in MHz.
+    pub(crate) fn frequency(&self) -> Result<u32> {
+        if self.dead {
+            return Err(ENODEV);
+        }
+        // The status register counts in units of 50/3 MHz from bit 23.
+        Ok((self.rd(RPSTAT)? >> 23) * 50 / 3)
     }
 
     /// The GPU's subslices and the execution units in each, as bit masks.

@@ -38,8 +38,8 @@ pub(crate) const FORCEWAKE_ACK_MEDIA_VEBOX0: usize = 0xd70;
 pub(crate) const RC_CONTROL: usize = 0xa090;
 /// Frequency: software request, control, and the capability register.
 pub(crate) const RPNSWREQ: usize = 0xa008;
+pub(crate) const RPSTAT: usize = 0xa01c;
 pub(crate) const RP_CONTROL: usize = 0xa024;
-pub(crate) const RP_IDLE_HYSTERESIS: usize = 0xa070;
 pub(crate) const RP_STATE_CAP: usize = 0x145998;
 pub(crate) const GDRST: usize = 0x941c;
 pub(crate) const GRDOM_FULL: u32 = 1 << 0;
