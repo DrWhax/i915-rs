@@ -49,6 +49,7 @@ struct drm_i915_vdec_gem_create {
 /* drm_i915_vdec_exec.engine */
 #define I915_VDEC_ENGINE_VIDEO		0x0	/* video decode */
 #define I915_VDEC_ENGINE_ENHANCE	0x1	/* scaling and format conversion */
+#define I915_VDEC_ENGINE_RENDER		0x2	/* 3D rendering */
 
 struct drm_i915_vdec_exec {
 	__u32 handle;

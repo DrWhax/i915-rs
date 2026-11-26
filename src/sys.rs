@@ -25,6 +25,7 @@ pub const PARAM_CHIPSET_ID: i32 = 4;
 pub const PARAM_HAS_BSD: i32 = 10;
 pub const PARAM_HAS_EXEC_SOFTPIN: i32 = 37;
 
+pub const EXEC_RENDER: u64 = 1;
 pub const EXEC_BSD: u64 = 2;
 pub const EXEC_VEBOX: u64 = 4;
 pub const EXEC_OBJECT_WRITE: u64 = 1 << 2;

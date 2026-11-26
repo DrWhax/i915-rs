@@ -27,8 +27,6 @@ use crate::regs::*;
 
 pub(crate) type Bar0<'a> = pci::Bar<'a, BAR_SIZE>;
 
-/// Global GTT pages one engine takes: status page, context image, ring.
-const GGTT_PAGES: usize = 1 + CONTEXT_PAGES + RING_PAGES;
 /// Index of the register state within the context image, in 32-bit words:
 /// it follows a one-page per-process status page.
 const CONTEXT_REGS: usize = PAGE / 4;
@@ -41,6 +39,7 @@ const HANDSHAKE: Delta = Delta::from_millis(50);
 pub(crate) enum Which {
     Video = 0,
     Enhance = 1,
+    Render = 2,
 }
 
 impl Which {
@@ -48,6 +47,7 @@ impl Which {
         match value {
             0 => Some(Self::Video),
             1 => Some(Self::Enhance),
+            2 => Some(Self::Render),
             _ => None,
         }
     }
@@ -61,19 +61,24 @@ struct Layout {
     forcewake: usize,
     forcewake_ack: usize,
     tlb_invalidate: usize,
+    /// Whether that register takes its bit with a write-enable mask.
+    tlb_masked: bool,
     reset_domain: u32,
+    context_pages: usize,
     /// Engine class in the context descriptor.
     class: u64,
 }
 
-const LAYOUTS: [Layout; 2] = [
+const LAYOUTS: [Layout; 3] = [
     Layout {
         name: "video",
         base: VCS0,
         forcewake: FORCEWAKE_MEDIA_VDBOX0,
         forcewake_ack: FORCEWAKE_ACK_MEDIA_VDBOX0,
         tlb_invalidate: VD_TLB_INV_CR,
+        tlb_masked: true,
         reset_domain: GRDOM_MEDIA,
+        context_pages: CONTEXT_PAGES,
         class: 1,
     },
     Layout {
@@ -82,8 +87,21 @@ const LAYOUTS: [Layout; 2] = [
         forcewake: FORCEWAKE_MEDIA_VEBOX0,
         forcewake_ack: FORCEWAKE_ACK_MEDIA_VEBOX0,
         tlb_invalidate: VE_TLB_INV_CR,
+        tlb_masked: true,
         reset_domain: GRDOM_VECS,
+        context_pages: CONTEXT_PAGES,
         class: 2,
+    },
+    Layout {
+        name: "render",
+        base: RCS0,
+        forcewake: FORCEWAKE_RENDER,
+        forcewake_ack: FORCEWAKE_ACK_RENDER,
+        tlb_invalidate: GFX_TLB_INV_CR,
+        tlb_masked: false,
+        reset_domain: GRDOM_RENDER,
+        context_pages: RENDER_CONTEXT_PAGES,
+        class: 0,
     },
 ];
 
@@ -107,7 +125,7 @@ impl Ring {
     }
 
     fn ring_ggtt(&self) -> u32 {
-        self.context_ggtt() + (CONTEXT_PAGES * PAGE) as u32
+        self.context_ggtt() + (self.context.len() * 4) as u32
     }
 
     fn context_reg(&self, index: usize, value: u32) -> Result {
@@ -119,7 +137,7 @@ impl Ring {
 pub(crate) struct Engine<'bound> {
     pdev: &'bound pci::Device<Bound>,
     bar: Bar0<'bound>,
-    rings: [Ring; 2],
+    rings: [Ring; 3],
     /// What every global GTT entry other than ours points at.
     ggtt_scratch: Coherent<[u32]>,
     /// Batches that did not finish, for rationing the log.
@@ -135,18 +153,20 @@ impl<'bound> Engine<'bound> {
         let dev = pdev.as_ref();
         let words = |pages: usize| Coherent::<u32>::zeroed_slice(dev, pages * PAGE / 4, GFP_KERNEL);
         let ring = |index: usize| -> Result<Ring> {
+            // Each engine's pages follow the previous engine's in the global GTT.
+            let before: usize = LAYOUTS[..index].iter().map(|l| 1 + l.context_pages + RING_PAGES).sum();
             Ok(Ring {
                 hwsp: words(1)?,
-                context: words(CONTEXT_PAGES)?,
+                context: words(LAYOUTS[index].context_pages)?,
                 ring: words(RING_PAGES)?,
-                ggtt: GGTT_BASE + (index * GGTT_PAGES * PAGE) as u32,
+                ggtt: GGTT_BASE + (before * PAGE) as u32,
                 last_client: 0,
                 seqno: 0,
                 fresh_context: true,
             })
         };
         let mut engine =
-            Self { pdev, bar, rings: [ring(0)?, ring(1)?], ggtt_scratch: words(1)?, hangs: 0, dead: false };
+            Self { pdev, bar, rings: [ring(0)?, ring(1)?, ring(2)?], ggtt_scratch: words(1)?, hangs: 0, dead: false };
         engine.start()?;
         Ok(engine)
     }
@@ -215,10 +235,10 @@ impl<'bound> Engine<'bound> {
 
         // Per engine: status page, context, ring, in that order.
         let mut last = (0, 0);
-        for ring in &self.rings {
+        for (layout, ring) in LAYOUTS.iter().zip(&self.rings) {
             let objects = [
                 (ring.hwsp.dma_address(), 1),
-                (ring.context.dma_address(), CONTEXT_PAGES),
+                (ring.context.dma_address(), layout.context_pages),
                 (ring.ring.dma_address(), RING_PAGES),
             ];
             let mut index = (ring.ggtt >> 12) as usize;
@@ -243,7 +263,8 @@ impl<'bound> Engine<'bound> {
         self.wr(VDBOX_CGCTL3F10, self.rd(VDBOX_CGCTL3F10)? | 1 << 22)?;
 
         self.start_engine(Which::Video)?;
-        self.start_engine(Which::Enhance)
+        self.start_engine(Which::Enhance)?;
+        self.start_engine(Which::Render)
     }
 
     fn flush_ggtt(&self) -> Result {
@@ -298,7 +319,18 @@ impl<'bound> Engine<'bound> {
         for (i, r) in second.into_iter().enumerate() {
             ring.context_reg(0x22 + 2 * i, base + r)?;
         }
-        ring.context_reg(0x34, 0x0a << 23 | 1)?;
+        if which == Which::Render {
+            // The render engine's image goes on: two more register groups,
+            // then state the engine fills in itself when it first saves.
+            ring.context_reg(0x34, load_registers(3))?;
+            for (i, r) in [0x1b0u32, 0x5a8, 0x5ac].into_iter().enumerate() {
+                ring.context_reg(0x35 + 2 * i, base + r)?;
+            }
+            ring.context_reg(0x41, 0x22 << 23 | 1)?;
+            ring.context_reg(0x42, base + 0xc8)?;
+        } else {
+            ring.context_reg(0x34, 0x0a << 23 | 1)?;
+        }
         ring.context_reg(0x61, masked_disable(STOP_RING))?;
         ring.fresh_context = true;
         Ok(())
@@ -310,6 +342,9 @@ impl<'bound> Engine<'bound> {
         // and resetting one of them alone needs a handshake over who holds
         // it. A hang there is rare enough to reset everything instead.
         if which == Which::Enhance {
+            return self.start();
+        }
+        if which == Which::Render {
             return self.start();
         }
         let layout = &LAYOUTS[which as usize];
@@ -338,7 +373,7 @@ impl<'bound> Engine<'bound> {
             return Ok(());
         }
         for layout in &LAYOUTS {
-            self.wr(layout.tlb_invalidate, masked_enable(1))?;
+            self.wr(layout.tlb_invalidate, if layout.tlb_masked { masked_enable(1) } else { 1 })?;
             self.wait_reg(layout.tlb_invalidate, 1, 0, Delta::from_millis(4))?;
         }
         Ok(())

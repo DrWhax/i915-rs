@@ -6,7 +6,8 @@
 /// Size of BAR 0: registers in the lower half, the global GTT in the upper.
 pub(crate) const BAR_SIZE: usize = 16 << 20;
 
-/// Register blocks of the two engines this driver runs.
+/// Register blocks of the engines this driver runs.
+pub(crate) const RCS0: usize = 0x2000;
 pub(crate) const VCS0: usize = 0x1c0000;
 pub(crate) const VECS0: usize = 0x1c8000;
 // Registers every engine has, as offsets from its block.
@@ -30,6 +31,8 @@ pub(crate) const FORCEWAKE_GT: usize = 0xa188;
 pub(crate) const FORCEWAKE_ACK_GT: usize = 0x130044;
 pub(crate) const FORCEWAKE_MEDIA_VDBOX0: usize = 0xa540;
 pub(crate) const FORCEWAKE_ACK_MEDIA_VDBOX0: usize = 0xd50;
+pub(crate) const FORCEWAKE_RENDER: usize = 0xa278;
+pub(crate) const FORCEWAKE_ACK_RENDER: usize = 0xd84;
 pub(crate) const FORCEWAKE_MEDIA_VEBOX0: usize = 0xa560;
 pub(crate) const FORCEWAKE_ACK_MEDIA_VEBOX0: usize = 0xd70;
 pub(crate) const RC_CONTROL: usize = 0xa090;
@@ -40,12 +43,14 @@ pub(crate) const RP_IDLE_HYSTERESIS: usize = 0xa070;
 pub(crate) const RP_STATE_CAP: usize = 0x145998;
 pub(crate) const GDRST: usize = 0x941c;
 pub(crate) const GRDOM_FULL: u32 = 1 << 0;
+pub(crate) const GRDOM_RENDER: u32 = 1 << 1;
 pub(crate) const GRDOM_MEDIA: u32 = 1 << 5;
 pub(crate) const GRDOM_VECS: u32 = 1 << 13;
 pub(crate) const PAT_INDEX: usize = 0x4800;
 pub(crate) const GFX_FLSH_CNTL: usize = 0x101008;
 pub(crate) const GLOBAL_MOCS: usize = 0x4000;
 /// Translation cache invalidation, one register per engine class; bit n is engine n.
+pub(crate) const GFX_TLB_INV_CR: usize = 0xced8;
 pub(crate) const VD_TLB_INV_CR: usize = 0xcedc;
 pub(crate) const VE_TLB_INV_CR: usize = 0xcee0;
 
@@ -73,7 +78,10 @@ pub(crate) const GGTT_BASE: u32 = 0x8000_0000;
 pub(crate) const GGTT_ENTRIES: usize = (BAR_SIZE - GGTT_PTES) / 8;
 
 pub(crate) const PAGE: usize = 4096;
+/// Pages of a context image: a status page, then the engine's state, which
+/// is far larger for the render engine than for the media engines.
 pub(crate) const CONTEXT_PAGES: usize = 8;
+pub(crate) const RENDER_CONTEXT_PAGES: usize = 15;
 pub(crate) const RING_PAGES: usize = 4;
 
 /// Status page slots (in 32-bit words): completion marker, and the context

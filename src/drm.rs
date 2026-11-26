@@ -479,6 +479,8 @@ pub enum Engine {
     Video,
     /// Video enhancement: scaling and format conversion of decoded pictures.
     Enhance,
+    /// 3D rendering.
+    Render,
 }
 
 impl Context {
@@ -514,6 +516,7 @@ impl Context {
                 let ring = match engine {
                     Engine::Video => sys::EXEC_BSD,
                     Engine::Enhance => sys::EXEC_VEBOX,
+                    Engine::Render => sys::EXEC_RENDER,
                 };
                 sys::execbuffer2(file.as_fd(), id, ring, &objects, batch_len)
             }
@@ -525,7 +528,11 @@ impl Context {
             // So is it with the i915-vdec driver, which also waits for the batch.
             (Backend::Kernel { file }, _) => match batch.storage.as_ref().expect("live buffer") {
                 Storage::Kernel { handle, .. } => {
-                    let which = if engine == Engine::Enhance { 1 } else { 0 };
+                    let which = match engine {
+                        Engine::Video => 0,
+                        Engine::Enhance => 1,
+                        Engine::Render => 2,
+                    };
                     sys::vdec_exec(file.as_fd(), *handle, batch_len, NATIVE_TIMEOUT.as_millis() as u32, which)
                 }
                 _ => unreachable!("buffer from another backend"),
