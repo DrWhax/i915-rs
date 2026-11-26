@@ -22,6 +22,7 @@ pub(crate) const RING_EXECLIST_SQ_CONTENTS: usize = 0x510;
 pub(crate) const RING_EXECLIST_CONTROL: usize = 0x550;
 /// Twelve slots naming registers that unprivileged batches may write.
 pub(crate) const RING_FORCE_TO_NONPRIV: usize = 0x4d0;
+pub(crate) const RING_NOPID: usize = 0x94;
 pub(crate) const NONPRIV_SLOTS: usize = 12;
 /// Clock gating control of the video engine; bit 22 keeps one unit's clock on.
 pub(crate) const VDBOX_CGCTL3F10: usize = VCS0 + 0x3f10;
@@ -53,6 +54,8 @@ pub(crate) const GLOBAL_MOCS: usize = 0x4000;
 /// Fuses: disabled pairs of execution units, enabled subslices.
 pub(crate) const EU_DISABLE: usize = 0x9134;
 pub(crate) const GEOMETRY_DSS_ENABLE: usize = 0x913c;
+/// Invalidates the render engine's cache of the compression-data tables.
+pub(crate) const CCS_AUX_INV: u32 = 0x4208;
 pub(crate) const GFX_TLB_INV_CR: usize = 0xced8;
 pub(crate) const VD_TLB_INV_CR: usize = 0xcedc;
 pub(crate) const VE_TLB_INV_CR: usize = 0xcee0;

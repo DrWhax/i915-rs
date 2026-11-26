@@ -186,6 +186,8 @@ pub(crate) struct Engine<'bound> {
     /// Set when the GPU could not be brought back after a hang, or the
     /// driver is being unbound. Nothing runs after that.
     dead: bool,
+    /// The state new render contexts start from.
+    default_render: Option<ContextImage>,
     /// Which subslices the GPU has, and which execution units in each.
     subslices: u8,
     units: u16,
@@ -208,7 +210,7 @@ impl<'bound> Engine<'bound> {
             })
         };
         let mut engine =
-            Self { pdev, bar, rings: [ring(0)?, ring(1)?, ring(2)?], ggtt_scratch: words(1)?, hangs: 0, dead: false, subslices: 0, units: 0 };
+            Self { pdev, bar, rings: [ring(0)?, ring(1)?, ring(2)?], ggtt_scratch: words(1)?, hangs: 0, dead: false, default_render: None, subslices: 0, units: 0 };
         engine.start()?;
         Ok(engine)
     }
@@ -296,10 +298,17 @@ impl<'bound> Engine<'bound> {
         // in the video engine running that its gating logic stops wrongly.
         self.wr(VDBOX_CGCTL3F10, self.rd(VDBOX_CGCTL3F10)? | 1 << 22)?;
 
+        // Two more from Intel's list for this generation: no frequency
+        // ratio changes on the fly, no clock gating of the render engine's
+        // data output.
+        self.wr(0x9550, self.rd(0x9550)? | 1 << 9)?;
+        self.wr(0x9424, self.rd(0x9424)? & !(1 << 1))?;
+
         self.read_topology()?;
         self.start_engine(Which::Video)?;
         self.start_engine(Which::Enhance)?;
-        self.start_engine(Which::Render)
+        self.start_engine(Which::Render)?;
+        self.record_default_state()
     }
 
     fn flush_ggtt(&self) -> Result {
@@ -329,8 +338,13 @@ impl<'bound> Engine<'bound> {
         self.rd(base + RING_HWS_PGA)?;
         self.wr(base + RING_CONTEXT_STATUS_PTR, 0xffff << 16 | reset_index << 8 | reset_index)?;
         // No register is open to unprivileged batches.
+        // Batches get no access to privileged registers. An unused slot
+        // names a register that is harmless to write (as i915 has it).
         for slot in 0..NONPRIV_SLOTS {
-            self.wr(base + RING_FORCE_TO_NONPRIV + 4 * slot, 0)?;
+            self.wr(base + RING_FORCE_TO_NONPRIV + 4 * slot, (base + RING_NOPID) as u32)?;
+        }
+        if which == Which::Render {
+            self.render_engine_settings()?;
         }
         Ok(())
     }
@@ -413,32 +427,121 @@ impl<'bound> Engine<'bound> {
             return Err(ENODEV);
         }
         let which = image.which;
+        // A render context without state of its own starts from the state
+        // recorded when the engine was brought up, not from whatever the
+        // context before it left in the engine: clients assume a clean
+        // start, and are not to see each other's state.
+        if let (Which::Render, true, Some(default)) = (which, image.fresh, &self.default_render) {
+            for i in 0..default.memory.len() {
+                let word = io_read!(default.memory, [try: i]);
+                io_write!(image.memory, [try: i], word);
+            }
+            image.fresh = false;
+        }
+        let ran = self.run(image, pml4, Some(batch), limit);
+        if ran != Err(ETIMEDOUT) {
+            return ran;
+        }
+        let layout = &LAYOUTS[which as usize];
+        self.hangs += 1;
+        // Any client can cause this at will: do not let it fill the log.
+        if self.hangs <= 8 || self.hangs.is_power_of_two() {
+            dev_warn!(
+                self.pdev,
+                "{} batch did not finish: head {:#x} tail {:#x}, resetting\n",
+                layout.name,
+                self.rd(layout.base + RING_HEAD).unwrap_or(0),
+                self.rd(layout.base + RING_TAIL).unwrap_or(0)
+            );
+        }
+        // What the engine saved, if anything, is not to be trusted.
+        image.fresh = true;
+        if self.recover(which).is_err() {
+            self.wedge();
+        } else {
+            let _ = self.map_context(which, None);
+        }
+        Err(ETIMEDOUT)
+    }
+
+    /// Records the state new render contexts start from: that of a context
+    /// which ran nothing, on an engine fresh out of reset.
+    fn record_default_state(&mut self) -> Result {
+        self.default_render = None;
+        let mut image = ContextImage::new(self.pdev.as_ref(), Which::Render)?;
+        // No batch, so nothing is looked up in the address space: a page of
+        // absent entries serves as its top-level table.
+        let nothing = self.ggtt_scratch.dma_address();
+        self.run(&mut image, nothing, None, Delta::from_millis(500))?;
+        self.default_render = Some(image);
+        Ok(())
+    }
+
+    /// Runs `batch` (or nothing) in context `image` and waits for the engine
+    /// to have saved the context again. `ETIMEDOUT` if that takes longer
+    /// than `limit`; the engine is then left as it is.
+    fn run(&mut self, image: &mut ContextImage, pml4: u64, batch: Option<u64>, limit: Delta) -> Result {
+        let which = image.which;
         self.invalidate_tlb()?;
         self.map_context(which, Some(image))?;
+        // A render context that starts without state (the one the default
+        // state is recorded from) gets the settings every render context
+        // must have (see `render_context_settings`).
+        let settings = if which == Which::Render && image.fresh { Some(self.render_context_settings()?) } else { None };
         let layout = &LAYOUTS[which as usize];
         let ring = &mut self.rings[which as usize];
         ring.seqno = ring.seqno.wrapping_add(1);
         let seqno = ring.seqno;
-        // The ring: enter the batch without privileges, then leave a
-        // completion marker in the status page.
-        let words = [
-            0x31 << 23 | 1 << 8 | 1,
-            batch as u32,
-            (batch >> 32) as u32,
-            0,
-            0x20 << 23 | 1 << 22 | 2,
-            ring.ggtt + (HWSP_SEQNO * 4) as u32,
-            0,
-            seqno,
-        ];
-        for (i, word) in words.into_iter().enumerate() {
-            io_write!(ring.ring, [try: i], word);
+        // The ring, which runs with privileges: load those settings, enter
+        // the batch without privileges, then leave a completion marker in
+        // the status page. Around a render batch go the cache invalidations
+        // and flushes that i915 emits there and that Mesa's drivers count
+        // on: without the flush, what a batch drew can still sit in the
+        // GPU's caches when the next reader looks at the buffer.
+        let mut words = [0u32; 64];
+        let mut count = 0;
+        let mut emit = |chunk: &[u32]| {
+            words[count..count + chunk.len()].copy_from_slice(chunk);
+            count += chunk.len();
+        };
+        if let Some(settings) = settings {
+            emit(&[0x22 << 23 | (2 * settings.len() as u32 - 1)]);
+            for (register, value) in settings {
+                emit(&[register, value]);
+            }
+            emit(&[0]); // commands end on a 64-bit boundary
+        }
+        const PIPE_CONTROL: u32 = 0x7a00_0004;
+        const CS_STALL: u32 = 1 << 20;
+        const TLB_INVALIDATE: u32 = 1 << 18;
+        if which == Which::Render {
+            // Invalidate the caches of commands, translations, instructions,
+            // textures, vertices, constants and state; the engine notes
+            // completion in a scratch slot of the context's status page.
+            let invalidate = 1 << 29 | TLB_INVALIDATE | 1 << 11 | 1 << 10 | 1 << 4 | 1 << 3 | 1 << 2;
+            emit(&[PIPE_CONTROL, invalidate | CS_STALL | 1 << 21 | 1 << 14, 0x34 * 4, 0, 0, 0, 0, 0]);
+            // Have the engine drop what it cached of the tables that locate
+            // compression data, and wait until it has.
+            emit(&[0x22 << 23 | 1 << 17 | 1, CCS_AUX_INV, 1]);
+            emit(&[0x1c << 23 | 1 << 16 | 1 << 15 | 4 << 12 | 3, 0, CCS_AUX_INV, 0, 0]);
+        }
+        if let Some(batch) = batch {
+            emit(&[0x31 << 23 | 1 << 8 | 1, batch as u32, (batch >> 32) as u32, 0]);
+        }
+        if which == Which::Render {
+            // Flush the tile, render target, depth and data caches.
+            let flush = 1 << 28 | 1 << 27 | 1 << 13 | 1 << 12 | 1 << 7 | 1 << 5 | 1 << 0;
+            emit(&[PIPE_CONTROL | 1 << 9, flush | CS_STALL | TLB_INVALIDATE, 0, 0, 0, 0]);
+        }
+        emit(&[0x20 << 23 | 1 << 22 | 2, ring.ggtt + (HWSP_SEQNO * 4) as u32, 0, seqno]);
+        for (i, word) in words[..count].iter().enumerate() {
+            io_write!(ring.ring, [try: i], *word);
         }
 
         let restore = if image.fresh { masked_enable(1) } else { masked_disable(1) };
         image.reg(0x03, masked_enable(1 << 3) | restore)?;
         image.reg(0x05, 0)?;
-        image.reg(0x07, (words.len() * 4) as u32)?;
+        image.reg(0x07, (count * 4) as u32)?;
         image.reg(0x09, ring.ring_ggtt())?;
         image.reg(0x0b, ((RING_PAGES - 1) * PAGE) as u32 | 1)?;
         image.reg(0x31, (pml4 >> 32) as u32)?;
@@ -460,28 +563,7 @@ impl<'bound> Engine<'bound> {
         // takes: look without sleeping for that long first.
         let done = read_poll_timeout_atomic(|| Self::finished(ring, seqno), |&done| done, Delta::from_micros(2), 40)
             .or_else(|_| read_poll_timeout(|| Self::finished(ring, seqno), |&done| done, Delta::from_micros(50), limit));
-        if let Err(e) = done {
-            self.hangs += 1;
-            // Any client can cause this at will: do not let it fill the log.
-            if self.hangs <= 8 || self.hangs.is_power_of_two() {
-                dev_warn!(
-                    self.pdev,
-                    "{} batch did not finish ({:?}): head {:#x} tail {:#x}, resetting\n",
-                    layout.name,
-                    e,
-                    self.rd(base + RING_HEAD).unwrap_or(0),
-                    self.rd(base + RING_TAIL).unwrap_or(0)
-                );
-            }
-            // What the engine saved, if anything, is not to be trusted.
-            image.fresh = true;
-            if self.recover(which).is_err() {
-                self.wedge();
-            } else {
-                let _ = self.map_context(which, None);
-            }
-            return Err(ETIMEDOUT);
-        }
+        done.map_err(|_| ETIMEDOUT)?;
         image.fresh = false;
         // The image belongs to its context again, which may free it.
         self.map_context(which, None)
@@ -507,6 +589,56 @@ impl<'bound> Engine<'bound> {
         // One fuse bit disables a pair of execution units.
         let fuse = !self.rd(EU_DISABLE)? as u8;
         self.units = (0..8).filter(|pair| fuse & 1 << pair != 0).fold(0, |units, pair| units | 3 << (2 * pair));
+        Ok(())
+    }
+
+    /// Registers that are part of a render context's state and must hold
+    /// these values in every one of them: Intel's workarounds for this GPU
+    /// generation (the list i915 applies to Alder Lake-N).
+    fn render_context_settings(&self) -> Result<[(u32, u32); 6]> {
+        Ok([
+            // No colour pipe optimisation that is wrong with coarse pixel shading.
+            (0x7304, masked_enable(1 << 9)),
+            // Preempt compute work between thread groups, not mid-thread.
+            (0x2580, 6 << 16 | 2),
+            // Timers of the tessellation and geometry stages.
+            (0x6604, 224 << 24 | 4 << 16),
+            // No depth-test shortcut that gives wrong results.
+            (0x7018, masked_enable(1 << 13)),
+            // No load balancing calculation in the thread dispatcher.
+            (0x7300, masked_enable(1 << 6)),
+            // Do not wait for depth stalls: needed for fast clears to be fast.
+            (0x5584, self.rd(0x5584)? | 1 << 5),
+        ])
+    }
+
+    /// Settings of the render engine that are not per context, from the
+    /// same list, and the registers batches may access although they are
+    /// privileged: Mesa's drivers depend on both.
+    fn render_engine_settings(&self) -> Result {
+        // Sampler: indirect state through its own base address; small pools.
+        self.wr(0xe18c, masked_enable(1 << 0 | 1 << 15))?;
+        self.wr(0xb004, self.rd(0xb004)? & !(1 << 7))?;
+        // Clock gating that must stay off in the fixed-function units.
+        self.wr(0x20ec, masked_enable(1 << 1))?;
+        self.wr(0x20a0, self.rd(0x20a0)? | 1 << 19)?;
+        // Execution units: no early reads, no held push constants (which
+        // would corrupt them), no pushed thread dispatch.
+        self.wr(0xe4f4, masked_enable(1 << 14 | 1 << 8))?;
+        self.wr(0xe48c, masked_enable(1 << 9))?;
+        // No power-down while waiting for events; no idle messages.
+        self.wr(RCS0 + 0x50, masked_enable(1 << 7 | 1 << 12))?;
+        // Preemption control lives in each context.
+        self.wr(0x20e0, masked_enable(1 << 14))?;
+
+        // Batches may read the four pixel-shader statistics registers and
+        // write three registers of tuning bits.
+        const READ_ONLY: u32 = 1 << 28;
+        const FOUR_REGISTERS: u32 = 1;
+        let allowed = [0x2348 | READ_ONLY | FOUR_REGISTERS, 0x7010, 0x7018, 0x7304];
+        for (slot, register) in allowed.into_iter().enumerate() {
+            self.wr(RCS0 + RING_FORCE_TO_NONPRIV + 4 * slot, register)?;
+        }
         Ok(())
     }
 
