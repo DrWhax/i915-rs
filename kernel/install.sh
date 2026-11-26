@@ -18,6 +18,26 @@ grep -q i915_vdec "$drm/Makefile" ||
   echo 'obj-$(CONFIG_DRM_I915_VDEC) += i915_vdec/' >> "$drm/Makefile"
 grep -q i915_vdec "$tree/rust/uapi/uapi_helper.h" ||
   sed -i 's|^#include <uapi/drm/drm.h>|&\n#include <uapi/drm/i915_vdec_drm.h>|' "$tree/rust/uapi/uapi_helper.h"
+# Additions to the kernel's Rust DRM support that the driver needs: sync
+# objects (for a driver that completes work before reporting on it), and the
+# i915 interface definitions for the ioctls.
+cp "$here/tree/rust/kernel/drm/syncobj.rs" "$tree/rust/kernel/drm/"
+cp "$here/tree/rust/helpers/drm_syncobj.c" "$tree/rust/helpers/"
+grep -q drm_syncobj "$tree/rust/helpers/helpers.c" ||
+  sed -i 's|^#include "drm.c"|&\n#include "drm_syncobj.c"|' "$tree/rust/helpers/helpers.c"
+grep -q drm_syncobj "$tree/rust/bindings/bindings_helper.h" ||
+  sed -i 's|^#include <drm/drm_ioctl.h>|&\n#include <drm/drm_syncobj.h>\n#include <linux/dma-fence.h>|' "$tree/rust/bindings/bindings_helper.h"
+grep -q "pub mod syncobj" "$tree/rust/kernel/drm/mod.rs" ||
+  sed -i 's|^pub mod ioctl;|&\npub mod syncobj;|' "$tree/rust/kernel/drm/mod.rs"
+grep -q FEAT_SYNCOBJ "$tree/rust/kernel/drm/driver.rs" || {
+  sed -i 's|^pub(crate) const FEAT_RENDER: u32 = .*|&\npub(crate) const FEAT_SYNCOBJ: u32 = bindings::drm_driver_feature_DRIVER_SYNCOBJ;|' "$tree/rust/kernel/drm/driver.rs"
+  sed -i 's|^    const FEAT_RENDER: bool = false;|&\n\n    /// Sets the `DRIVER_SYNCOBJ` feature: user space can create sync objects\n    /// on this device and pass them to the driver.\n    const FEAT_SYNCOBJ: bool = false;|' "$tree/rust/kernel/drm/driver.rs"
+  sed -i 's|^        if T::FEAT_RENDER {|        if T::FEAT_SYNCOBJ {\n            features \|= drm::driver::FEAT_SYNCOBJ;\n        }\n\n&|' "$tree/rust/kernel/drm/device.rs"
+}
+grep -q i915_drm "$tree/rust/uapi/uapi_helper.h" ||
+  sed -i 's|^#include <uapi/drm/drm.h>|&\n#include <uapi/drm/i915_drm.h>|' "$tree/rust/uapi/uapi_helper.h"
+grep -q FEAT_SYNCOBJ "$tree/rust/kernel/drm/device.rs" && grep -q "pub mod syncobj" "$tree/rust/kernel/drm/mod.rs" ||
+  { echo "could not patch the kernel's Rust DRM support" >&2; exit 1; }
 grep -q i915_vdec "$drm/Kconfig" && grep -q i915_vdec "$tree/rust/uapi/uapi_helper.h" ||
   { echo "could not patch the tree" >&2; exit 1; }
 echo "installed into $tree"
