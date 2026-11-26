@@ -32,6 +32,66 @@ struct Picture {
     height: u32,
 }
 
+/// A frame decoded by [`Vp9Decoder::decode_stateless`], to pass back as a
+/// reference for later frames and to read.
+#[derive(Clone)]
+pub struct Decoded(Rc<Picture>);
+
+impl Decoded {
+    pub fn size(&self) -> (u32, u32) {
+        (self.0.width, self.0.height)
+    }
+
+    /// The buffer and its layout, if nothing else refers to the picture.
+    pub fn into_surface(self) -> Option<Bo> {
+        Rc::try_unwrap(self.0).ok().map(|p| p.surface)
+    }
+
+    pub fn surface(&self) -> (&Bo, &Nv12Layout) {
+        (&self.0.surface, &self.0.layout)
+    }
+}
+
+/// Everything about a frame that the hardware is told, for
+/// [`Vp9Decoder::decode_stateless`]: what the uncompressed header says, and
+/// what follows from it and from the frames before for each segment.
+#[derive(Clone, Debug)]
+pub struct Vp9Params {
+    pub width: u32,
+    pub height: u32,
+    pub key_frame: bool,
+    pub intra_only: bool,
+    pub show_frame: bool,
+    pub error_resilient_mode: bool,
+    pub reset_frame_context: u8,
+    pub frame_context_idx: u8,
+    pub refresh_frame_context: bool,
+    pub frame_parallel_decoding_mode: bool,
+    pub allow_high_precision_mv: bool,
+    /// 0 regular, 1 smooth, 2 sharp, 3 bilinear, 4 chosen per block.
+    pub interpolation_filter: u8,
+    pub ref_frame_sign_bias: [bool; REFS],
+    pub filter_level: u8,
+    pub sharpness: u8,
+    pub lossless: bool,
+    pub segmentation_enabled: bool,
+    pub segmentation_update_map: bool,
+    pub segmentation_temporal_update: bool,
+    pub tree_probs: [u8; 7],
+    pub pred_probs: [u8; 3],
+    pub tile_cols_log2: u8,
+    pub tile_rows_log2: u8,
+    pub uncompressed_size: usize,
+    pub compressed_size: usize,
+    pub segments: [Vp9Segment; SEGMENTS],
+}
+
+impl Vp9Params {
+    fn intra(&self) -> bool {
+        self.key_frame || self.intra_only
+    }
+}
+
 /// One frame context: the tables are in a buffer the hardware reads and
 /// rewrites; this is what is known about its contents.
 struct ProbContext {
@@ -248,7 +308,7 @@ impl Vp9Decoder {
 
     /// Brings the tables of frame context `index` into the state a frame
     /// needs them in.
-    fn prepare_probabilities(&mut self, index: usize, h: &FrameHeader) -> Result<()> {
+    fn prepare_probabilities(&mut self, index: usize, h: &Vp9Params) -> Result<()> {
         let context = &mut self.contexts[index];
         if context.reset {
             context.buffer.map()?.write(0, &PROB_DEFAULT[..])?;
@@ -266,11 +326,10 @@ impl Vp9Decoder {
             context.buffer.map()?.write(MODE_PROBS, &context.inter[..])?;
             context.intra = false;
         }
-        let seg = &h.segmentation;
-        if seg.enabled && seg.update_map {
+        if h.segmentation_enabled && h.segmentation_update_map {
             let mut probs = [0u8; 10];
-            probs[..7].copy_from_slice(&seg.tree_probs);
-            probs[7..].copy_from_slice(&seg.pred_probs);
+            probs[..7].copy_from_slice(&h.tree_probs);
+            probs[7..].copy_from_slice(&h.pred_probs);
             context.buffer.map()?.write(SEGMENT_PROBS, &probs)?;
         }
         Ok(())
@@ -280,46 +339,23 @@ impl Vp9Decoder {
         if h.profile != 0 || h.bit_depth != 8 || h.subsampling != (true, true) {
             return Err(Error::Unsupported("VP9 other than profile 0 (8 bit, 4:2:0)"));
         }
-        if h.width > MAX_DIMENSION || h.height > MAX_DIMENSION {
-            return Err(Error::Unsupported("VP9 frames larger than 8192x8192"));
-        }
-        if h.compressed_size == 0 || h.uncompressed_size + h.compressed_size > data.len() {
-            return Err(Error::Invalid("VP9 compressed header size"));
-        }
         let intra = h.intra();
-        let (width, height) = (h.width.next_multiple_of(8), h.height.next_multiple_of(8));
-        let (sb_cols, sb_rows) = (width.div_ceil(64), height.div_ceil(64));
-
-        // The references, each no more than twice as large and no less
-        // than a sixteenth of the frame, each way.
-        let mut refs: Vec<Rc<Picture>> = Vec::new();
+        let mut refs: Vec<Decoded> = Vec::new();
         if !intra {
             for i in 0..REFS {
                 let r = self.slots[h.ref_frame_idx[i] as usize].clone().ok_or(Error::Invalid("VP9 inter frame refers to an empty slot"))?;
-                let fits = 2 * h.width >= r.width && 2 * h.height >= r.height && h.width <= 16 * r.width && h.height <= 16 * r.height;
-                if !fits {
-                    return Err(Error::Invalid("VP9 reference of a size that cannot be scaled"));
-                }
-                refs.push(r);
+                refs.push(Decoded(r));
             }
         }
 
-        // Frames that do not build on earlier ones start everything over.
+        // Loop filter deltas and segment features persist from frame to
+        // frame; frames that do not build on earlier ones start them over.
         if intra || h.error_resilient_mode {
             self.ref_deltas = [1, 0, -1, -1];
             self.mode_deltas = [0; 2];
             self.features_absolute = false;
             self.features = [[None; 4]; SEGMENTS];
-            if h.key_frame || h.error_resilient_mode || h.reset_frame_context == 3 {
-                for context in &mut self.contexts {
-                    context.reset = true;
-                }
-            } else if h.reset_frame_context == 2 {
-                self.contexts[h.frame_context_idx as usize].reset = true;
-            }
         }
-        let context = if intra || h.error_resilient_mode { 0 } else { h.frame_context_idx as usize };
-
         for (delta, update) in self.ref_deltas.iter_mut().zip(h.loop_filter.ref_delta_updates) {
             *delta = update.unwrap_or(*delta);
         }
@@ -331,29 +367,150 @@ impl Vp9Decoder {
             self.features = features;
         }
 
+        let params = Vp9Params {
+            width: h.width,
+            height: h.height,
+            key_frame: h.key_frame,
+            intra_only: h.intra_only,
+            show_frame: h.show_frame,
+            error_resilient_mode: h.error_resilient_mode,
+            reset_frame_context: h.reset_frame_context,
+            frame_context_idx: h.frame_context_idx,
+            refresh_frame_context: h.refresh_frame_context,
+            frame_parallel_decoding_mode: h.frame_parallel_decoding_mode,
+            allow_high_precision_mv: h.allow_high_precision_mv,
+            interpolation_filter: h.interpolation_filter,
+            ref_frame_sign_bias: h.ref_frame_sign_bias,
+            filter_level: h.loop_filter.level,
+            sharpness: h.loop_filter.sharpness,
+            lossless: h.lossless(),
+            segmentation_enabled: h.segmentation.enabled,
+            segmentation_update_map: h.segmentation.update_map,
+            segmentation_temporal_update: h.segmentation.temporal_update,
+            tree_probs: h.segmentation.tree_probs,
+            pred_probs: h.segmentation.pred_probs,
+            tile_cols_log2: h.tile_cols_log2,
+            tile_rows_log2: h.tile_rows_log2,
+            uncompressed_size: h.uncompressed_size,
+            compressed_size: h.compressed_size,
+            segments: std::array::from_fn(|id| self.segment(h, id)),
+        };
+        let references = match refs.as_slice() {
+            [last, golden, alternate] => Some([last, golden, alternate]),
+            _ => None,
+        };
+        let picture = self.decode_stateless(&params, data, references, None)?.0;
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if h.refresh_frame_flags >> i & 1 == 1 {
+                *slot = Some(picture.clone());
+            }
+        }
+        if h.show_frame {
+            self.show(&picture)?;
+        }
+        Ok(())
+    }
+
+    /// Reads a picture from [`Vp9Decoder::decode_stateless`] back.
+    pub fn read(&mut self, picture: &Decoded) -> Result<Frame> {
+        self.read_back(&picture.0)?;
+        self.output.pop().ok_or(Error::Invalid("no picture"))
+    }
+
+    /// Decodes one frame from `data` (the whole frame, uncompressed header
+    /// included) as `p` describes it, predicting from `references` (last,
+    /// golden, alternate; none for intra frames), into `reuse` if that is
+    /// given and large enough. The frames must come in decoding order: the
+    /// probability tables, the segment map and the motion vectors that a
+    /// frame inherits are kept here. Every value in `p` is checked: it may
+    /// come from an application rather than from a parsed header.
+    pub fn decode_stateless(&mut self, p: &Vp9Params, data: &[u8], references: Option<[&Decoded; REFS]>, reuse: Option<Bo>) -> Result<Decoded> {
+        if p.width == 0 || p.height == 0 || p.width > MAX_DIMENSION || p.height > MAX_DIMENSION {
+            return Err(Error::Unsupported("VP9 frames larger than 8192x8192"));
+        }
+        if p.uncompressed_size == 0 || p.compressed_size == 0 || p.uncompressed_size + p.compressed_size > data.len() || p.uncompressed_size > 255 {
+            return Err(Error::Invalid("VP9 header sizes"));
+        }
+        if data.len() > 64 << 20 {
+            return Err(Error::Invalid("VP9 frame too large"));
+        }
+        if p.interpolation_filter > vp9::FILTER_SWITCHABLE || p.frame_context_idx as usize >= CONTEXTS || p.reset_frame_context > 3 {
+            return Err(Error::Invalid("VP9 frame parameters"));
+        }
+        if p.filter_level > 63 || p.sharpness > 7 || p.key_frame && p.intra_only {
+            return Err(Error::Invalid("VP9 frame parameters"));
+        }
+        let intra = p.intra();
+        let (width, height) = (p.width.next_multiple_of(8), p.height.next_multiple_of(8));
+        let (sb_cols, sb_rows) = (width.div_ceil(64), height.div_ceil(64));
+        // Tiles are at least 4 and at most 64 superblocks wide.
+        let (mut min_log2, mut max_log2) = (0, 1);
+        while (64u32 << min_log2) < sb_cols {
+            min_log2 += 1;
+        }
+        while (sb_cols >> max_log2) >= 4 {
+            max_log2 += 1;
+        }
+        if (p.tile_cols_log2 as u32) < min_log2 || p.tile_cols_log2 as u32 > (max_log2 - 1).max(min_log2) || p.tile_rows_log2 > 2 {
+            return Err(Error::Invalid("VP9 tile layout"));
+        }
+        for segment in &p.segments {
+            let levels_fit = segment.filter_levels.iter().flatten().all(|&level| level <= 63);
+            if !levels_fit || segment.reference.is_some_and(|r| r > 3) {
+                return Err(Error::Invalid("VP9 segment parameters"));
+            }
+        }
+
+        // The references, each no more than twice as large and no less
+        // than a sixteenth of the frame, each way.
+        let refs: Vec<Rc<Picture>> = match (intra, references) {
+            (true, _) => Vec::new(),
+            (false, Some(references)) => references.iter().map(|r| r.0.clone()).collect(),
+            (false, None) => return Err(Error::Invalid("VP9 inter frame without references")),
+        };
+        for r in &refs {
+            let fits = 2 * p.width >= r.width && 2 * p.height >= r.height && p.width <= 16 * r.width && p.height <= 16 * r.height;
+            if !fits {
+                return Err(Error::Invalid("VP9 reference of a size that cannot be scaled"));
+            }
+        }
+
+        // Frames that do not build on earlier ones start the probability
+        // tables over: all of them, or the one the frame names.
+        if intra || p.error_resilient_mode {
+            if p.key_frame || p.error_resilient_mode || p.reset_frame_context == 3 {
+                for context in &mut self.contexts {
+                    context.reset = true;
+                }
+            } else if p.reset_frame_context == 2 {
+                self.contexts[p.frame_context_idx as usize].reset = true;
+            }
+        }
+        let context = if intra || p.error_resilient_mode { 0 } else { p.frame_context_idx as usize };
+
         // Buffers.
         let layout = Nv12Layout::new(width, height);
-        let surface = self.dev.create_bo(layout.size())?;
+        let surface = match reuse {
+            Some(buffer) if buffer.size() >= layout.size() => buffer,
+            _ => self.dev.create_bo(layout.size())?,
+        };
         let motion = self.dev.create_bo((sb_cols * sb_rows * 9 * 64) as u64)?;
         self.scratch(sb_cols, sb_rows)?;
-        if intra || h.error_resilient_mode {
+        if intra || p.error_resilient_mode {
             // The segment map starts over as well: all blocks in segment 0.
             let scratch = self.scratch.as_ref().expect("just created");
             scratch.segment_ids.map()?.write(0, &vec![0; (sb_cols * sb_rows * 64) as usize])?;
         }
-        self.prepare_probabilities(context, h)?;
-        if data.len() > 64 << 20 {
-            return Err(Error::Invalid("VP9 frame too large"));
-        }
+        self.prepare_probabilities(context, p)?;
         let bitstream = self.dev.create_bo(data.len().next_multiple_of(4096) as u64)?;
         bitstream.map()?.write(0, data)?;
 
         // Motion vectors of the frame before: usable if that one was an
         // inter frame of the same size that was shown.
         let last = self.last;
-        let same_size = last.width == h.width && last.height == h.height;
+        let same_size = last.width == p.width && last.height == p.height;
         let motion_before = match &self.motion {
-            Some((buffer, size)) if !h.error_resilient_mode && !intra && same_size && !last.intra && last.shown && *size == (sb_cols, sb_rows) => {
+            Some((buffer, size)) if !p.error_resilient_mode && !intra && same_size && !last.intra && last.shown && *size == (sb_cols, sb_rows) => {
                 Some(buffer)
             }
             _ => None,
@@ -368,7 +525,7 @@ impl Vp9Decoder {
         for (r, id) in refs.iter().zip([hcp::SURFACE_LAST, hcp::SURFACE_GOLDEN, hcp::SURFACE_ALTERNATE]) {
             hcp::surface_state(&mut batch, id, r.layout.pitch, r.layout.aligned_height);
         }
-        let references = match refs.as_slice() {
+        let reference_buffers = match refs.as_slice() {
             [last, golden, alternate] => [&last.surface, &golden.surface, &alternate.surface],
             _ => [&surface; 3],
         };
@@ -381,48 +538,55 @@ impl Vp9Decoder {
                 decoder: [&scratch.decoder[0], &scratch.decoder[1]],
                 motion: &motion,
                 motion_before,
-                references,
+                references: reference_buffers,
                 probabilities: &self.contexts[context].buffer,
                 segment_ids: &scratch.segment_ids,
             },
         )?;
         hcp::ind_obj_base_addr(&mut batch, &bitstream, data.len() as u64)?;
-        let segments = if h.segmentation.enabled { SEGMENTS } else { 1 };
-        for id in 0..segments {
-            hcp::vp9_segment_state(&mut batch, id as u32, &self.segment(h, id));
+        let segments = if p.segmentation_enabled { SEGMENTS } else { 1 };
+        for (id, segment) in p.segments.iter().enumerate().take(segments) {
+            let mut segment = *segment;
+            if p.filter_level == 0 {
+                // A frame level of zero switches the loop filter off for the
+                // whole frame, whatever the deltas would make of it. (The
+                // hardware goes by the levels given here.)
+                segment.filter_levels = [[0; 2]; 4];
+            }
+            hcp::vp9_segment_state(&mut batch, id as u32, &segment);
         }
-        let reference = |i: usize| Vp9Reference { width: refs[i].width, height: refs[i].height, sign_bias: h.ref_frame_sign_bias[i] };
+        let reference = |i: usize| Vp9Reference { width: refs[i].width, height: refs[i].height, sign_bias: p.ref_frame_sign_bias[i] };
         hcp::vp9_pic_state(
             &mut batch,
             &Vp9Pic {
                 width,
                 height,
-                coded_width: h.width,
-                coded_height: h.height,
-                key_frame: h.key_frame,
-                intra_only: h.intra_only,
-                adapt_probabilities: !h.error_resilient_mode && !h.frame_parallel_decoding_mode,
-                allow_high_precision_mv: h.allow_high_precision_mv,
-                interpolation_filter: h.interpolation_filter,
+                coded_width: p.width,
+                coded_height: p.height,
+                key_frame: p.key_frame,
+                intra_only: p.intra_only,
+                adapt_probabilities: !p.error_resilient_mode && !p.frame_parallel_decoding_mode,
+                allow_high_precision_mv: p.allow_high_precision_mv,
+                interpolation_filter: p.interpolation_filter,
                 references: if intra { None } else { Some([reference(0), reference(1), reference(2)]) },
                 use_motion_before: motion_before.is_some(),
                 after_inter_frame: last.inter_frame,
-                refresh_frame_context: h.refresh_frame_context,
-                error_resilient_mode: h.error_resilient_mode,
-                frame_parallel_decoding_mode: h.frame_parallel_decoding_mode,
-                filter_level: h.loop_filter.level,
-                sharpness: h.loop_filter.sharpness,
-                segmentation_enabled: h.segmentation.enabled,
-                segmentation_update_map: h.segmentation.update_map,
-                segmentation_temporal_update: h.segmentation.temporal_update,
-                lossless: h.lossless(),
-                tile_cols_log2: h.tile_cols_log2,
-                tile_rows_log2: h.tile_rows_log2,
-                uncompressed_header_bytes: h.uncompressed_size as u32,
-                compressed_header_bytes: h.compressed_size as u32,
+                refresh_frame_context: p.refresh_frame_context && !p.error_resilient_mode,
+                error_resilient_mode: p.error_resilient_mode,
+                frame_parallel_decoding_mode: p.frame_parallel_decoding_mode || p.error_resilient_mode,
+                filter_level: p.filter_level,
+                sharpness: p.sharpness,
+                segmentation_enabled: p.segmentation_enabled,
+                segmentation_update_map: p.segmentation_enabled && p.segmentation_update_map,
+                segmentation_temporal_update: p.segmentation_enabled && p.segmentation_update_map && p.segmentation_temporal_update,
+                lossless: p.lossless,
+                tile_cols_log2: p.tile_cols_log2,
+                tile_rows_log2: p.tile_rows_log2,
+                uncompressed_header_bytes: p.uncompressed_size as u32,
+                compressed_header_bytes: p.compressed_size as u32,
             },
         );
-        hcp::bsd_object(&mut batch, h.uncompressed_size as u32, (data.len() - h.uncompressed_size) as u32);
+        hcp::bsd_object(&mut batch, p.uncompressed_size as u32, (data.len() - p.uncompressed_size) as u32);
         hcp::finish(&mut batch);
         if self.pipelined {
             batch.submit(&self.dev, &self.ctx)?;
@@ -430,18 +594,9 @@ impl Vp9Decoder {
             batch.run(&self.dev, &self.ctx, TIMEOUT_NS)?;
         }
 
-        let picture = Rc::new(Picture { surface, layout, width: h.width, height: h.height });
         self.motion = Some((motion, (sb_cols, sb_rows)));
-        self.last = Last { width: h.width, height: h.height, intra, inter_frame: !h.key_frame, shown: h.show_frame };
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if h.refresh_frame_flags >> i & 1 == 1 {
-                *slot = Some(picture.clone());
-            }
-        }
-        if h.show_frame {
-            self.show(&picture)?;
-        }
-        Ok(())
+        self.last = Last { width: p.width, height: p.height, intra, inter_frame: !p.key_frame, shown: p.show_frame };
+        Ok(Decoded(Rc::new(Picture { surface, layout, width: p.width, height: p.height })))
     }
 
     /// What the hardware is told about segment `id`: its loop filter levels

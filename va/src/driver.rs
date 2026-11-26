@@ -35,7 +35,8 @@ pub type Outcome<T> = Result<T, Status>;
 /// The pseudo-profile of video processing (scaling and format conversion).
 pub const PROCESSING: ffi::VAProfile = ffi::VAProfile_VAProfileNone;
 
-pub const PROFILES: [ffi::VAProfile; 5] = [
+pub const PROFILES: [ffi::VAProfile; 6] = [
+    ffi::VAProfile_VAProfileVP9Profile0,
     PROCESSING,
     ffi::VAProfile_VAProfileH264ConstrainedBaseline,
     ffi::VAProfile_VAProfileH264Main,
@@ -78,6 +79,8 @@ struct Target {
     /// is read (the decoded frame itself stays free of grain: later frames
     /// predict from it).
     av1: Option<(Decoded, Option<FilmGrain>)>,
+    /// The VP9 frame this surface shows.
+    vp9: Option<i915_vdec::vp9dec::Decoded>,
     /// A linear copy of the picture for other devices to import, kept up to
     /// date after every decode once the surface has been exported. (The
     /// hardware decodes into a tiled layout only this GPU's own drivers read.)
@@ -160,6 +163,8 @@ pub struct Driver {
     ctx: Context,
     /// Made when the first AV1 picture arrives.
     av1: Option<Av1Decoder>,
+    /// Made when the first VP9 picture arrives.
+    vp9: Option<i915_vdec::vp9dec::Vp9Decoder>,
     /// Working buffers of the scaler, kept between frames of one size.
     scratch: Option<Scratch>,
     next_id: u32,
@@ -188,6 +193,7 @@ impl Driver {
             dev,
             ctx,
             av1: None,
+            vp9: None,
             scratch: None,
             next_id: 1,
             configs: HashMap::new(),
@@ -247,7 +253,7 @@ impl Driver {
         let taken: Vec<u16> = self.surfaces.values().map(|t| t.picture_id).collect();
         let picture_id = (0..0xffffu16).find(|n| !taken.contains(n)).ok_or(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED)?;
         let id = self.id();
-        self.surfaces.insert(id, Target { h264: None, av1: None, export: None, stale: false, rgb, converted: None, picture_id, width, height });
+        self.surfaces.insert(id, Target { h264: None, av1: None, vp9: None, export: None, stale: false, rgb, converted: None, picture_id, width, height });
         Ok(id)
     }
 
@@ -391,6 +397,8 @@ impl Driver {
             self.process(target, &picture)
         } else if picture.profile == ffi::VAProfile_VAProfileAV1Profile0 {
             self.decode_av1(target, &picture)
+        } else if picture.profile == ffi::VAProfile_VAProfileVP9Profile0 {
+            self.decode_vp9(target, &picture)
         } else {
             let decoded = self.prepare_h264(target, &picture).and_then(|()| self.decode_h264(target, &picture));
             if let Ok(open) = &decoded {
@@ -459,6 +467,11 @@ impl Driver {
         let target = self.surfaces.get(&target_id).ok_or(Invalid("unknown target surface"))?;
         // The decoded picture: Y-tiled NV12, 8 bits.
         let (buffer, layout, (width, height)) = match (&source.av1, &source.h264) {
+            _ if source.vp9.is_some() => {
+                let decoded = source.vp9.as_ref().expect("checked");
+                let (buffer, layout) = decoded.surface();
+                (buffer, layout, decoded.size())
+            }
             (Some((decoded, _)), _) if decoded.bit_depth() == 8 => {
                 let (buffer, layout) = decoded.surface();
                 (buffer, layout, decoded.size())
@@ -511,6 +524,51 @@ impl Driver {
                     t.h264 = Some(Surface::new(&self.dev, t.width, t.height)?);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Decodes a VP9 frame into the target surface.
+    fn decode_vp9(&mut self, target: u32, picture: &Picture) -> i915_vdec::Result<()> {
+        use i915_vdec::Error::Invalid;
+        let bad = |_| Invalid("parameter buffer too small");
+        let parameters = picture.parameters.as_deref().ok_or(Invalid("no picture parameters"))?;
+        let p: crate::vp9::PictureParameters = read(parameters).map_err(bad)?;
+        // One "slice": the whole frame, with the segments' parameters.
+        let [batch] = picture.slices.as_slice() else { return Err(Invalid("a VP9 frame is one slice")) };
+        let s: crate::vp9::SliceParameters = read(&batch.parameters).map_err(bad)?;
+        let data = batch.data.as_deref().ok_or(Invalid("slice parameters without data"))?;
+        let data = (s.slice_data_offset as usize)
+            .checked_add(s.slice_data_size as usize)
+            .and_then(|end| data.get(s.slice_data_offset as usize..end))
+            .ok_or(Invalid("frame data outside its buffer"))?;
+        if p.profile != 0 || p.bit_depth != 8 {
+            return Err(i915_vdec::Error::Unsupported("VP9 other than profile 0"));
+        }
+        let params = crate::vp9::params(&p, &s);
+
+        // Into the buffer the surface showed its last picture in, if no
+        // reference slot still names that surface.
+        let kept = p.reference_frames.contains(&target);
+        let previous = self.surfaces.get_mut(&target).filter(|_| !kept).and_then(|t| t.vp9.take());
+        let reuse = previous.and_then(|decoded| decoded.into_surface());
+
+        let slots = crate::vp9::reference_slots(&p);
+        let reference = |i: usize| self.surfaces.get(&p.reference_frames[slots[i]]).and_then(|t| t.vp9.as_ref());
+        let references = match (params.key_frame || params.intra_only, reference(0), reference(1), reference(2)) {
+            (true, ..) => None,
+            (false, Some(last), Some(golden), Some(alternate)) => Some([last, golden, alternate]),
+            _ => return Err(Invalid("VP9 reference surface without a picture")),
+        };
+        if self.vp9.is_none() {
+            self.vp9 = Some(i915_vdec::vp9dec::Vp9Decoder::new(self.dev.clone())?);
+        }
+        let Some(decoder) = self.vp9.as_mut() else { return Err(Invalid("no decoder")) };
+        let decoded = decoder.decode_stateless(&params, data, references, reuse)?;
+        if let Some(t) = self.surfaces.get_mut(&target) {
+            t.vp9 = Some(decoded);
+            t.av1 = None;
+            t.stale = true;
         }
         Ok(())
     }
@@ -579,6 +637,7 @@ impl Driver {
         let mut attach = |id: u32, grain: Option<FilmGrain>| {
             if let Some(t) = self.surfaces.get_mut(&id) {
                 t.av1 = Some((decoded.clone(), grain));
+                t.vp9 = None;
                 t.stale = true;
             }
         };
@@ -828,6 +887,12 @@ impl Driver {
         };
         let target = self.surfaces.get(&surface).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
         Ok(match (&target.av1, &target.h264) {
+            _ if target.vp9.is_some() => {
+                let decoded = target.vp9.as_ref().expect("checked");
+                let decoder = self.vp9.as_mut().ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
+                let frame = decoder.read(decoded).map_err(failed)?;
+                (frame.nv12, frame.width as usize, frame.height as usize, 1)
+            }
             (Some((decoded, grain)), _) => {
                 let decoder = self.av1.as_mut().ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
                 let frame = decoder.read(decoded, grain.as_ref()).map_err(failed)?;
@@ -877,6 +942,12 @@ impl Driver {
         // the image has the picture's size, and the picture goes straight
         // from the buffer the hardware decoded into to the image.
         let decoded = match (&target.av1, &target.h264) {
+            _ if target.vp9.is_some() => {
+                let decoded = target.vp9.as_ref().expect("checked");
+                let (picture, layout) = decoded.surface();
+                let (w, h) = decoded.size();
+                Some((picture, layout, w, h, 1))
+            }
             (Some((decoded, None)), _) => {
                 let (picture, layout) = decoded.surface();
                 let (w, h) = decoded.size();
@@ -973,6 +1044,12 @@ impl Driver {
         // grain (which is added on the CPU when the picture is read).
         let decoded = match (&target.av1, &target.h264) {
             _ if self.linear_exports => None,
+            _ if target.vp9.is_some() => {
+                let decoded = target.vp9.as_ref().expect("checked");
+                let (buffer, layout) = decoded.surface();
+                let (w, h) = decoded.size();
+                Some((buffer, layout, w.min(target.width), h.min(target.height)))
+            }
             (Some((decoded, None)), _) => {
                 let (buffer, layout) = decoded.surface();
                 let (w, h) = decoded.size();

@@ -133,7 +133,7 @@ pub fn bsd_object(b: &mut Batch, offset: u32, len: u32) {
 }
 
 /// One segment of a VP9 frame.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vp9Segment {
     pub skip: bool,
     /// The reference the segment's blocks are fixed to (0 intra, 1 to 3).
