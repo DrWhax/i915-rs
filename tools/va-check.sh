@@ -18,11 +18,13 @@ for f in "$@"; do
   case $(ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt -of csv=p=0 "$f" 2>/dev/null) in
     *10*) pix=p010le ;; *) pix=nv12 ;;
   esac
-  log=$(ffmpeg -nostdin -v verbose -y -hwaccel vaapi -hwaccel_device "$node" -i "$f" -f rawvideo -pix_fmt "$pix" "$T/va.yuv" 2>&1)
-  ffmpeg -nostdin -loglevel error -y -i "$f" -f rawvideo -pix_fmt "$pix" "$T/sw.yuv" 2>/dev/null
-  if ! echo "$log" | grep -q "Using.*vaapi\|hwaccel.*vaapi\|vaapi.*initialised\|Format vaapi chosen"; then
+  # Hashes through pipes: the raw pictures of a long clip do not fit in /tmp.
+  va=$(ffmpeg -nostdin -v verbose -hwaccel vaapi -hwaccel_device "$node" -i "$f" -f rawvideo -pix_fmt "$pix" - 2>"$T/log" | sha256sum)
+  sw=$(ffmpeg -nostdin -loglevel error -i "$f" -f rawvideo -pix_fmt "$pix" - 2>/dev/null | sha256sum)
+  empty=$(sha256sum < /dev/null)
+  if ! grep -q "Using.*vaapi\|hwaccel.*vaapi\|vaapi.*initialised\|Format vaapi chosen" "$T/log"; then
     soft=$((soft + 1)); echo "SOFTWARE $(basename "$f")"
-  elif cmp -s "$T/va.yuv" "$T/sw.yuv" && [ -s "$T/sw.yuv" ]; then
+  elif [ "$va" = "$sw" ] && [ "$sw" != "$empty" ]; then
     ok=$((ok + 1))
   else
     bad=$((bad + 1)); echo "DIFFERS  $(basename "$f")"
