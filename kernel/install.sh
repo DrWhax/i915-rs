@@ -53,6 +53,13 @@ grep -q FEAT_SYNCOBJ "$tree/rust/kernel/drm/driver.rs" || {
 sed -i 's|^        gem_prime_import_sg_table: Some(bindings::drm_gem_shmem_prime_import_sg_table),|        gem_prime_import_sg_table: None,|; s|^        dumb_create: Some(bindings::drm_gem_shmem_dumb_create),|        dumb_create: None,|' "$tree/rust/kernel/drm/gem/shmem.rs"
 grep -q "dumb_create: Some\|import_sg_table: Some" "$tree/rust/kernel/drm/gem/shmem.rs" &&
   { echo "could not patch the kernel's Rust GEM support" >&2; exit 1; }
+# Mappings of buffers get addresses at which huge pages can be mapped as
+# such, as every C driver's do (DEFINE_DRM_GEM_FOPS): without it each 4 KiB
+# of a buffer costs a page fault when it is first touched.
+grep -q drm_gem_get_unmapped_area "$tree/rust/kernel/drm/gem/mod.rs" ||
+  sed -i 's|^    fops.mmap = Some(bindings::drm_gem_mmap);|&\n    #[cfg(CONFIG_MMU)]\n    {\n        fops.get_unmapped_area = Some(bindings::drm_gem_get_unmapped_area);\n    }|' "$tree/rust/kernel/drm/gem/mod.rs"
+grep -q drm_gem_get_unmapped_area "$tree/rust/kernel/drm/gem/mod.rs" ||
+  { echo "could not patch the kernel's Rust GEM file operations" >&2; exit 1; }
 grep -q i915_drm "$tree/rust/uapi/uapi_helper.h" ||
   sed -i 's|^#include <uapi/drm/drm.h>|&\n#include <uapi/drm/i915_drm.h>|' "$tree/rust/uapi/uapi_helper.h"
 grep -q FEAT_SYNCOBJ "$tree/rust/kernel/drm/device.rs" && grep -q "pub mod syncobj" "$tree/rust/kernel/drm/mod.rs" ||
