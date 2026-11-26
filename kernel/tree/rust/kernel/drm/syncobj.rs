@@ -106,9 +106,10 @@ pub fn wait_unless<T: drm::file::DriverFile>(file: &drm::File<T>, handle: u32, c
 }
 
 /// The sequence and the number in it of the fence that sync object `handle`
-/// of `file` holds: for a driver to tell its own jobs from others'. `None`
-/// if the sync object holds no fence.
-pub fn fence_of<T: drm::file::DriverFile>(file: &drm::File<T>, handle: u32) -> Result<Option<(u64, u64)>> {
+/// of `file` holds, and whether it is a fence of [`drm::fence`] (made by a
+/// Rust driver): for a driver to tell its own jobs from others'. `None` if
+/// the sync object holds no fence.
+pub fn fence_of<T: drm::file::DriverFile>(file: &drm::File<T>, handle: u32) -> Result<Option<(u64, u64, bool)>> {
     let mut fence = core::ptr::null_mut();
     // SAFETY: `file` wraps a valid `struct drm_file`; `fence` is a valid out pointer.
     let found = unsafe { bindings::drm_syncobj_find_fence(file.as_raw().cast(), handle, 0, 0, &mut fence) };
@@ -120,7 +121,7 @@ pub fn fence_of<T: drm::file::DriverFile>(file: &drm::File<T>, handle: u32) -> R
     // SAFETY: on success `fence` is a valid fence of which we hold a
     // reference, dropped once the two fields, which never change, are read.
     let id = unsafe {
-        let id = ((*fence).context, (*fence).seqno);
+        let id = ((*fence).context, (*fence).seqno, drm::fence::made_here(fence));
         bindings::dma_fence_put(fence);
         id
     };

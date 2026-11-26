@@ -10,6 +10,7 @@
 //! global GTT, which unprivileged batches cannot address.
 
 use kernel::{
+    alloc::kvec::InsertError,
     device::{
         Bound,
         Device, //
@@ -162,6 +163,15 @@ pub(crate) struct ContextImage {
     fresh: bool,
     /// How many of the context's batches had to be stopped by a reset.
     hung: u32,
+    /// Names the sequence of the fences of this context's jobs here. (One
+    /// per context and engine, because that is the unit whose jobs are
+    /// done in the order they came in.)
+    timeline: u64,
+}
+
+/// The job a fence of this driver stands for: its number and its engine.
+pub(crate) fn job_of(fence_number: u64) -> (u64, usize) {
+    (fence_number >> 2, (fence_number & 3) as usize)
 }
 
 impl ContextImage {
@@ -176,7 +186,7 @@ impl ContextImage {
             }
         };
         // (From here on, dropping the image gives the pages back.)
-        let image = Self { which, memory, fresh: true, hung: 0 };
+        let image = Self { which, memory, fresh: true, hung: 0, timeline: Fence::new_context() };
         let base = layout.base as u32;
         let load_registers = |count: u32| 0x22 << 23 | (2 * count - 1) | 1 << 12 | 1 << 19;
         image.reg(1, load_registers(13))?;
@@ -240,8 +250,11 @@ pub(crate) struct Job {
     pub(crate) number: u64,
     /// Per engine, the number of the last job there that has to be done
     /// before this one starts: jobs that wrote what this one reads, or
-    /// that use what this one writes.
+    /// that use what this one writes. (On its own engine this only decides
+    /// which waiting jobs it may be put ahead of: see `Engine::submit`.)
     pub(crate) after: [u64; 3],
+    /// The priority of the job's context: higher goes first.
+    pub(crate) priority: i32,
     /// Set once the fence has been signalled (by the interrupt handler,
     /// ahead of the rest of the job's completion).
     pub(crate) signalled: bool,
@@ -284,10 +297,6 @@ struct Lane {
     /// last flushed by register: only then can it hold translations to
     /// buffers that were given up since (see `Engine::flush_used`).
     used: bool,
-    /// Names the sequence of this engine's fences.
-    fences: u64,
-    /// Number of the last job of this engine that is done.
-    done: u64,
 }
 
 /// What the interrupt handler needs to tell those who wait for a job that
@@ -434,9 +443,6 @@ impl<'bound> Engine<'bound> {
             untold: false,
             used: true,
             started: Instant::now(),
-            fences: Fence::new_context(),
-            // Every job numbered so far is done (or will never run).
-            done: NUMBER.load(Relaxed) as u64,
         };
         let rings = [ring(0)?, ring(1)?, ring(2)?];
         let signals = Signals::new([rings[0].hwsp.clone(), rings[1].hwsp.clone(), rings[2].hwsp.clone()])?;
@@ -765,10 +771,12 @@ impl<'bound> Engine<'bound> {
         Ok(())
     }
 
-    /// A number and a fence for the next job of an engine.
-    pub(crate) fn new_fence(&mut self, which: Which) -> Result<(Fence, u64)> {
+    /// A number and a fence for the next job of the context whose image
+    /// is `image`. The fence carries the number and the engine (see
+    /// [`job_of`]).
+    pub(crate) fn new_fence(&mut self, image: &ContextImage) -> Result<(Fence, u64)> {
         let number = (NUMBER.fetch_add(1, Relaxed) + 1) as u64;
-        Ok((Fence::new(self.lanes[which as usize].fences, number)?, number))
+        Ok((Fence::new(image.timeline, number << 2 | image.which as u64)?, number))
     }
 
     /// What the interrupt handler signals finished jobs with.
@@ -776,18 +784,42 @@ impl<'bound> Engine<'bound> {
         self.signals.clone()
     }
 
-    /// The sequences the fences of the three engines belong to.
-    pub(crate) fn fence_contexts(&self) -> [u64; 3] {
-        [self.lanes[0].fences, self.lanes[1].fences, self.lanes[2].fences]
-    }
-
     /// Accepts a job (after [`Engine::reserve`]). Its fence signals when it
     /// is done.
+    ///
+    /// It goes behind the jobs waiting for the engine, but ahead of those
+    /// at the end that are of lower priority, as far as it can go without
+    /// passing a job it may depend on: one of its own address space (whose
+    /// jobs stay in order), or one no older than the newest job it is to
+    /// follow on any engine. (That last rule is wider than strictly needed.
+    /// It is what rules out two jobs waiting for each other: everything the
+    /// new job follows, and everything those jobs follow in turn, is older
+    /// than every job it passes, and so never waits behind one of them.)
     pub(crate) fn submit(&mut self, which: Which, job: Job) {
-        if let Err(refused) = self.lanes[which as usize].queue.push_within_capacity(job) {
-            self.fail(which as usize, refused.0, ENOMEM);
+        let queue = &mut self.lanes[which as usize].queue;
+        let follows = job.after.iter().copied().max().unwrap_or(0);
+        let mut at = queue.len();
+        while at > 0 {
+            let ahead = &queue[at - 1];
+            if ahead.priority >= job.priority || Arc::ptr_eq(&ahead.vm, &job.vm) || ahead.number <= follows {
+                break;
+            }
+            at -= 1;
+        }
+        // (Room was made for it: see `reserve`.)
+        if let Err(refused) = queue.insert_within_capacity(at, job) {
+            match refused {
+                InsertError::OutOfCapacity(job) | InsertError::IndexOutOfBounds(job) => self.fail(job, ENOMEM),
+            }
         }
         self.pump();
+    }
+
+    /// True while an engine has a job numbered `number` or lower that is
+    /// not done.
+    fn outstanding(&self, lane: usize, number: u64) -> bool {
+        let lane = &self.lanes[lane];
+        lane.flying.iter().any(|flight| flight.job.number <= number) || lane.queue.iter().any(|job| job.number <= number)
     }
 
     /// Moves the work along: completes jobs the GPU is done with (or has
@@ -848,7 +880,7 @@ impl<'bound> Engine<'bound> {
         }
         let Some(job) = self.lanes[lane].queue.first() else { return false };
         // Jobs on other engines that this one is to follow.
-        if (0..self.lanes.len()).any(|other| other != lane && self.lanes[other].done < job.after[other]) {
+        if (0..self.lanes.len()).any(|other| other != lane && self.outstanding(other, job.after[other])) {
             return false;
         }
         let flying = !self.lanes[lane].flying.is_empty();
@@ -871,7 +903,7 @@ impl<'bound> Engine<'bound> {
                 return false;
             }
             if let Ok(job) = self.lanes[lane].queue.remove(0) {
-                self.fail(lane, job, error);
+                self.fail(job, error);
             }
             return true;
         }
@@ -955,7 +987,7 @@ impl<'bound> Engine<'bound> {
                     let _ = self.map_context(which, None);
                 }
                 self.park(lane, None);
-                self.fail(lane, job, e);
+                self.fail(job, e);
                 self.settle();
             }
         }
@@ -988,9 +1020,8 @@ impl<'bound> Engine<'bound> {
 
     /// Ends a job that will not run (any more) with `error`. It is the
     /// oldest of its engine.
-    fn fail(&mut self, lane: usize, job: Job, error: Error) {
+    fn fail(&mut self, job: Job, error: Error) {
         job.vm.lock().job_done();
-        self.lanes[lane].done = job.number;
         if !job.signalled {
             job.fence.signal(Some(error));
         }
@@ -1038,7 +1069,6 @@ impl<'bound> Engine<'bound> {
             // (Then its buffers wait for a moment when everything is idle.)
             job.vm.lock().reaped();
         }
-        self.lanes[lane].done = job.number;
         // (A job the interrupt handler has signalled got to its end, whatever
         // became of the engine afterwards.)
         if !job.signalled {
@@ -1183,7 +1213,7 @@ impl<'bound> Engine<'bound> {
         for lane in 0..self.lanes.len() {
             self.recall(lane);
             while let Ok(job) = self.lanes[lane].queue.remove(0) {
-                self.fail(lane, job, error);
+                self.fail(job, error);
             }
         }
         while let Some(vm) = self.reap.pop() {

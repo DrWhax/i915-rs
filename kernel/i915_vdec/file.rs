@@ -82,11 +82,14 @@ struct Context {
     /// Engine classes by index, if the client set a map.
     engines: Option<KVec<Which>>,
     images: [Option<Arc<Mutex<ContextImage>>>; 3],
+    /// Jobs of a context with a higher priority go ahead of others' that
+    /// are waiting for an engine (-1023 to 1023; 0 unless set).
+    priority: i32,
 }
 
 impl Context {
     fn new() -> Self {
-        Self { engines: None, images: [None, None, None] }
+        Self { engines: None, images: [None, None, None], priority: 0 }
     }
 }
 
@@ -205,6 +208,9 @@ impl File {
             | uapi::I915_PARAM_HAS_EXEC_CONSTANTS => 1,
             // Full 48-bit per-client address spaces.
             uapi::I915_PARAM_HAS_ALIASING_PPGTT => 2,
+            // A scheduler that honours context priorities (and does not
+            // interrupt a running job for a more urgent one).
+            uapi::I915_PARAM_HAS_SCHEDULER => (uapi::I915_SCHEDULER_CAP_ENABLED | uapi::I915_SCHEDULER_CAP_PRIORITY) as i32,
             uapi::I915_PARAM_SLICE_MASK => 1,
             uapi::I915_PARAM_SUBSLICE_MASK => reg.topology.0.into(),
             uapi::I915_PARAM_SUBSLICE_TOTAL => reg.topology.0.count_ones() as i32,
@@ -224,7 +230,6 @@ impl File {
             | uapi::I915_PARAM_HAS_EXEC_SUBMIT_FENCE
             | uapi::I915_PARAM_HAS_EXEC_TIMELINE_FENCES
             | uapi::I915_PARAM_HAS_USERPTR_PROBE
-            | uapi::I915_PARAM_HAS_SCHEDULER
             | uapi::I915_PARAM_NUM_FENCES_AVAIL
             | uapi::I915_PARAM_HAS_OVERLAY
             | uapi::I915_PARAM_HAS_PAGEFLIPPING
@@ -334,9 +339,21 @@ impl File {
                 context.engines = Some(engines);
                 Ok(())
             }
+            uapi::I915_CONTEXT_PARAM_PRIORITY => {
+                let priority = value as i64;
+                if size != 0 || !(-1023..=1023).contains(&priority) {
+                    return Err(EINVAL);
+                }
+                // Going ahead of everyone else is for the privileged (a
+                // compositor, say), as it is with i915.
+                if priority > 0 && !kernel::capability::sys_nice() {
+                    return Err(EPERM);
+                }
+                context.priority = priority as i32;
+                Ok(())
+            }
             uapi::I915_CONTEXT_PARAM_RECOVERABLE
             | uapi::I915_CONTEXT_PARAM_PERSISTENCE
-            | uapi::I915_CONTEXT_PARAM_PRIORITY
             | uapi::I915_CONTEXT_PARAM_BANNABLE
             | uapi::I915_CONTEXT_PARAM_NO_ERROR_CAPTURE
             | uapi::I915_CONTEXT_PARAM_RINGSIZE
@@ -443,17 +460,15 @@ impl File {
         req: &mut uapi::drm_i915_gem_context_param,
         file: &DrmFile,
     ) -> Result<u32> {
-        if file.inner().state.lock().contexts.get(&req.ctx_id).is_none() {
-            return Err(ENOENT);
-        }
+        let priority = file.inner().state.lock().contexts.get(&req.ctx_id).ok_or(ENOENT)?.priority;
         req.size = 0;
         req.value = match req.param as u32 {
             uapi::I915_CONTEXT_PARAM_GTT_SIZE => VA_SIZE,
             // The one address space every context of the client shares.
             uapi::I915_CONTEXT_PARAM_VM => 1,
             uapi::I915_CONTEXT_PARAM_RECOVERABLE | uapi::I915_CONTEXT_PARAM_BANNABLE => 1,
-            uapi::I915_CONTEXT_PARAM_PRIORITY
-            | uapi::I915_CONTEXT_PARAM_PERSISTENCE
+            uapi::I915_CONTEXT_PARAM_PRIORITY => priority as i64 as u64,
+            uapi::I915_CONTEXT_PARAM_PERSISTENCE
             | uapi::I915_CONTEXT_PARAM_NO_ERROR_CAPTURE
             | uapi::I915_CONTEXT_PARAM_NO_ZEROMAP => 0,
             // Powering down parts of the render engine: not offered.
@@ -542,7 +557,7 @@ impl File {
             }
         }
         let context_id = req.rsvd1 as u32;
-        let (image, vm, which) = {
+        let (image, vm, which, priority) = {
             let mut state = this.state.lock();
             let state = &mut *state;
             let context = state.contexts.get_mut(&context_id).ok_or(ENOENT)?;
@@ -571,24 +586,27 @@ impl File {
                     slot.insert(image).clone()
                 }
             };
-            (image, vm, which)
+            (image, vm, which, context.priority)
         };
         let lane = which as usize;
 
         // A sync object to wait for holds the fence of an earlier job. If
         // that is a job of this device, the new job is made to follow it
-        // (jobs of one engine run in order anyway); a job of another device
-        // is waited for here.
+        // (on its own engine, by not being put ahead of it); a job of
+        // another device is waited for here.
         let mut after = [0u64; 3];
         for &(handle, what) in fences.iter() {
             if what & uapi::I915_EXEC_FENCE_WAIT == 0 {
                 continue;
             }
-            let Some((context, number)) = syncobj::fence_of(file, handle)? else { continue };
-            match reg.fence_contexts.iter().position(|&ours| ours == context) {
-                Some(other) if other != lane => after[other] = after[other].max(number),
-                Some(_) => {}
-                None => syncobj::wait(file, handle, msecs_to_jiffies(10_000))?,
+            let Some((_, fence_number, ours)) = syncobj::fence_of(file, handle)? else { continue };
+            if ours {
+                let (number, other) = crate::engine::job_of(fence_number);
+                if other < after.len() {
+                    after[other] = after[other].max(number);
+                }
+            } else {
+                syncobj::wait(file, handle, msecs_to_jiffies(10_000))?;
             }
         }
 
@@ -645,7 +663,7 @@ impl File {
 
         let mut engine = reg.engine.lock();
         engine.reserve(which)?;
-        let (fence, number) = engine.new_fence(which)?;
+        let (fence, number) = engine.new_fence(&image.lock())?;
         // Whoever waits for one of the buffers, or for a sync object the
         // client named, from now on waits for this job.
         let announced = (|| -> Result {
@@ -668,7 +686,7 @@ impl File {
             bo.schedule(lane, number, *write, &mut after);
         }
         vm.lock().job_submitted();
-        engine.submit(which, Job { image, vm, batch: batch_address, objects: kept, fence, error: announced.err(), number, after, signalled: false });
+        engine.submit(which, Job { image, vm, batch: batch_address, objects: kept, fence, error: announced.err(), number, after, priority, signalled: false });
         announced.map(|()| 0)
     }
 

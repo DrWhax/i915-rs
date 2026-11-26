@@ -27,6 +27,10 @@ cp "$here/tree/rust/kernel/drm/huge.rs" "$tree/rust/kernel/drm/"
 grep -q "pub mod huge" "$tree/rust/kernel/drm/mod.rs" ||
   sed -i 's|^pub mod ioctl;|pub mod huge;\n&|' "$tree/rust/kernel/drm/mod.rs"
 cp "$here/tree/rust/kernel/meminfo.rs" "$tree/rust/kernel/"
+cp "$here/tree/rust/kernel/capability.rs" "$tree/rust/kernel/"
+grep -q "pub mod capability" "$tree/rust/kernel/lib.rs" ||
+  sed -i 's|^pub mod clk;|pub mod capability;\n&|' "$tree/rust/kernel/lib.rs"
+grep -q "pub mod capability" "$tree/rust/kernel/lib.rs" || { echo "could not add capability to the kernel crate" >&2; exit 1; }
 grep -q "pub mod meminfo" "$tree/rust/kernel/lib.rs" ||
   sed -i 's|^pub mod miscdevice;|pub mod meminfo;\n&|' "$tree/rust/kernel/lib.rs"
 grep -q "pub mod meminfo" "$tree/rust/kernel/lib.rs" || { echo "could not add meminfo to the kernel crate" >&2; exit 1; }

@@ -67,7 +67,7 @@ impl BoData {
     /// follows everyone. (Jobs of one engine run in order anyway.) Called
     /// with the engines' lock held, which orders the calls.
     pub(crate) fn schedule(&self, lane: usize, number: u64, write: bool, after: &mut [u64; 3]) {
-        for other in (0..3).filter(|&other| other != lane) {
+        for other in 0..3 {
             after[other] = after[other].max(self.written[other].load(Relaxed) as u64);
             if write {
                 after[other] = after[other].max(self.read[other].load(Relaxed) as u64);

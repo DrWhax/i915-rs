@@ -44,8 +44,6 @@ pub(crate) struct RegData<'drm> {
     pub(crate) engine: Arc<Mutex<Engine<'drm>>>,
     /// The GPU's subslices and the execution units in each, as bit masks.
     pub(crate) topology: (u8, u16),
-    /// The sequences the fences of the three engines belong to.
-    pub(crate) fence_contexts: [u64; 3],
 }
 
 /// Called (in a thread of its own) when the GPU interrupts.
@@ -126,8 +124,7 @@ impl pci::Driver for VdecPciDriver {
         let _ = drm::huge::use_huge_pages(&drm, c"within_size");
         let for_ioctls = engine.clone();
         let topology = engine.lock().topology();
-        let fence_contexts = engine.lock().fence_contexts();
-        let reg_data = pin_init!(RegData { pdev, engine: for_ioctls, topology, fence_contexts });
+        let reg_data = pin_init!(RegData { pdev, engine: for_ioctls, topology });
         // SAFETY: the registration is stored in the driver's device data,
         // which the driver core drops when the device is unbound; it is
         // never leaked, so the registration data cannot outlive `'bound`.

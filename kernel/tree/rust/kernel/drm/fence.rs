@@ -30,6 +30,16 @@ static OPS: bindings::dma_fence_ops = bindings::dma_fence_ops {
     ..unsafe { core::mem::zeroed() }
 };
 
+/// True if `fence` was made by [`Fence::new`].
+///
+/// # Safety
+///
+/// `fence` must point to a live `struct dma_fence`.
+pub(crate) unsafe fn made_here(fence: *mut bindings::dma_fence) -> bool {
+    // SAFETY: the caller's promise; a fence's operations never change.
+    core::ptr::eq(unsafe { (*fence).ops }, &OPS)
+}
+
 /// A reference to a fence made by [`Fence::new`].
 ///
 /// # Invariants
