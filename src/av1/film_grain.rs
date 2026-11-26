@@ -210,6 +210,13 @@ fn add_grain(g: &FilmGrain, bit_depth: u32, p: Plane, value_at: impl Fn(usize, u
 /// Applies film grain to a 4:2:0 frame given as three planes of sample
 /// values. Luma is `width` x `height`; chroma planes are half that, rounded up.
 pub fn apply(g: &FilmGrain, bit_depth: u8, width: usize, height: usize, y: &mut [u16], u: &mut [u16], v: &mut [u16]) {
+    // Nothing to do for arguments that do not describe a picture (callers
+    // check, but this function must not be what panics if one does not).
+    let chroma = width.div_ceil(2).saturating_mul(height.div_ceil(2));
+    let fits = width.checked_mul(height).is_some_and(|luma| luma > 0 && y.len() >= luma) && u.len() >= chroma && v.len() >= chroma;
+    if !(8..=12).contains(&bit_depth) || !fits {
+        return;
+    }
     let bd = bit_depth as u32;
     let full = (1i32 << bd) - 1;
     let (lo, hi_luma, hi_chroma) =

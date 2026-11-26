@@ -9,6 +9,7 @@
 #![allow(non_upper_case_globals)]
 
 use crate::ffi;
+use crate::mem::{read, Shared};
 use i915_vdec::av1::frame::FilmGrain;
 use i915_vdec::av1dec::{Av1Decoder, Decoded, StatelessTile};
 use i915_vdec::drm::{Bo, Context, Device};
@@ -60,58 +61,13 @@ fn log(what: &str, detail: &dyn std::fmt::Display) {
     }
 }
 
-/// Bytes an application fills in through a pointer we hand out
-/// (`vaMapBuffer`). Owned as a raw allocation, because no Rust reference may
-/// exist to memory that foreign code writes at times of its choosing; it is
-/// only ever read by copying it out.
-pub struct Shared {
-    ptr: *mut u8,
-    len: usize,
-}
-
-impl Shared {
-    fn new(len: usize) -> Self {
-        let ptr = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Self { ptr, len }
-    }
-
-    pub fn as_ptr(&self) -> *mut u8 {
-        self.ptr
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// The current contents.
-    pub fn snapshot(&self) -> Vec<u8> {
-        let mut out = vec![0u8; self.len];
-        // SAFETY: `ptr` is our own live allocation of `len` bytes and `out`
-        // is a fresh one of the same length; any byte value is valid.
-        unsafe { std::ptr::copy_nonoverlapping(self.ptr, out.as_mut_ptr(), self.len) };
-        out
-    }
-
-    /// Overwrites the start of the contents with `data` (cut to fit).
-    pub fn fill(&self, data: &[u8]) {
-        let n = data.len().min(self.len);
-        // SAFETY: both ranges are live, at least `n` bytes long and distinct allocations.
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr, n) };
-    }
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        // SAFETY: `ptr` and `len` are exactly what `Box::into_raw` gave in `new`.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr, self.len)) });
-    }
-}
-
 pub struct Buffer {
     pub kind: ffi::VABufferType,
     pub element_size: usize,
     pub elements: usize,
     pub memory: Shared,
+    /// Whether the application holds a pointer to the memory (`vaMapBuffer`).
+    pub mapped: bool,
 }
 
 struct Target {
@@ -204,21 +160,12 @@ pub struct Driver {
     contexts: HashMap<u32, Picture>,
     surfaces: HashMap<u32, Target>,
     buffers: HashMap<u32, Buffer>,
+    /// Memory of buffers that were destroyed while mapped (see `bury`).
+    graveyard: Vec<Shared>,
     images: HashMap<u32, Image>,
     /// The surface a lone top field was last decoded into, awaiting its
     /// bottom field, with the top field's order count.
     open_top_field: Option<(u32, i32)>,
-}
-
-/// Reads a C struct out of bytes an application supplied.
-pub fn read<T: Copy>(bytes: &[u8]) -> Outcome<T> {
-    if bytes.len() < std::mem::size_of::<T>() {
-        return Err(ffi::VA_STATUS_ERROR_INVALID_BUFFER);
-    }
-    // SAFETY: enough bytes are there (checked), unaligned reads are allowed
-    // for, and `T` is only ever one of the generated VA parameter structs:
-    // integers, arrays and bit fields, for which any bytes are a valid value.
-    Ok(unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<T>()) })
 }
 
 impl Driver {
@@ -235,6 +182,7 @@ impl Driver {
             contexts: HashMap::new(),
             surfaces: HashMap::new(),
             buffers: HashMap::new(),
+            graveyard: Vec::new(),
             images: HashMap::new(),
             open_top_field: None,
         })
@@ -330,7 +278,7 @@ impl Driver {
             memory.fill(initial);
         }
         let id = self.id();
-        self.buffers.insert(id, Buffer { kind, element_size, elements, memory });
+        self.buffers.insert(id, Buffer { kind, element_size, elements, memory, mapped: false });
         Ok(id)
     }
 
@@ -352,7 +300,30 @@ impl Driver {
         if self.images.values().any(|image| image.buffer == id) {
             return Err(ffi::VA_STATUS_ERROR_INVALID_BUFFER); // goes with its image
         }
-        self.buffers.remove(&id).map(|_| ()).ok_or(ffi::VA_STATUS_ERROR_INVALID_BUFFER)
+        let buffer = self.buffers.remove(&id).ok_or(ffi::VA_STATUS_ERROR_INVALID_BUFFER)?;
+        self.bury(buffer);
+        Ok(())
+    }
+
+    /// Disposes of a buffer. If the application still holds a pointer to its
+    /// memory (it destroyed the buffer while it was mapped), the memory is
+    /// kept until the driver goes, so that the pointer never dangles.
+    fn bury(&mut self, buffer: Buffer) {
+        if buffer.mapped {
+            self.graveyard.push(buffer.memory);
+        }
+    }
+
+    /// Hands out the pointer to a buffer's memory.
+    pub fn map_buffer(&mut self, id: u32) -> Outcome<*mut u8> {
+        let buffer = self.buffers.get_mut(&id).ok_or(ffi::VA_STATUS_ERROR_INVALID_BUFFER)?;
+        buffer.mapped = true;
+        Ok(buffer.memory.as_ptr())
+    }
+
+    pub fn unmap_buffer(&mut self, id: u32) -> Outcome<()> {
+        self.buffers.get_mut(&id).ok_or(ffi::VA_STATUS_ERROR_INVALID_BUFFER)?.mapped = false;
+        Ok(())
     }
 
     pub fn begin_picture(&mut self, context: u32, target: u32) -> Outcome<()> {
@@ -816,7 +787,9 @@ impl Driver {
 
     pub fn destroy_image(&mut self, id: u32) -> Outcome<()> {
         let image = self.images.remove(&id).ok_or(ffi::VA_STATUS_ERROR_INVALID_IMAGE)?;
-        self.buffers.remove(&image.buffer);
+        if let Some(buffer) = self.buffers.remove(&image.buffer) {
+            self.bury(buffer);
+        }
         Ok(())
     }
 

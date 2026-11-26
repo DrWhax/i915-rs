@@ -191,10 +191,14 @@ impl Decoder {
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<Frame>> {
         // Only the new bytes can hold a start code we have not seen.
         let from = self.buffer.len().saturating_sub(2);
-        self.buffer.extend_from_slice(data);
-        if self.buffer.len() > 2 * MAX_PICTURE_BYTES || self.backlog.len() - self.backlog_at > 4 * MAX_PICTURE_BYTES {
+        // (Checked before the bytes are taken in, so that one oversized
+        // call cannot make the buffer grow without bound either.)
+        if self.buffer.len().saturating_add(data.len()) > 2 * MAX_PICTURE_BYTES
+            || self.backlog.len() - self.backlog_at > 4 * MAX_PICTURE_BYTES
+        {
             return Err(Error::Invalid("NAL unit too large, or input fed without collecting the output"));
         }
+        self.buffer.extend_from_slice(data);
         // Everything before the last start code is complete NAL units.
         if let Some(found) = self.buffer[from..].windows(3).rposition(|w| w == [0, 0, 1]) {
             let rest = self.buffer.split_off(from + found);

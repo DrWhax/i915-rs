@@ -56,12 +56,12 @@ impl Nv12Layout {
                 let run = (16 - x % 16).min(x1 - x);
                 let tile = (y / TILE_H) * (self.pitch / TILE_W) + x / TILE_W;
                 let (tx, ty) = (x % TILE_W, y % TILE_H);
-                let at = (tile * 4096 + (tx / 16) * 512 + ty * 16 + tx % 16) as usize;
+                let at = tile as usize * 4096 + ((tx / 16) * 512 + ty * 16 + tx % 16) as usize;
                 out.extend_from_slice(&surface[at..at + run as usize]);
                 x += run;
             }
         };
-        let mut out = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 3 / 2 + 64) as usize);
+        let mut out = Vec::with_capacity((x1 - x0) as usize * (y1 - y0) as usize * 3 / 2 + 64);
         for y in y0..y1 {
             row(&mut out, y, x0, x1);
         }

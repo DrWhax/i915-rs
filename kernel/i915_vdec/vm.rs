@@ -75,17 +75,26 @@ struct Table {
 impl Table {
     /// A table whose every entry is `fill`.
     fn new(dev: &Device<Bound>, fill: u64, leaf: bool) -> Result<Self> {
-        let entries = Coherent::<u64>::zeroed_slice(dev, ENTRIES, GFP_KERNEL_ACCOUNT)?;
+        // (Two pages: the table and the list of its children.)
+        crate::gem::take(2)?;
+        let entries = match Coherent::<u64>::zeroed_slice(dev, ENTRIES, GFP_KERNEL_ACCOUNT) {
+            Ok(entries) => entries,
+            Err(e) => {
+                crate::gem::give(2);
+                return Err(e.into());
+            }
+        };
+        // (From here on, dropping the table gives the pages back.)
+        let mut table = Self { entries, children: KVec::new() };
         for i in 0..ENTRIES {
-            io_write!(entries, [try: i], fill);
+            io_write!(table.entries, [try: i], fill);
         }
-        let mut children = KVec::new();
         if !leaf {
             for _ in 0..ENTRIES {
-                children.push(None, GFP_KERNEL_ACCOUNT)?;
+                table.children.push(None, GFP_KERNEL_ACCOUNT)?;
             }
         }
-        Ok(Self { entries, children })
+        Ok(table)
     }
 
     fn address(&self) -> u64 {
@@ -102,6 +111,12 @@ struct Binding {
     bo: ARef<Bo>,
     /// First address and number of pages, when bound.
     at: Option<(u64, u64)>,
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        crate::gem::give(2);
+    }
 }
 
 pub(crate) struct Vm {
@@ -184,10 +199,18 @@ impl Vm {
     /// Points `pages` pages from `address` on at the scratch page again.
     fn clear(&mut self, address: u64, pages: u64) {
         let scratch = self.empty(1);
-        for page in 0..pages {
-            let at = address + page * PAGE as u64;
-            if let Ok(Some(table)) = self.leaf(None, at) {
-                let _ = table.set((at >> 12) as usize % ENTRIES, scratch);
+        let end = address + pages * PAGE as u64;
+        let mut at = address;
+        while at < end {
+            // One lookup per table: its entries cover 2 MiB.
+            let mut index = (at >> 12) as usize % ENTRIES;
+            let table = self.leaf(None, at).ok().flatten();
+            while at < end && index < ENTRIES {
+                if let Some(table) = table {
+                    let _ = table.set(index, scratch);
+                }
+                at += PAGE as u64;
+                index += 1;
             }
         }
     }
@@ -225,15 +248,23 @@ impl Vm {
         }
         let mapped = (|| -> Result {
             let mut at = address;
+            // Getting at the buffer's pages pins them, for as long as the
+            // buffer lives.
+            bo.pin(size / PAGE)?;
             for entry in bo.sg_table(dev)?.iter() {
                 let mut bus = entry.dma_address();
                 let mut left = entry.dma_len();
                 while left >= PAGE as u64 && at < end {
+                    // One lookup per table: its entries cover 2 MiB.
                     let table = self.leaf(Some(dev), at)?.ok_or(ENOMEM)?;
-                    table.set((at >> 12) as usize % ENTRIES, bus | PTE_PRESENT_RW | PTE_CACHED)?;
-                    bus += PAGE as u64;
-                    left -= PAGE as u64;
-                    at += PAGE as u64;
+                    let mut index = (at >> 12) as usize % ENTRIES;
+                    while left >= PAGE as u64 && at < end && index < ENTRIES {
+                        table.set(index, bus | PTE_PRESENT_RW | PTE_CACHED)?;
+                        bus += PAGE as u64;
+                        left -= PAGE as u64;
+                        at += PAGE as u64;
+                        index += 1;
+                    }
                 }
             }
             // The buffer must cover its whole range.

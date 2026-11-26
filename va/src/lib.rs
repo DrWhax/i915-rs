@@ -7,12 +7,14 @@
 //! NV12 images (`vaGetImage` / `vaDeriveImage`); there is no zero-copy export.
 
 #![allow(non_upper_case_globals)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 #[allow(non_upper_case_globals, non_camel_case_types, non_snake_case, dead_code, clippy::all)]
 mod ffi;
 
 mod av1;
 mod driver;
+mod mem;
 
 use driver::{entrypoint_of, Driver, Outcome, Pipeline, MAX_SIZE, PROCESSING, PROFILES};
 use ffi::*;
@@ -84,7 +86,9 @@ unsafe extern "C" fn terminate(ctx: VADriverContextP) -> VAStatus {
         if let Some(c) = ctx.as_mut() {
             let state = std::mem::replace(&mut c.pDriverData, std::ptr::null_mut()).cast::<State>();
             if !state.is_null() {
-                drop(Box::from_raw(state));
+                let state = Box::from_raw(state);
+                // A panic while tearing down must not cross into C.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(state)));
             }
         }
     }
@@ -284,8 +288,9 @@ unsafe extern "C" fn create_surfaces2(
         let mut rgb = format & VA_RT_FORMAT_RGB32 != 0;
         for a in take(attributes.cast_const(), attribute_count as usize) {
             let settable = a.flags & VA_SURFACE_ATTRIB_SETTABLE != 0;
-            // The integer view of the value is valid for any bits.
-            let value = a.value.value.i as u32;
+            // Only a value that says it is an integer is read as one.
+            let integer = a.value.type_ == VAGenericValueType_VAGenericValueTypeInteger;
+            let value = if integer { a.value.value.i as u32 } else { u32::MAX };
             let acceptable = match a.type_ {
                 VASurfaceAttribType_VASurfaceAttribPixelFormat if settable && RGB_FORMATS.contains(&value) => {
                     rgb = true;
@@ -367,8 +372,8 @@ unsafe extern "C" fn buffer_set_num_elements(ctx: VADriverContextP, buffer: VABu
 
 unsafe extern "C" fn map_buffer(ctx: VADriverContextP, buffer: VABufferID, out: *mut *mut c_void) -> VAStatus {
     // SAFETY: `out` is an out pointer. The memory handed out stays allocated
-    // until the buffer is destroyed, which is the application's to sequence.
-    unsafe { with(ctx, |driver| put(out, driver.buffer(buffer)?.memory.as_ptr().cast::<c_void>())) }
+    // for as long as the application may use the pointer (see `Driver::bury`).
+    unsafe { with(ctx, |driver| put(out, driver.map_buffer(buffer)?.cast::<c_void>())) }
 }
 
 unsafe extern "C" fn map_buffer2(ctx: VADriverContextP, buffer: VABufferID, out: *mut *mut c_void, _flags: u32) -> VAStatus {
@@ -378,7 +383,7 @@ unsafe extern "C" fn map_buffer2(ctx: VADriverContextP, buffer: VABufferID, out:
 
 unsafe extern "C" fn unmap_buffer(ctx: VADriverContextP, buffer: VABufferID) -> VAStatus {
     // SAFETY: `ctx` is libva's context.
-    unsafe { with(ctx, |driver| driver.buffer(buffer).map(|_| ())) }
+    unsafe { with(ctx, |driver| driver.unmap_buffer(buffer)) }
 }
 
 unsafe extern "C" fn destroy_buffer(ctx: VADriverContextP, buffer: VABufferID) -> VAStatus {
@@ -426,14 +431,17 @@ unsafe extern "C" fn render_picture(
                     driver.render_picture(context, &[id])?;
                     continue;
                 }
-                let parameters: VAProcPipelineParameterBuffer = driver::read(&driver.buffer(id)?.memory.snapshot())?;
-                let region = match parameters.surface_region.as_ref() {
+                let parameters: VAProcPipelineParameterBuffer = mem::read(&driver.buffer(id)?.memory.snapshot())?;
+                // The rectangles are behind pointers the application put
+                // into the buffer; nothing says they are aligned.
+                let rectangle = |p: *const VARectangle| (!p.is_null()).then(|| p.read_unaligned());
+                let region = match rectangle(parameters.surface_region) {
                     Some(r) if r.x != 0 || r.y != 0 => return Err(VA_STATUS_ERROR_UNIMPLEMENTED),
                     Some(r) => Some((r.width as u32, r.height as u32)),
                     None => None,
                 };
                 // Only filling the whole output surface is offered.
-                if parameters.output_region.as_ref().is_some_and(|r| r.x != 0 || r.y != 0) {
+                if rectangle(parameters.output_region).is_some_and(|r| r.x != 0 || r.y != 0) {
                     return Err(VA_STATUS_ERROR_UNIMPLEMENTED);
                 }
                 driver.set_pipeline(context, Pipeline { source: parameters.surface, region })?;

@@ -17,6 +17,8 @@ use std::time::Duration;
 const PAGE: u64 = 4096;
 /// First GPU virtual address handed out (i915 backend). Address 0 is never used.
 const VA_START: u64 = 0x0010_0000;
+/// End of the GPU addresses buffers are placed at (the lower half of 48 bits).
+const VA_END: u64 = 1 << 47;
 
 /// Most idle buffer memory kept for reuse.
 const POOL_LIMIT: u64 = 512 << 20;
@@ -247,7 +249,14 @@ impl Device {
         if size == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero-sized buffer"));
         }
-        let size = size.div_ceil(PAGE) * PAGE;
+        // Sizes are rounded up to one of eight steps per power of two (at
+        // most an eighth more than asked for), so that a released buffer
+        // fits the next request of about its size: compressed pictures all
+        // differ a little, and exact sizes would never be reused.
+        let too_large = || io::Error::new(io::ErrorKind::InvalidInput, "buffer too large");
+        let size = size.checked_next_multiple_of(PAGE).ok_or_else(too_large)?;
+        let step = (size.checked_next_power_of_two().ok_or_else(too_large)? / 8).max(PAGE);
+        let size = size.checked_next_multiple_of(step).ok_or_else(too_large)?;
         let mut pool = self.0.pool.borrow_mut();
         if let Some(i) = pool.iter().position(|b| b.size == size) {
             let idle = pool.swap_remove(i);
@@ -260,7 +269,14 @@ impl Device {
                 let handle = sys::gem_create(file.as_fd(), size)?;
                 // Bump allocation with a guard page; an address stays with its buffer for life.
                 let gpu_addr = next_va.get();
-                next_va.set(gpu_addr + size + PAGE);
+                // Addresses are not handed out twice (pooled buffers keep
+                // theirs), so the space can run out, if only after years.
+                let next = gpu_addr.checked_add(size).and_then(|end| end.checked_add(PAGE)).filter(|&end| end <= VA_END);
+                let Some(next) = next else {
+                    let _ = sys::gem_close(file.as_fd(), handle);
+                    return Err(io::Error::new(io::ErrorKind::OutOfMemory, "GPU address space used up"));
+                };
+                next_va.set(next);
                 (gpu_addr, Storage::I915 { handle, mapping: RefCell::new(None) })
             }
             Backend::Native(gpu) => {

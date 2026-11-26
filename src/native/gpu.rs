@@ -192,6 +192,12 @@ impl Gpu {
                 format!("the GPU is in use by the kernel driver {name}; unbind it or hand the device to vfio-pci first"),
             ));
         }
+        if !through_vfio && !cfg!(feature = "direct") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the GPU is not held by vfio-pci; without an IOMMU nothing confines it (build with the `direct` feature to do it anyway)",
+            ));
+        }
         let (vfio, mmio, arena) = if through_vfio {
             let vfio = Vfio::open(sysfs)?;
             let (mmio, arena) = (vfio.mmio()?, vfio.arena(arena_bytes, IOVA_BASE)?);

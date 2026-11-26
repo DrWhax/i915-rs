@@ -120,44 +120,9 @@ pub const IOCTL_REQUESTS: [u32; 9] = [
     iowr::<GemMmapOffset>(DRM_COMMAND_BASE + 0x24),
 ];
 
-/// struct drm_version, with the pointers as the kernel sees them.
-#[repr(C)]
-struct DrmVersion {
-    major: i32,
-    minor: i32,
-    patchlevel: i32,
-    name_len: usize,
-    name: *mut u8,
-    date_len: usize,
-    date: *mut u8,
-    desc_len: usize,
-    desc: *mut u8,
-}
-
 /// A parameter only this project's kernel driver knows: has it verify the
 /// engines' registers (kernel/i915_vdec_drm.h).
 pub const PARAM_SELF_CHECK: i32 = 0x7664_0001;
-
-/// Name of the kernel driver behind a DRM device, for example `i915`.
-pub fn driver_name(fd: BorrowedFd) -> io::Result<String> {
-    let mut name = [0u8; 64];
-    let mut arg = DrmVersion {
-        major: 0,
-        minor: 0,
-        patchlevel: 0,
-        name_len: name.len(),
-        name: name.as_mut_ptr(),
-        date_len: 0,
-        date: std::ptr::null_mut(),
-        desc_len: 0,
-        desc: std::ptr::null_mut(),
-    };
-    // The kernel writes at most `name_len` bytes to `name`, which is a live
-    // buffer of that length; the other strings are not asked for.
-    ioctl(fd, iowr::<DrmVersion>(0x00), &mut arg)?;
-    let len = arg.name_len.min(name.len());
-    Ok(String::from_utf8_lossy(&name[..len]).into_owned())
-}
 
 /// struct drm_mode_create_dumb.
 #[repr(C)]

@@ -22,6 +22,11 @@ required-features = ["sandbox"]
 default = ["sandbox"]
 # seccomp + Landlock confinement for the `vdec` binary.
 sandbox = ["dep:landlock", "dep:seccompiler"]
+# Lets the native driver take a GPU that is not behind an IOMMU (through
+# /dev/mem-style mappings and pinned pages). Nothing then confines the GPU
+# to the driver's memory, and a driver that is killed leaves the GPU with
+# pointers to memory that is given back: for bring-up on a spare machine only.
+direct = []
 # Lets tests place buffers at fixed GPU addresses to replay captured iHD batches.
 replay = []
 

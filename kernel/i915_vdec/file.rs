@@ -285,6 +285,9 @@ impl File {
             }
             next = following;
         }
+        if next != 0 {
+            return Err(E2BIG); // a chain longer than any honest one (or a loop)
+        }
         if req.flags != 0 {
             return Err(EINVAL);
         }
@@ -386,6 +389,9 @@ impl File {
             let value: u64 = reader.read()?;
             params.push((param, value, size), GFP_KERNEL)?;
             next = following;
+        }
+        if next != 0 {
+            return Err(E2BIG);
         }
         // Engine maps are user memory too.
         let this = file.inner();
@@ -503,7 +509,7 @@ impl File {
 
         // The buffers of the batch: handle and the address the client wants
         // each at. Relocations are not offered: every buffer must be pinned.
-        let mut objects = KVec::with_capacity(count, GFP_KERNEL)?;
+        let mut wanted = KVec::with_capacity(count, GFP_KERNEL)?;
         let mut reader = user(req.buffers_ptr, count * 56).reader();
         for _ in 0..count {
             let first: u64 = reader.read()?;
@@ -516,17 +522,11 @@ impl File {
                 return Err(unknown(reg, "buffer without a fixed address, flags", object_flags));
             }
             // Addresses come sign-extended from bit 47.
-            let bo = Bo::lookup_handle(file, handle)?;
             let write = object_flags & uapi::EXEC_OBJECT_WRITE as u64 != 0;
-            objects.push((bo, offset & (VA_SIZE - 1), write), GFP_KERNEL)?;
+            wanted.push((handle, offset & (VA_SIZE - 1), write), GFP_KERNEL)?;
         }
         let batch = if flags & uapi::I915_EXEC_BATCH_FIRST as u64 != 0 { 0 } else { count - 1 };
         let (start, length) = (req.batch_start_offset as u64, req.batch_len as u64);
-        let batch_size = objects[batch].0.size() as u64;
-        if start % 8 != 0 || start >= batch_size || length > batch_size - start {
-            return Err(EINVAL);
-        }
-        let batch_address = objects[batch].1 + start;
 
         // Sync objects to wait for before, and to signal after.
         let mut fences = KVec::new();
@@ -609,14 +609,31 @@ impl File {
 
         // Place the buffers. A job of this client may be running: it sees
         // new buffers appear, which it has no reason to look at.
+        // The handles are looked up under the address space's lock, which
+        // closing a handle takes too: a buffer whose handle is closed
+        // meanwhile is then either not found here, or unbound by the close
+        // after it was bound here, but never left bound without a handle.
         let mut kept = KVec::with_capacity(count, GFP_KERNEL_ACCOUNT)?;
+        let mut objects = KVec::with_capacity(count, GFP_KERNEL)?;
+        let mut batch_at = None;
         {
             let mut vm = vm.lock();
-            for (bo, address, _) in objects.iter() {
-                vm.bind(reg.pdev.as_ref(), bo, *address, bo.size())?;
+            for (i, &(handle, address, write)) in wanted.iter().enumerate() {
+                let bo = Bo::lookup_handle(file, handle)?;
+                vm.bind(reg.pdev.as_ref(), &bo, address, bo.size())?;
+                if i == batch {
+                    batch_at = Some((address, bo.size() as u64));
+                }
                 kept.push(bo.clone(), GFP_KERNEL_ACCOUNT)?;
+                objects.push((bo, write), GFP_KERNEL)?;
             }
         }
+        let (batch_base, batch_size) = batch_at.ok_or(EINVAL)?;
+        if start % 8 != 0 || start >= batch_size || length > batch_size - start {
+            return Err(EINVAL);
+        }
+        // (Within the buffer, which `bind` found to lie inside the address space.)
+        let batch_address = batch_base + start;
 
         let mut engine = reg.engine.lock();
         engine.reserve()?;
@@ -624,7 +641,7 @@ impl File {
         // Whoever waits for one of the buffers, or for a sync object the
         // client named, from now on waits for this job.
         let announced = (|| -> Result {
-            for (bo, _, write) in objects.iter() {
+            for (bo, write) in objects.iter() {
                 fence::attach(&**bo, &fence, *write)?;
             }
             for &(handle, what) in fences.iter() {
@@ -808,7 +825,8 @@ impl File {
         }
         for i in 0..count {
             // struct drm_i915_query_item: id, length, flags, data pointer.
-            let item = req.items_ptr + (i * 24) as u64;
+            // (Wrapping: an address that wraps is just one that cannot be read.)
+            let item = req.items_ptr.wrapping_add((i * 24) as u64);
             let mut reader = user(item, 24).reader();
             let id: u64 = reader.read()?;
             let length: i32 = reader.read()?;
@@ -819,7 +837,7 @@ impl File {
                 Ok(n) => n,
                 Err(e) => e.to_errno(),
             };
-            user(item + 8, 4).writer().write(&length)?;
+            user(item.wrapping_add(8), 4).writer().write(&length)?;
         }
         Ok(0)
     }

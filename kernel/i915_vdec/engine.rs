@@ -151,7 +151,15 @@ pub(crate) struct ContextImage {
 impl ContextImage {
     pub(crate) fn new(dev: &Device<Bound>, which: Which) -> Result<Self> {
         let layout = &LAYOUTS[which as usize];
-        let memory = Coherent::<u32>::zeroed_slice(dev, layout.context_pages * PAGE / 4, GFP_KERNEL_ACCOUNT)?;
+        crate::gem::take(layout.context_pages)?;
+        let memory = match Coherent::<u32>::zeroed_slice(dev, layout.context_pages * PAGE / 4, GFP_KERNEL_ACCOUNT) {
+            Ok(memory) => memory,
+            Err(e) => {
+                crate::gem::give(layout.context_pages);
+                return Err(e.into());
+            }
+        };
+        // (From here on, dropping the image gives the pages back.)
         let image = Self { which, memory, fresh: true, hung: 0 };
         let base = layout.base as u32;
         let load_registers = |count: u32| 0x22 << 23 | (2 * count - 1) | 1 << 12 | 1 << 19;
@@ -188,6 +196,12 @@ impl ContextImage {
     fn reg(&self, index: usize, value: u32) -> Result {
         io_write!(self.memory, [try: CONTEXT_REGS + index], value);
         Ok(())
+    }
+}
+
+impl Drop for ContextImage {
+    fn drop(&mut self) {
+        crate::gem::give(LAYOUTS[self.which as usize].context_pages);
     }
 }
 
@@ -247,6 +261,17 @@ pub(crate) struct Engine<'bound> {
     /// Which subslices the GPU has, and which execution units in each.
     subslices: u8,
     units: u16,
+}
+
+/// Stops whatever the GPU is doing. For the start of a binding, before the
+/// device may access memory again: an earlier driver (or binding of this
+/// one) may have left it running with pointers to memory that is long gone.
+pub(crate) fn halt(bar: &Bar0<'_>) -> Result {
+    bar.try_write32(masked_enable(1), FORCEWAKE_GT)?;
+    read_poll_timeout(|| bar.try_read32(FORCEWAKE_ACK_GT), |ack| ack & 1 == 1, Delta::from_micros(10), HANDSHAKE)?;
+    bar.try_write32(GRDOM_FULL, GDRST)?;
+    read_poll_timeout(|| bar.try_read32(GDRST), |v| v & GRDOM_FULL == 0, Delta::from_micros(10), Delta::from_millis(500))?;
+    Ok(())
 }
 
 impl<'bound> Engine<'bound> {

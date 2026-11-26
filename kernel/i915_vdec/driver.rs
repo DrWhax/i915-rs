@@ -91,7 +91,6 @@ impl pci::Driver for VdecPciDriver {
         _info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         pdev.enable_device_mem()?;
-        pdev.set_master();
         // SAFETY: the setter must not race with DMA allocation or mapping for
         // this device. This binding has done none yet and nothing can reach
         // it before probe returns. Files left open from an earlier binding
@@ -99,6 +98,9 @@ impl pci::Driver for VdecPciDriver {
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::new::<39>())? };
 
         let bar = pdev.iomap_region_sized::<BAR_SIZE>(0, c"i915_vdec")?;
+        // Only a GPU that has been stopped gets to access memory.
+        crate::engine::halt(&bar)?;
+        pdev.set_master();
         let engine = Arc::pin_init(new_mutex!(Engine::new(pdev, bar)?), GFP_KERNEL)?;
 
         let drm = drm::UnregisteredDevice::<VdecDrmDriver>::new(pdev, Ok(()))?;
