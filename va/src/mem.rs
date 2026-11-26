@@ -36,6 +36,14 @@ impl Shared {
         out
     }
 
+    /// Overwrites the contents from `offset` on with `data` (cut to fit).
+    pub fn write_at(&self, offset: usize, data: &[u8]) {
+        let n = data.len().min(self.len.saturating_sub(offset));
+        // SAFETY: `offset + n` does not exceed `len`, the size of our live
+        // allocation; `data` is a distinct allocation of at least `n` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset.min(self.len)), n) };
+    }
+
     /// Overwrites the start of the contents with `data` (cut to fit).
     pub fn fill(&self, data: &[u8]) {
         let n = data.len().min(self.len);

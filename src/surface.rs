@@ -60,11 +60,32 @@ impl Nv12Layout {
     pub fn detile<E>(
         &self,
         surface_len: u64,
-        mut read: impl FnMut(usize, &mut [u8]) -> Result<(), E>,
+        read: impl FnMut(usize, &mut [u8]) -> Result<(), E>,
         crop: [u32; 4],
         sample_bytes: u32,
         work: &mut Detile,
         out: &mut Vec<u8>,
+    ) -> Result<bool, E> {
+        let [left, right, top, bottom] = crop;
+        let width = self.width.saturating_sub(left).saturating_sub(right) as usize;
+        let height = self.height.saturating_sub(top).saturating_sub(bottom) as usize;
+        out.reserve(width * height * 3 / 2 + 64);
+        self.detile_rows(surface_len, read, crop, sample_bytes, work, |row| {
+            out.extend_from_slice(row);
+            Ok(())
+        })
+    }
+
+    /// Like [`Nv12Layout::detile`], handing the picture out row by row
+    /// (the luma rows, then the chroma rows) instead of collecting it.
+    pub fn detile_rows<E>(
+        &self,
+        surface_len: u64,
+        mut read: impl FnMut(usize, &mut [u8]) -> Result<(), E>,
+        crop: [u32; 4],
+        sample_bytes: u32,
+        work: &mut Detile,
+        mut row: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<bool, E> {
         if surface_len < self.size() {
             return Ok(false);
@@ -77,7 +98,6 @@ impl Nv12Layout {
         if x0 >= x1 || y0 >= y1 || x1 > self.pitch {
             return Ok(false);
         }
-        out.reserve((x1 - x0) as usize * (y1 - y0) as usize * 3 / 2 + 64);
         let tiles_per_row = (self.pitch / TILE_W) as usize;
         let chroma_x1 = x1.next_multiple_of(2 * sample_bytes).min(self.width);
         // Luma, then chroma, which starts at row `aligned_height`.
@@ -103,7 +123,7 @@ impl Nv12Layout {
                 }
                 let (from, to) = (x0 as usize - t0 * TILE_W as usize, x1 as usize - t0 * TILE_W as usize);
                 for r in r0..r1 {
-                    out.extend_from_slice(&work.rows[r * width + from..r * width + to]);
+                    row(&work.rows[r * width + from..r * width + to])?;
                 }
             }
         }

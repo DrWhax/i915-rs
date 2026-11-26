@@ -16,6 +16,7 @@ use i915_vdec::drm::{Bo, Context, Device};
 use i915_vdec::h264::{Pps, ScalingLists, Sps, Structure};
 use i915_vdec::sfc::{self, Output, Scratch};
 use i915_vdec::stateless::{self, H264ListEntry, H264Reference, H264Slice, Surface};
+use i915_vdec::surface::Detile;
 use std::collections::HashMap;
 
 /// The one entry point each profile has: decoding, or processing.
@@ -169,6 +170,8 @@ pub struct Driver {
     /// Set (by `VDEC_VA_LINEAR_EXPORT`) to always export copies in a plain
     /// layout, for consumers that cannot read the tiled one.
     linear_exports: bool,
+    /// Working memory for reading pictures back.
+    detile: Detile,
     /// Memory of buffers that were destroyed while mapped (see `bury`).
     graveyard: Vec<Shared>,
     images: HashMap<u32, Image>,
@@ -192,6 +195,7 @@ impl Driver {
             surfaces: HashMap::new(),
             buffers: HashMap::new(),
             linear_exports: std::env::var_os("VDEC_VA_LINEAR_EXPORT").is_some(),
+            detile: Detile::default(),
             graveyard: Vec::new(),
             images: HashMap::new(),
             open_top_field: None,
@@ -868,8 +872,45 @@ impl Driver {
             buffer.memory.fill(&out);
             return Ok(());
         }
-        let (pixels, have_width, have_height, sample) = self.picture(surface)?;
         let wanted = if fourcc == ffi::VA_FOURCC_P010 { 2 } else { 1 };
+        // The usual case, every frame of a video that is being copied out:
+        // the image has the picture's size, and the picture goes straight
+        // from the buffer the hardware decoded into to the image.
+        let decoded = match (&target.av1, &target.h264) {
+            (Some((decoded, None)), _) => {
+                let (picture, layout) = decoded.surface();
+                let (w, h) = decoded.size();
+                Some((picture, layout, w, h, if decoded.bit_depth() > 8 { 2 } else { 1 }))
+            }
+            (None, Some(picture)) => {
+                let (w, h) = (target.width.min(picture.layout.width), target.height.min(picture.layout.height));
+                Some((picture.picture(), &picture.layout, w, h, 1))
+            }
+            _ => None,
+        };
+        if let Some((picture, layout, w, h, sample)) = decoded {
+            if (w as usize, h as usize, sample) == (width, height, wanted) && width % 2 == 0 {
+                let image = self.buffers.get(&buffer).ok_or(ffi::VA_STATUS_ERROR_INVALID_BUFFER)?;
+                let failed = |e: std::io::Error| {
+                    log("surface read", &e);
+                    ffi::VA_STATUS_ERROR_OPERATION_FAILED
+                };
+                let map = picture.map().map_err(failed)?;
+                let crop = [0, layout.width.saturating_sub(w * sample as u32), 0, layout.height.saturating_sub(h)];
+                let mut at = 0;
+                let read = |from: usize, into: &mut [u8]| map.read(from, into);
+                let done = layout.detile_rows(picture.size(), read, crop, sample as u32, &mut self.detile, |row| {
+                    image.memory.write_at(at, row);
+                    at += row.len();
+                    Ok(())
+                });
+                return match done.map_err(failed)? {
+                    true => Ok(()),
+                    false => Err(ffi::VA_STATUS_ERROR_OPERATION_FAILED),
+                };
+            }
+        }
+        let (pixels, have_width, have_height, sample) = self.picture(surface)?;
         if have_width > 0 && sample != wanted {
             return Err(ffi::VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
         }
