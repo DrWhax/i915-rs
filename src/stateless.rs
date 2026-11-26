@@ -53,9 +53,12 @@ impl Surface {
         else {
             return Ok(None);
         };
-        let mut bytes = vec![0u8; self.picture.size() as usize];
-        self.picture.map()?.read(0, &mut bytes)?;
-        Ok(self.layout.read_nv12(&bytes, [0, right, 0, bottom], 1))
+        let mut out = Vec::new();
+        let map = self.picture.map()?;
+        let read = |at: usize, into: &mut [u8]| map.read(at, into);
+        let crop = [0, right, 0, bottom];
+        let done = self.layout.detile(self.picture.size(), read, crop, 1, &mut crate::surface::Detile::default(), &mut out)?;
+        Ok(done.then_some(out))
     }
 }
 

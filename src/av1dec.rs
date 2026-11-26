@@ -13,7 +13,7 @@ use crate::decoder::{Frame, Trace};
 use crate::drm::{Bo, Context, Device};
 use crate::error::{Error, Result};
 use crate::mfx;
-use crate::surface::Nv12Layout;
+use crate::surface::{Detile, Nv12Layout};
 use std::rc::Rc;
 
 /// Frames ready for collection at which `push` pauses decoding.
@@ -139,6 +139,10 @@ pub struct Av1Decoder {
     output_layer: bool,
     dropped: usize,
     output: Vec<Frame>,
+    /// Working memory for reading pictures back, and picture buffers the
+    /// caller is done with (see `recycle`).
+    detile: Detile,
+    spare: Vec<Vec<u8>>,
     /// OBUs fed but not yet decoded, and how far into them we are. Decoding
     /// pauses when enough frames are waiting to be collected, so that a
     /// small input cannot pile up output without bound.
@@ -246,6 +250,8 @@ impl Av1Decoder {
             backlog_at: 0,
             last: None,
             reuse: None,
+            detile: Detile::default(),
+            spare: Vec::new(),
             trace: None,
         })
     }
@@ -425,6 +431,14 @@ impl Av1Decoder {
         self.last.take().map(Decoded).ok_or(Error::Invalid("no picture"))
     }
 
+    /// Takes back a frame the caller is done with, to reuse its memory for
+    /// a later one. Optional, and worth it: frames are large.
+    pub fn recycle(&mut self, frame: Frame) {
+        if self.spare.len() < 8 {
+            self.spare.push(frame.nv12);
+        }
+    }
+
     /// Reads a picture from [`Av1Decoder::decode_stateless`] back, with film
     /// grain added if `grain` is given.
     pub fn read(&mut self, picture: &Decoded, grain: Option<&crate::av1::frame::FilmGrain>) -> Result<Frame> {
@@ -557,12 +571,19 @@ impl Av1Decoder {
         if !self.output_layer {
             return Ok(());
         }
-        let mut bytes = vec![0u8; p.surface.size() as usize];
-        p.surface.map()?.read(0, &mut bytes)?;
         let (w, h) = (p.upscaled_width, p.height);
         let bytes_per_sample = if p.bit_depth > 8 { 2 } else { 1 };
         let crop = [0, p.layout.width - w * bytes_per_sample, 0, p.layout.height - h];
-        let mut nv12 = p.layout.read_nv12(&bytes, crop, bytes_per_sample).ok_or(Error::Invalid("bad frame size"))?;
+        // Into a buffer the caller gave back, if there is one: a fresh one
+        // of this size costs a page fault for every page.
+        let mut nv12 = self.spare.pop().unwrap_or_default();
+        nv12.clear();
+        let map = p.surface.map()?;
+        let read = |at: usize, into: &mut [u8]| map.read(at, into);
+        if !p.layout.detile(p.surface.size(), read, crop, bytes_per_sample, &mut self.detile, &mut nv12)? {
+            return Err(Error::Invalid("bad frame size"));
+        }
+        drop(map);
         if let Some(g) = grain {
             // Grain works on sample values per plane; P010 keeps them in the high bits.
             let shift = if p.bit_depth > 8 { 16 - p.bit_depth as u32 } else { 0 };

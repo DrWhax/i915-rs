@@ -9,7 +9,7 @@ use crate::dpb::Dpb;
 use crate::error::{Error, Result};
 use crate::h264::{self, Pps, SliceHeader, Sps};
 use crate::mfx;
-use crate::surface::Nv12Layout;
+use crate::surface::{Detile, Nv12Layout};
 use std::rc::Rc;
 
 const TIMEOUT_NS: i64 = 5_000_000_000;
@@ -104,6 +104,10 @@ pub struct Decoder {
     /// Decoded pictures waiting for their turn in output order, with their
     /// (sequence, picture order count).
     output: Vec<((u64, i32), Frame)>,
+    /// Working memory for reading pictures back, and picture buffers the
+    /// caller is done with (see `recycle`).
+    detile: Detile,
+    spare: Vec<Vec<u8>>,
     /// Frames to hold back before the lowest one is certain to be next.
     reorder_depth: usize,
     /// Frames whose turn has come.
@@ -146,6 +150,8 @@ impl Decoder {
             pool: Vec::new(),
             sequence: 0,
             output: Vec::new(),
+            detile: Detile::default(),
+            spare: Vec::new(),
             reorder_depth: 16,
             ready: Vec::new(),
             buffer: Vec::new(),
@@ -182,6 +188,14 @@ impl Decoder {
     /// How many pictures or NAL units were skipped as undecodable so far.
     pub fn dropped(&self) -> usize {
         self.dropped
+    }
+
+    /// Takes back a frame the caller is done with, to reuse its memory for
+    /// a later one. Optional, and worth it: frames are large.
+    pub fn recycle(&mut self, frame: Frame) {
+        if self.spare.len() < 8 {
+            self.spare.push(frame.nv12);
+        }
     }
 
     /// Feeds the next bytes of an Annex B stream, cut anywhere. Returns
@@ -376,9 +390,15 @@ impl Decoder {
         if self.output_from.is_none_or(|from| key < from) {
             return Ok(());
         }
-        let mut bytes = vec![0u8; surface.picture.size() as usize];
-        surface.picture.map()?.read(0, &mut bytes)?;
-        let mut nv12 = surface.layout.read_nv12(&bytes, crop, 1).ok_or(Error::Invalid("bad cropping"))?;
+        // Into a buffer the caller gave back, if there is one: a fresh one
+        // of this size costs a page fault for every page.
+        let mut nv12 = self.spare.pop().unwrap_or_default();
+        nv12.clear();
+        let map = surface.picture.map()?;
+        let read = |at: usize, into: &mut [u8]| map.read(at, into);
+        if !surface.layout.detile(surface.picture.size(), read, crop, 1, &mut self.detile, &mut nv12)? {
+            return Err(Error::Invalid("bad cropping"));
+        }
         if let Some(field) = lone_field {
             let (w, h) = (display.0 as usize, display.1 as usize);
             let have_top = field == Structure::Top;

@@ -76,8 +76,9 @@ fn run() -> Res<()> {
     let mut input = std::io::stdin().lock();
     let mut out = std::io::stdout().lock();
     let (mut count, mut size) = (0usize, (0, 0));
-    let mut write = |frames: Vec<Frame>| -> Res<()> {
-        for f in frames {
+    // Writes frames out and hands them back, for the decoder to reuse.
+    let mut write = |frames: Vec<Frame>| -> Res<Vec<Frame>> {
+        for f in &frames {
             if y4m {
                 if count == 0 {
                     let colour = if f.bit_depth > 8 { format!("420p{}", f.bit_depth) } else { "420jpeg".into() };
@@ -93,7 +94,7 @@ fn run() -> Res<()> {
             count += 1;
             size = (f.width, f.height);
         }
-        Ok(())
+        Ok(frames)
     };
 
     let mut buf = Vec::new();
@@ -101,16 +102,22 @@ fn run() -> Res<()> {
     let format = i915_vdec::sniff(&buf);
     if format == Format::H264 {
         loop {
-            write(h264.push(&buf)?)?;
+            for f in write(h264.push(&buf)?)? {
+                h264.recycle(f);
+            }
             while h264.has_backlog() {
-                write(h264.push(&[])?)?;
+                for f in write(h264.push(&[])?)? {
+                    h264.recycle(f);
+                }
             }
             buf.clear();
             if !fill(&mut input, &mut buf, 1)? {
                 break;
             }
         }
-        write(h264.flush()?)?;
+        for f in write(h264.flush()?)? {
+            h264.recycle(f);
+        }
     } else if format == Format::Av1Ivf {
         // AV1 in IVF: a file header, then frames with 12-byte headers.
         if !fill(&mut input, &mut buf, 8)? {
@@ -129,9 +136,13 @@ fn run() -> Res<()> {
             if !fill(&mut input, &mut buf, 12 + len)? {
                 return Err("truncated IVF frame".into());
             }
-            write(av1dec.push(&buf[12..12 + len])?)?;
+            for f in write(av1dec.push(&buf[12..12 + len])?)? {
+                av1dec.recycle(f);
+            }
             while av1dec.has_backlog() {
-                write(av1dec.push(&[])?)?;
+                for f in write(av1dec.push(&[])?)? {
+                    av1dec.recycle(f);
+                }
             }
             buf.drain(..12 + len);
         }
@@ -139,9 +150,13 @@ fn run() -> Res<()> {
         // AV1 as bare OBUs.
         loop {
             let whole = av1::complete_prefix(&buf);
-            write(av1dec.push(&buf[..whole])?)?;
+            for f in write(av1dec.push(&buf[..whole])?)? {
+                av1dec.recycle(f);
+            }
             while av1dec.has_backlog() {
-                write(av1dec.push(&[])?)?;
+                for f in write(av1dec.push(&[])?)? {
+                    av1dec.recycle(f);
+                }
             }
             buf.drain(..whole);
             if buf.len() > 256 << 20 {
