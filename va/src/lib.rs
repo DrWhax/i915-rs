@@ -14,7 +14,7 @@ mod ffi;
 mod av1;
 mod driver;
 
-use driver::{Driver, Outcome, MAX_SIZE, PROFILES};
+use driver::{entrypoint_of, Driver, Outcome, Pipeline, MAX_SIZE, PROCESSING, PROFILES};
 use ffi::*;
 use std::ffi::{c_int, c_uint, c_void};
 use std::sync::Mutex;
@@ -118,7 +118,7 @@ unsafe extern "C" fn query_config_entrypoints(
             if !PROFILES.contains(&profile) {
                 return Err(VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
             }
-            put(list, VAEntrypoint_VAEntrypointVLD)?;
+            put(list, entrypoint_of(profile))?;
             put(count, 1)
         })
     }
@@ -127,7 +127,10 @@ unsafe extern "C" fn query_config_entrypoints(
 /// The value of a configuration attribute for a profile, or "not supported".
 fn attribute(profile: VAProfile, kind: VAConfigAttribType) -> u32 {
     match kind {
-        VAConfigAttribType_VAConfigAttribRTFormat if profile == VAProfile_VAProfileAV1Profile0 => FORMATS,
+        VAConfigAttribType_VAConfigAttribRTFormat if profile == VAProfile_VAProfileAV1Profile0 => {
+            VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10
+        }
+        VAConfigAttribType_VAConfigAttribRTFormat if profile == PROCESSING => VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_RGB32,
         VAConfigAttribType_VAConfigAttribRTFormat => VA_RT_FORMAT_YUV420,
         VAConfigAttribType_VAConfigAttribDecSliceMode => VA_DEC_SLICE_MODE_NORMAL,
         _ => VA_ATTRIB_NOT_SUPPORTED,
@@ -199,7 +202,7 @@ unsafe extern "C" fn query_config_attributes(
         with(ctx, |driver| {
             let configured = driver.config(config)?;
             put(profile, configured)?;
-            put(entrypoint, VAEntrypoint_VAEntrypointVLD)?;
+            put(entrypoint, entrypoint_of(configured))?;
             let kind = VAConfigAttribType_VAConfigAttribRTFormat;
             put(list, VAConfigAttrib { type_: kind, value: attribute(configured, kind) })?;
             put(count, 1)
@@ -211,7 +214,14 @@ unsafe extern "C" fn query_config_attributes(
 ///
 /// # Safety
 /// `out` must have room for `count` ids.
-unsafe fn make_surfaces(ctx: VADriverContextP, width: u32, height: u32, out: *mut VASurfaceID, count: u32) -> VAStatus {
+unsafe fn make_surfaces(
+    ctx: VADriverContextP,
+    width: u32,
+    height: u32,
+    rgb: bool,
+    out: *mut VASurfaceID,
+    count: u32,
+) -> VAStatus {
     // SAFETY: `out` has room for `count` ids, per the contract.
     unsafe {
         with(ctx, |driver| {
@@ -220,7 +230,7 @@ unsafe fn make_surfaces(ctx: VADriverContextP, width: u32, height: u32, out: *mu
             }
             let mut made = Vec::new();
             for _ in 0..count {
-                match driver.create_surface(width, height) {
+                match driver.create_surface(width, height, rgb) {
                     Ok(id) => made.push(id),
                     Err(status) => {
                         for id in made {
@@ -250,7 +260,10 @@ unsafe extern "C" fn create_surfaces(
         return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT as VAStatus;
     }
     // SAFETY: `surfaces` has room for `count` ids.
-    unsafe { make_surfaces(ctx, width.max(0) as u32, height.max(0) as u32, surfaces, count.max(0) as u32) }
+    unsafe {
+        let rgb = format as u32 & VA_RT_FORMAT_RGB32 != 0;
+        make_surfaces(ctx, width.max(0) as u32, height.max(0) as u32, rgb, surfaces, count.max(0) as u32)
+    }
 }
 
 unsafe extern "C" fn create_surfaces2(
@@ -268,11 +281,16 @@ unsafe extern "C" fn create_surfaces2(
     }
     // SAFETY: `attributes` holds `attribute_count` entries; `surfaces` has room for `count` ids.
     unsafe {
+        let mut rgb = format & VA_RT_FORMAT_RGB32 != 0;
         for a in take(attributes.cast_const(), attribute_count as usize) {
             let settable = a.flags & VA_SURFACE_ATTRIB_SETTABLE != 0;
             // The integer view of the value is valid for any bits.
             let value = a.value.value.i as u32;
             let acceptable = match a.type_ {
+                VASurfaceAttribType_VASurfaceAttribPixelFormat if settable && RGB_FORMATS.contains(&value) => {
+                    rgb = true;
+                    true
+                }
                 VASurfaceAttribType_VASurfaceAttribPixelFormat => value == VA_FOURCC_NV12 || value == VA_FOURCC_P010,
                 VASurfaceAttribType_VASurfaceAttribMemoryType => value == VA_SURFACE_ATTRIB_MEM_TYPE_VA,
                 // Surfaces backed by someone else's buffers: the hardware
@@ -284,7 +302,7 @@ unsafe extern "C" fn create_surfaces2(
                 return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE as VAStatus;
             }
         }
-        make_surfaces(ctx, width, height, surfaces, count)
+        make_surfaces(ctx, width, height, rgb, surfaces, count)
     }
 }
 
@@ -397,10 +415,31 @@ unsafe extern "C" fn render_picture(
     buffers: *mut VABufferID,
     count: c_int,
 ) -> VAStatus {
-    // SAFETY: `buffers` holds `count` ids.
+    // SAFETY: `buffers` holds `count` ids. A pipeline parameter buffer may
+    // point at a rectangle in the application's memory, which the interface
+    // requires to be valid during this call; it is read here and now.
     unsafe {
         let ids = take(buffers.cast_const(), count.max(0) as usize);
-        with(ctx, |driver| driver.render_picture(context, &ids))
+        with(ctx, |driver| {
+            for id in ids {
+                if driver.buffer(id)?.kind != VABufferType_VAProcPipelineParameterBufferType {
+                    driver.render_picture(context, &[id])?;
+                    continue;
+                }
+                let parameters: VAProcPipelineParameterBuffer = driver::read(&driver.buffer(id)?.memory.snapshot())?;
+                let region = match parameters.surface_region.as_ref() {
+                    Some(r) if r.x != 0 || r.y != 0 => return Err(VA_STATUS_ERROR_UNIMPLEMENTED),
+                    Some(r) => Some((r.width as u32, r.height as u32)),
+                    None => None,
+                };
+                // Only filling the whole output surface is offered.
+                if parameters.output_region.as_ref().is_some_and(|r| r.x != 0 || r.y != 0) {
+                    return Err(VA_STATUS_ERROR_UNIMPLEMENTED);
+                }
+                driver.set_pipeline(context, Pipeline { source: parameters.surface, region })?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -434,30 +473,61 @@ unsafe extern "C" fn query_surface_status(ctx: VADriverContextP, surface: VASurf
     }
 }
 
-/// Surface formats on offer: 8-bit 4:2:0, and 10-bit for AV1.
-const FORMATS: u32 = VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10;
+/// Surface formats on offer: 8-bit 4:2:0, 10-bit for AV1, and RGB as the
+/// output of video processing.
+const FORMATS: u32 = VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10 | VA_RT_FORMAT_RGB32;
+/// Blue, green, red and alpha (or padding) in memory order.
+const RGB_FORMATS: [u32; 2] = [VA_FOURCC_BGRA, VA_FOURCC_BGRX];
+const IMAGE_FORMATS: [u32; 4] = [VA_FOURCC_NV12, VA_FOURCC_P010, VA_FOURCC_BGRA, VA_FOURCC_BGRX];
 
 fn image_format(fourcc: u32) -> VAImageFormat {
+    if RGB_FORMATS.contains(&fourcc) {
+        return VAImageFormat {
+            fourcc,
+            byte_order: VA_LSB_FIRST,
+            bits_per_pixel: 32,
+            depth: if fourcc == VA_FOURCC_BGRA { 32 } else { 24 },
+            red_mask: 0x00ff_0000,
+            green_mask: 0x0000_ff00,
+            blue_mask: 0x0000_00ff,
+            alpha_mask: if fourcc == VA_FOURCC_BGRA { 0xff00_0000 } else { 0 },
+            ..Default::default()
+        };
+    }
     let bits_per_pixel = if fourcc == VA_FOURCC_P010 { 24 } else { 12 };
     VAImageFormat { fourcc, byte_order: VA_LSB_FIRST, bits_per_pixel, ..Default::default() }
 }
 
 unsafe extern "C" fn query_image_formats(ctx: VADriverContextP, list: *mut VAImageFormat, count: *mut c_int) -> VAStatus {
-    // SAFETY: `list` has room for `max_image_formats` (two) entries.
+    // SAFETY: `list` has room for `max_image_formats` (four) entries.
     unsafe {
         with(ctx, |_| {
             if list.is_null() {
                 return Err(VA_STATUS_ERROR_INVALID_PARAMETER);
             }
-            list.write(image_format(VA_FOURCC_NV12));
-            list.add(1).write(image_format(VA_FOURCC_P010));
-            put(count, 2)
+            for (i, fourcc) in IMAGE_FORMATS.into_iter().enumerate() {
+                list.add(i).write(image_format(fourcc));
+            }
+            put(count, IMAGE_FORMATS.len() as c_int)
         })
     }
 }
 
 /// Describes a new image of `width` x `height` to the application.
 fn describe(fourcc: u32, id: u32, buffer: u32, size: usize, width: u32, height: u32) -> VAImage {
+    if RGB_FORMATS.contains(&fourcc) {
+        return VAImage {
+            image_id: id,
+            format: image_format(fourcc),
+            buf: buffer,
+            width: width as u16,
+            height: height as u16,
+            data_size: size as u32,
+            num_planes: 1,
+            pitches: [4 * width, 0, 0],
+            ..Default::default()
+        };
+    }
     let sample = if fourcc == VA_FOURCC_P010 { 2 } else { 1 };
     VAImage {
         image_id: id,
@@ -558,6 +628,7 @@ unsafe extern "C" fn export_surface_handle(
             }
             let exported = driver.export_surface(surface)?;
             let wide = exported.fourcc == VA_FOURCC_P010;
+            let rgb = exported.fourcc == VA_FOURCC_BGRA;
             let mut d = VADRMPRIMESurfaceDescriptor {
                 fourcc: exported.fourcc,
                 width: exported.width,
@@ -569,7 +640,12 @@ unsafe extern "C" fn export_surface_handle(
             d.objects[0].fd = std::os::fd::IntoRawFd::into_raw_fd(exported.fd);
             d.objects[0].size = exported.size;
             d.objects[0].drm_format_modifier = 0; // linear
-            if flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS != 0 {
+            if rgb {
+                d.num_layers = 1;
+                d.layers[0].drm_format = fourcc(b"AR24");
+                d.layers[0].num_planes = 1;
+                d.layers[0].pitch[0] = exported.pitch;
+            } else if flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS != 0 {
                 // One layer per plane: luma, then the two chroma samples together.
                 let formats = if wide { [fourcc(b"R16 "), fourcc(b"GR32")] } else { [fourcc(b"R8  "), fourcc(b"GR88")] };
                 d.num_layers = 2;
@@ -620,6 +696,8 @@ unsafe extern "C" fn query_surface_attributes(
     let offered = [
         integer(VASurfaceAttribType_VASurfaceAttribPixelFormat, both, VA_FOURCC_NV12),
         integer(VASurfaceAttribType_VASurfaceAttribPixelFormat, both, VA_FOURCC_P010),
+        integer(VASurfaceAttribType_VASurfaceAttribPixelFormat, both, VA_FOURCC_BGRA),
+        integer(VASurfaceAttribType_VASurfaceAttribPixelFormat, both, VA_FOURCC_BGRX),
         integer(VASurfaceAttribType_VASurfaceAttribMinWidth, VA_SURFACE_ATTRIB_GETTABLE, 16),
         integer(VASurfaceAttribType_VASurfaceAttribMaxWidth, VA_SURFACE_ATTRIB_GETTABLE, MAX_SIZE),
         integer(VASurfaceAttribType_VASurfaceAttribMinHeight, VA_SURFACE_ATTRIB_GETTABLE, 16),
@@ -644,6 +722,77 @@ unsafe extern "C" fn query_surface_attributes(
             Ok(())
         })
     }
+}
+
+// Video processing: scaling and format conversion only, no filters.
+unsafe extern "C" fn query_video_proc_filters(
+    _: VADriverContextP,
+    _: VAContextID,
+    _: *mut VAProcFilterType,
+    count: *mut c_uint,
+) -> VAStatus {
+    // SAFETY: `count`, if given, is an out pointer.
+    unsafe {
+        if !count.is_null() {
+            count.write(0);
+        }
+    }
+    VA_STATUS_SUCCESS as VAStatus
+}
+
+unsafe extern "C" fn query_video_proc_filter_caps(
+    _: VADriverContextP,
+    _: VAContextID,
+    _: VAProcFilterType,
+    _: *mut c_void,
+    count: *mut c_uint,
+) -> VAStatus {
+    // SAFETY: `count`, if given, is an out pointer.
+    unsafe {
+        if !count.is_null() {
+            count.write(0);
+        }
+    }
+    VA_STATUS_ERROR_UNSUPPORTED_FILTER as VAStatus
+}
+
+unsafe extern "C" fn query_video_proc_pipeline_caps(
+    _: VADriverContextP,
+    _: VAContextID,
+    _: *mut VABufferID,
+    filters: c_uint,
+    caps: *mut VAProcPipelineCaps,
+) -> VAStatus {
+    if filters != 0 {
+        return VA_STATUS_ERROR_UNSUPPORTED_FILTER as VAStatus;
+    }
+    // SAFETY: `caps`, if given, points at a structure for us to fill in.
+    unsafe {
+        if let Some(caps) = caps.as_mut() {
+            // The lists the application lent us (colour standards) stay as they are, empty.
+            caps.pipeline_flags = 0;
+            caps.filter_flags = 0;
+            caps.num_forward_references = 0;
+            caps.num_backward_references = 0;
+            caps.num_input_color_standards = 0;
+            caps.num_output_color_standards = 0;
+            caps.rotation_flags = 0;
+            caps.blend_flags = 0;
+            caps.mirror_flags = 0;
+            caps.num_additional_outputs = 0;
+            caps.num_input_pixel_formats = 0;
+            caps.num_output_pixel_formats = 0;
+            caps.min_input_width = 16;
+            caps.min_input_height = 16;
+            caps.max_input_width = MAX_SIZE;
+            caps.max_input_height = MAX_SIZE;
+            caps.min_output_width = 16;
+            caps.min_output_height = 16;
+            caps.max_output_width = MAX_SIZE;
+            caps.max_output_height = MAX_SIZE;
+        }
+    }
+    VA_STATUS_SUCCESS as VAStatus
 }
 
 // What follows is required to exist by libva but has no meaning for a
@@ -759,7 +908,7 @@ unsafe fn init(ctx: VADriverContextP) -> VAStatus {
     c.max_profiles = PROFILES.len() as c_int;
     c.max_entrypoints = 1;
     c.max_attributes = 2;
-    c.max_image_formats = 2;
+    c.max_image_formats = IMAGE_FORMATS.len() as c_int;
     c.max_subpic_formats = 1;
     c.max_display_attributes = 1;
     c.str_vendor = VENDOR.as_ptr();
@@ -811,6 +960,12 @@ unsafe fn init(ctx: VADriverContextP) -> VAStatus {
     table.vaQueryDisplayAttributes = Some(query_display_attributes);
     table.vaGetDisplayAttributes = Some(get_display_attributes);
     table.vaSetDisplayAttributes = Some(set_display_attributes);
+    // SAFETY: libva allocates this table too, when it supports video processing.
+    if let Some(vpp) = unsafe { c.vtable_vpp.as_mut() } {
+        vpp.vaQueryVideoProcFilters = Some(query_video_proc_filters);
+        vpp.vaQueryVideoProcFilterCaps = Some(query_video_proc_filter_caps);
+        vpp.vaQueryVideoProcPipelineCaps = Some(query_video_proc_pipeline_caps);
+    }
     VA_STATUS_SUCCESS as VAStatus
 }
 

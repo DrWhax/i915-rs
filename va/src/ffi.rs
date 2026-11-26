@@ -486,6 +486,7 @@ pub const VA_3DLUT_CHANNEL_RGB_RGB: u32 = 1;
 pub const VA_3DLUT_CHANNEL_YUV_RGB: u32 = 2;
 pub const VA_3DLUT_CHANNEL_VUY_RGB: u32 = 4;
 pub const VA_DISPLAY_MAGIC: u32 = 1447117872;
+pub const VA_DRIVER_VTABLE_VPP_VERSION: u32 = 1;
 pub const VA_SURFACE_ATTRIB_MEM_TYPE_KERNEL_DRM: u32 = 268435456;
 pub const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME: u32 = 536870912;
 pub const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: u32 = 1073741824;
@@ -5229,6 +5230,166 @@ pub struct _VASliceParameterBufferAV1 {
     pub va_reserved: [u32; 4usize],
 }
 pub type VASliceParameterBufferAV1 = _VASliceParameterBufferAV1;
+pub const _VAProcFilterType_VAProcFilterNone: _VAProcFilterType = 0;
+pub const _VAProcFilterType_VAProcFilterNoiseReduction: _VAProcFilterType = 1;
+pub const _VAProcFilterType_VAProcFilterDeinterlacing: _VAProcFilterType = 2;
+pub const _VAProcFilterType_VAProcFilterSharpening: _VAProcFilterType = 3;
+pub const _VAProcFilterType_VAProcFilterColorBalance: _VAProcFilterType = 4;
+pub const _VAProcFilterType_VAProcFilterSkinToneEnhancement: _VAProcFilterType = 5;
+pub const _VAProcFilterType_VAProcFilterTotalColorCorrection: _VAProcFilterType = 6;
+pub const _VAProcFilterType_VAProcFilterHVSNoiseReduction: _VAProcFilterType = 7;
+pub const _VAProcFilterType_VAProcFilterHighDynamicRangeToneMapping: _VAProcFilterType = 8;
+pub const _VAProcFilterType_VAProcFilter3DLUT: _VAProcFilterType = 9;
+pub const _VAProcFilterType_VAProcFilterCount: _VAProcFilterType = 10;
+pub type _VAProcFilterType = ::core::ffi::c_uint;
+pub use self::_VAProcFilterType as VAProcFilterType;
+pub const _VAProcColorStandardType_VAProcColorStandardNone: _VAProcColorStandardType = 0;
+pub const _VAProcColorStandardType_VAProcColorStandardBT601: _VAProcColorStandardType = 1;
+pub const _VAProcColorStandardType_VAProcColorStandardBT709: _VAProcColorStandardType = 2;
+pub const _VAProcColorStandardType_VAProcColorStandardBT470M: _VAProcColorStandardType = 3;
+pub const _VAProcColorStandardType_VAProcColorStandardBT470BG: _VAProcColorStandardType = 4;
+pub const _VAProcColorStandardType_VAProcColorStandardSMPTE170M: _VAProcColorStandardType = 5;
+pub const _VAProcColorStandardType_VAProcColorStandardSMPTE240M: _VAProcColorStandardType = 6;
+pub const _VAProcColorStandardType_VAProcColorStandardGenericFilm: _VAProcColorStandardType = 7;
+pub const _VAProcColorStandardType_VAProcColorStandardSRGB: _VAProcColorStandardType = 8;
+pub const _VAProcColorStandardType_VAProcColorStandardSTRGB: _VAProcColorStandardType = 9;
+pub const _VAProcColorStandardType_VAProcColorStandardXVYCC601: _VAProcColorStandardType = 10;
+pub const _VAProcColorStandardType_VAProcColorStandardXVYCC709: _VAProcColorStandardType = 11;
+pub const _VAProcColorStandardType_VAProcColorStandardBT2020: _VAProcColorStandardType = 12;
+pub const _VAProcColorStandardType_VAProcColorStandardExplicit: _VAProcColorStandardType = 13;
+pub const _VAProcColorStandardType_VAProcColorStandardCount: _VAProcColorStandardType = 14;
+pub type _VAProcColorStandardType = ::core::ffi::c_uint;
+pub use self::_VAProcColorStandardType as VAProcColorStandardType;
+pub const _VAProcHighDynamicRangeMetadataType_VAProcHighDynamicRangeMetadataNone:
+    _VAProcHighDynamicRangeMetadataType = 0;
+pub const _VAProcHighDynamicRangeMetadataType_VAProcHighDynamicRangeMetadataHDR10:
+    _VAProcHighDynamicRangeMetadataType = 1;
+pub const _VAProcHighDynamicRangeMetadataType_VAProcHighDynamicRangeMetadataTypeCount:
+    _VAProcHighDynamicRangeMetadataType = 2;
+pub type _VAProcHighDynamicRangeMetadataType = ::core::ffi::c_uint;
+pub use self::_VAProcHighDynamicRangeMetadataType as VAProcHighDynamicRangeMetadataType;
+pub const _VAProcMode_VAProcDefaultMode: _VAProcMode = 0;
+pub const _VAProcMode_VAProcPowerSavingMode: _VAProcMode = 1;
+pub const _VAProcMode_VAProcPerformanceMode: _VAProcMode = 2;
+pub type _VAProcMode = ::core::ffi::c_uint;
+pub use self::_VAProcMode as VAProcMode;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct _VABlendState {
+    pub flags: ::core::ffi::c_uint,
+    pub global_alpha: f32,
+    pub min_luma: f32,
+    pub max_luma: f32,
+}
+pub type VABlendState = _VABlendState;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct _VAProcPipelineCaps {
+    pub pipeline_flags: u32,
+    pub filter_flags: u32,
+    pub num_forward_references: u32,
+    pub num_backward_references: u32,
+    pub input_color_standards: *mut VAProcColorStandardType,
+    pub num_input_color_standards: u32,
+    pub output_color_standards: *mut VAProcColorStandardType,
+    pub num_output_color_standards: u32,
+    pub rotation_flags: u32,
+    pub blend_flags: u32,
+    pub mirror_flags: u32,
+    pub num_additional_outputs: u32,
+    pub num_input_pixel_formats: u32,
+    pub input_pixel_format: *mut u32,
+    pub num_output_pixel_formats: u32,
+    pub output_pixel_format: *mut u32,
+    pub max_input_width: u32,
+    pub max_input_height: u32,
+    pub min_input_width: u32,
+    pub min_input_height: u32,
+    pub max_output_width: u32,
+    pub max_output_height: u32,
+    pub min_output_width: u32,
+    pub min_output_height: u32,
+    pub va_reserved: [u32; 14usize],
+}
+impl Default for _VAProcPipelineCaps {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+pub type VAProcPipelineCaps = _VAProcPipelineCaps;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct _VAProcColorProperties {
+    pub chroma_sample_location: u8,
+    pub color_range: u8,
+    pub colour_primaries: u8,
+    pub transfer_characteristics: u8,
+    pub matrix_coefficients: u8,
+    pub reserved: [u8; 3usize],
+}
+pub type VAProcColorProperties = _VAProcColorProperties;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct _VAHdrMetaData {
+    pub metadata_type: VAProcHighDynamicRangeMetadataType,
+    pub metadata: *mut ::core::ffi::c_void,
+    pub metadata_size: u32,
+    pub reserved: [u32; 4usize],
+}
+impl Default for _VAHdrMetaData {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+pub type VAHdrMetaData = _VAHdrMetaData;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct _VAProcPipelineParameterBuffer {
+    pub surface: VASurfaceID,
+    pub surface_region: *const VARectangle,
+    pub surface_color_standard: VAProcColorStandardType,
+    pub output_region: *const VARectangle,
+    pub output_background_color: u32,
+    pub output_color_standard: VAProcColorStandardType,
+    pub pipeline_flags: u32,
+    pub filter_flags: u32,
+    pub filters: *mut VABufferID,
+    pub num_filters: u32,
+    pub forward_references: *mut VASurfaceID,
+    pub num_forward_references: u32,
+    pub backward_references: *mut VASurfaceID,
+    pub num_backward_references: u32,
+    pub rotation_state: u32,
+    pub blend_state: *const VABlendState,
+    pub mirror_state: u32,
+    pub additional_outputs: *mut VASurfaceID,
+    pub num_additional_outputs: u32,
+    pub input_surface_flag: u32,
+    pub output_surface_flag: u32,
+    pub input_color_properties: VAProcColorProperties,
+    pub output_color_properties: VAProcColorProperties,
+    pub processing_mode: VAProcMode,
+    pub output_hdr_metadata: *mut VAHdrMetaData,
+    pub va_reserved: [u32; 16usize],
+}
+impl Default for _VAProcPipelineParameterBuffer {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+pub type VAProcPipelineParameterBuffer = _VAProcPipelineParameterBuffer;
 pub type VADriverContextP = *mut VADriverContext;
 pub const VA_DISPLAY_MAJOR_MASK: _bindgen_ty_1 = 240;
 pub const VA_DISPLAY_X11: _bindgen_ty_1 = 16;
@@ -5759,6 +5920,38 @@ impl Default for VADriverContext {
         }
     }
 }
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VADriverVTableVPP {
+    pub version: ::core::ffi::c_uint,
+    pub vaQueryVideoProcFilters: ::core::option::Option<
+        unsafe extern "C" fn(
+            ctx: VADriverContextP,
+            context: VAContextID,
+            filters: *mut VAProcFilterType,
+            num_filters: *mut ::core::ffi::c_uint,
+        ) -> VAStatus,
+    >,
+    pub vaQueryVideoProcFilterCaps: ::core::option::Option<
+        unsafe extern "C" fn(
+            ctx: VADriverContextP,
+            context: VAContextID,
+            type_: VAProcFilterType,
+            filter_caps: *mut ::core::ffi::c_void,
+            num_filter_caps: *mut ::core::ffi::c_uint,
+        ) -> VAStatus,
+    >,
+    pub vaQueryVideoProcPipelineCaps: ::core::option::Option<
+        unsafe extern "C" fn(
+            ctx: VADriverContextP,
+            context: VAContextID,
+            filters: *mut VABufferID,
+            num_filters: ::core::ffi::c_uint,
+            pipeline_caps: *mut VAProcPipelineCaps,
+        ) -> VAStatus,
+    >,
+    pub reserved: [::core::ffi::c_ulong; 16usize],
+}
 pub const VA_DRM_AUTH_NONE: _bindgen_ty_2 = 0;
 pub const VA_DRM_AUTH_DRI1: _bindgen_ty_2 = 1;
 pub const VA_DRM_AUTH_DRI2: _bindgen_ty_2 = 2;
@@ -5812,11 +6005,6 @@ pub struct VADriverVTableEGL {
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct VADriverVTableWayland {
-    pub _address: u8,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone)]
-pub struct VADriverVTableVPP {
     pub _address: u8,
 }
 #[repr(C)]

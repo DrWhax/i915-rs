@@ -41,6 +41,11 @@ impl Surface {
         Ok(Self { layout, picture: dev.create_bo(layout.size())?, dmv: dev.create_bo(dmv_size)? })
     }
 
+    /// The buffer holding the picture, Y-tiled NV12 as `layout` describes.
+    pub fn picture(&self) -> &Bo {
+        &self.picture
+    }
+
     /// The top-left `width` x `height` samples as NV12 (rows of luma, then
     /// rows of interleaved chroma), or None if the surface is smaller.
     pub fn read_nv12(&self, width: u32, height: u32) -> Result<Option<Vec<u8>>> {

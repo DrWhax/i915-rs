@@ -68,6 +68,12 @@ impl Decoded {
     pub fn bit_depth(&self) -> u8 {
         self.0.bit_depth
     }
+
+    /// The buffer holding the picture and its layout (Y-tiled NV12, with
+    /// widths in bytes: two per sample above 8 bits). Film grain is not in it.
+    pub fn surface(&self) -> (&Bo, &Nv12Layout) {
+        (&self.0.surface, &self.0.layout)
+    }
 }
 
 /// One tile of a frame for [`Av1Decoder::decode_stateless`].

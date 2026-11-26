@@ -13,14 +13,28 @@ use i915_vdec::av1::frame::FilmGrain;
 use i915_vdec::av1dec::{Av1Decoder, Decoded, StatelessTile};
 use i915_vdec::drm::{Bo, Context, Device};
 use i915_vdec::h264::{Pps, ScalingLists, Sps, Structure};
+use i915_vdec::sfc::{self, Output, Scratch};
 use i915_vdec::stateless::{self, H264ListEntry, H264Reference, H264Slice, Surface};
 use std::collections::HashMap;
+
+/// The one entry point each profile has: decoding, or processing.
+pub fn entrypoint_of(profile: ffi::VAProfile) -> ffi::VAEntrypoint {
+    if profile == PROCESSING {
+        ffi::VAEntrypoint_VAEntrypointVideoProc
+    } else {
+        ffi::VAEntrypoint_VAEntrypointVLD
+    }
+}
 
 /// A VA status code other than success.
 pub type Status = u32;
 pub type Outcome<T> = Result<T, Status>;
 
-pub const PROFILES: [ffi::VAProfile; 4] = [
+/// The pseudo-profile of video processing (scaling and format conversion).
+pub const PROCESSING: ffi::VAProfile = ffi::VAProfile_VAProfileNone;
+
+pub const PROFILES: [ffi::VAProfile; 5] = [
+    PROCESSING,
     ffi::VAProfile_VAProfileH264ConstrainedBaseline,
     ffi::VAProfile_VAProfileH264Main,
     ffi::VAProfile_VAProfileH264High,
@@ -113,6 +127,12 @@ struct Target {
     export: Option<Export>,
     /// Set when the picture changed since the export copy was written.
     stale: bool,
+    /// Created as an RGB surface: the output of video processing.
+    rgb: bool,
+    /// The RGB picture, as plain rows of blue, green, red, alpha, with its
+    /// row pitch. The converter writes it in this layout, so it is exported
+    /// as it is.
+    converted: Option<(Bo, u32)>,
     /// A small number naming this surface to the hardware, which records it
     /// in motion vector buffers: stable for the surface's life and unique
     /// among live surfaces.
@@ -153,8 +173,18 @@ struct SliceBatch {
     data: Option<Vec<u8>>,
 }
 
+/// A video processing job: which surface to read, and how much of it.
+#[derive(Clone, Copy)]
+pub struct Pipeline {
+    pub source: u32,
+    /// Width and height of the part to use, from the top-left corner;
+    /// the whole picture if not given.
+    pub region: Option<(u32, u32)>,
+}
+
 #[derive(Default)]
 struct Picture {
+    pipeline: Option<Pipeline>,
     profile: ffi::VAProfile,
     target: Option<u32>,
     parameters: Option<Vec<u8>>,
@@ -167,6 +197,8 @@ pub struct Driver {
     ctx: Context,
     /// Made when the first AV1 picture arrives.
     av1: Option<Av1Decoder>,
+    /// Working buffers of the scaler, kept between frames of one size.
+    scratch: Option<Scratch>,
     next_id: u32,
     configs: HashMap<u32, ffi::VAProfile>,
     contexts: HashMap<u32, Picture>,
@@ -179,7 +211,7 @@ pub struct Driver {
 }
 
 /// Reads a C struct out of bytes an application supplied.
-fn read<T: Copy>(bytes: &[u8]) -> Outcome<T> {
+pub fn read<T: Copy>(bytes: &[u8]) -> Outcome<T> {
     if bytes.len() < std::mem::size_of::<T>() {
         return Err(ffi::VA_STATUS_ERROR_INVALID_BUFFER);
     }
@@ -197,6 +229,7 @@ impl Driver {
             dev,
             ctx,
             av1: None,
+            scratch: None,
             next_id: 1,
             configs: HashMap::new(),
             contexts: HashMap::new(),
@@ -223,7 +256,7 @@ impl Driver {
         if !PROFILES.contains(&profile) {
             return Err(ffi::VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
         }
-        if entrypoint != ffi::VAEntrypoint_VAEntrypointVLD {
+        if entrypoint != entrypoint_of(profile) {
             return Err(ffi::VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT);
         }
         if self.full() {
@@ -242,7 +275,7 @@ impl Driver {
         self.configs.remove(&id).map(|_| ()).ok_or(ffi::VA_STATUS_ERROR_INVALID_CONFIG)
     }
 
-    pub fn create_surface(&mut self, width: u32, height: u32) -> Outcome<u32> {
+    pub fn create_surface(&mut self, width: u32, height: u32, rgb: bool) -> Outcome<u32> {
         if width == 0 || height == 0 || width > MAX_SIZE || height > MAX_SIZE {
             return Err(ffi::VA_STATUS_ERROR_INVALID_PARAMETER);
         }
@@ -252,7 +285,7 @@ impl Driver {
         let taken: Vec<u16> = self.surfaces.values().map(|t| t.picture_id).collect();
         let picture_id = (0..0xffffu16).find(|n| !taken.contains(n)).ok_or(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED)?;
         let id = self.id();
-        self.surfaces.insert(id, Target { h264: None, av1: None, export: None, stale: false, picture_id, width, height });
+        self.surfaces.insert(id, Target { h264: None, av1: None, export: None, stale: false, rgb, converted: None, picture_id, width, height });
         Ok(id)
     }
 
@@ -369,7 +402,9 @@ impl Driver {
         let slot = self.contexts.get_mut(&context).ok_or(ffi::VA_STATUS_ERROR_INVALID_CONTEXT)?;
         let picture = std::mem::replace(slot, Picture { profile: slot.profile, ..Picture::default() });
         let target = picture.target.ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
-        let decoded = if picture.profile == ffi::VAProfile_VAProfileAV1Profile0 {
+        let decoded = if picture.profile == PROCESSING {
+            self.process(target, &picture)
+        } else if picture.profile == ffi::VAProfile_VAProfileAV1Profile0 {
             self.decode_av1(target, &picture)
         } else {
             let decoded = self.prepare_h264(target, &picture).and_then(|()| self.decode_h264(target, &picture));
@@ -396,6 +431,87 @@ impl Driver {
                 _ => ffi::VA_STATUS_ERROR_DECODING_ERROR,
             }
         })
+    }
+
+    /// Records the processing job for the picture begun.
+    pub fn set_pipeline(&mut self, context: u32, pipeline: Pipeline) -> Outcome<()> {
+        let picture = self.contexts.get_mut(&context).ok_or(ffi::VA_STATUS_ERROR_INVALID_CONTEXT)?;
+        if picture.target.is_none() || picture.profile != PROCESSING {
+            return Err(ffi::VA_STATUS_ERROR_OPERATION_FAILED);
+        }
+        picture.pipeline = Some(pipeline);
+        Ok(())
+    }
+
+    /// Scales and converts a decoded picture into the target surface, on
+    /// the video enhancement engine.
+    fn process(&mut self, target_id: u32, picture: &Picture) -> i915_vdec::Result<()> {
+        use i915_vdec::Error::{Invalid, Unsupported};
+        let pipeline = picture.pipeline.ok_or(Invalid("no pipeline parameters"))?;
+        if pipeline.source == target_id {
+            return Err(Invalid("processing a surface into itself"));
+        }
+        let (rgb, out_width, out_height) = match self.surfaces.get(&target_id) {
+            Some(t) => (t.rgb, t.width, t.height),
+            None => return Err(Invalid("unknown target surface")),
+        };
+        // Storage for the result.
+        let pitch = (out_width * 4).next_multiple_of(64);
+        if rgb {
+            if self.surfaces.get(&target_id).is_some_and(|t| t.converted.is_none()) {
+                let buffer = self.dev.create_bo((pitch as u64 * out_height as u64).next_multiple_of(4096))?;
+                if let Some(t) = self.surfaces.get_mut(&target_id) {
+                    t.converted = Some((buffer, pitch));
+                }
+            }
+        } else if self.surfaces.get(&target_id).is_some_and(|t| t.h264.is_none()) {
+            let surface = Surface::new(&self.dev, out_width, out_height)?;
+            if let Some(t) = self.surfaces.get_mut(&target_id) {
+                t.h264 = Some(surface);
+            }
+        }
+        let source = self.surfaces.get(&pipeline.source).ok_or(Invalid("unknown source surface"))?;
+        let target = self.surfaces.get(&target_id).ok_or(Invalid("unknown target surface"))?;
+        // The decoded picture: Y-tiled NV12, 8 bits.
+        let (buffer, layout, (width, height)) = match (&source.av1, &source.h264) {
+            (Some((decoded, _)), _) if decoded.bit_depth() == 8 => {
+                let (buffer, layout) = decoded.surface();
+                (buffer, layout, decoded.size())
+            }
+            (Some(_), _) => return Err(Unsupported("processing of 10-bit pictures")),
+            (None, Some(surface)) => {
+                let size = (source.width.min(surface.layout.width), source.height.min(surface.layout.height));
+                (surface.picture(), &surface.layout, size)
+            }
+            (None, None) => return Err(Invalid("source surface holds no picture")),
+        };
+        let visible = match pipeline.region {
+            Some((w, h)) => (w.min(width), h.min(height)),
+            None => (width, height),
+        };
+        if !self.scratch.as_ref().is_some_and(|s| s.fits(layout, out_height)) {
+            self.scratch = Some(Scratch::new(&self.dev, layout, out_height)?);
+        }
+        let scratch = self.scratch.as_ref().ok_or(Invalid("no working buffers"))?;
+        let destination = match (&target.converted, &target.h264) {
+            (Some((buffer, pitch)), _) if rgb => {
+                sfc::Target { buffer, width: out_width, height: out_height, pitch: *pitch, output: Output::Bgra, tiled: false }
+            }
+            (_, Some(surface)) => sfc::Target {
+                buffer: surface.picture(),
+                width: out_width,
+                height: out_height,
+                pitch: surface.layout.pitch,
+                output: Output::Nv12 { chroma_row: surface.layout.aligned_height },
+                tiled: true,
+            },
+            _ => return Err(Invalid("target surface has no storage")),
+        };
+        sfc::convert(&self.dev, &self.ctx, buffer, layout, visible, &destination, scratch)?;
+        if let Some(t) = self.surfaces.get_mut(&target_id) {
+            t.stale = true;
+        }
+        Ok(())
     }
 
     /// Gives the target and every reference of an H.264 picture its storage.
@@ -675,13 +791,13 @@ impl Driver {
         if width == 0 || height == 0 || width > MAX_SIZE || height > MAX_SIZE {
             return Err(ffi::VA_STATUS_ERROR_INVALID_PARAMETER);
         }
-        let sample = match fourcc {
-            ffi::VA_FOURCC_NV12 => 1,
-            ffi::VA_FOURCC_P010 => 2,
+        let (w, h) = (width as usize, height as usize);
+        let size = match fourcc {
+            ffi::VA_FOURCC_NV12 => w * h + 2 * w.div_ceil(2) * h.div_ceil(2),
+            ffi::VA_FOURCC_P010 => 2 * (w * h + 2 * w.div_ceil(2) * h.div_ceil(2)),
+            ffi::VA_FOURCC_BGRA | ffi::VA_FOURCC_BGRX => 4 * w * h,
             _ => return Err(ffi::VA_STATUS_ERROR_INVALID_IMAGE_FORMAT),
         };
-        let (w, h) = (width as usize, height as usize);
-        let size = sample * (w * h + 2 * w.div_ceil(2) * h.div_ceil(2));
         let buffer = self.create_buffer(ffi::VABufferType_VAImageBufferType, size, 1, None)?;
         let id = self.id();
         self.images.insert(id, Image { buffer, fourcc, width, height });
@@ -692,6 +808,7 @@ impl Driver {
     pub fn surface_fourcc(&self, id: u32) -> Outcome<u32> {
         let target = self.surfaces.get(&id).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
         Ok(match &target.av1 {
+            _ if target.rgb => ffi::VA_FOURCC_BGRA,
             Some((decoded, _)) if decoded.bit_depth() > 8 => ffi::VA_FOURCC_P010,
             _ => ffi::VA_FOURCC_NV12,
         })
@@ -737,6 +854,30 @@ impl Driver {
     pub fn get_image(&mut self, surface: u32, image: u32) -> Outcome<()> {
         let image = self.images.get(&image).ok_or(ffi::VA_STATUS_ERROR_INVALID_IMAGE)?;
         let (fourcc, width, height, buffer) = (image.fourcc, image.width as usize, image.height as usize, image.buffer);
+        let rgb_image = fourcc == ffi::VA_FOURCC_BGRA || fourcc == ffi::VA_FOURCC_BGRX;
+        let target = self.surfaces.get(&surface).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
+        if target.rgb != rgb_image {
+            return Err(ffi::VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
+        }
+        if rgb_image {
+            // Rows of four bytes per pixel; a surface never written is black.
+            let mut out = vec![0u8; 4 * width * height];
+            if let Some((picture, pitch)) = &target.converted {
+                let mut rows = vec![0u8; picture.size() as usize];
+                let read = picture.map().and_then(|map| map.read(0, &mut rows));
+                read.map_err(|e| {
+                    log("surface read", &e);
+                    ffi::VA_STATUS_ERROR_OPERATION_FAILED
+                })?;
+                let bytes = 4 * width.min(target.width as usize);
+                for (from, to) in rows.chunks(*pitch as usize).zip(out.chunks_mut(4 * width)).take(target.height as usize) {
+                    to[..bytes].copy_from_slice(&from[..bytes]);
+                }
+            }
+            let buffer = self.buffers.get(&buffer).ok_or(ffi::VA_STATUS_ERROR_INVALID_BUFFER)?;
+            buffer.memory.fill(&out);
+            return Ok(());
+        }
         let (pixels, have_width, have_height, sample) = self.picture(surface)?;
         let wanted = if fourcc == ffi::VA_FOURCC_P010 { 2 } else { 1 };
         if have_width > 0 && sample != wanted {
@@ -773,6 +914,24 @@ impl Driver {
     /// and follows what is decoded into the surface afterwards.
     pub fn export_surface(&mut self, surface: u32) -> Outcome<Exported> {
         let fourcc = self.surface_fourcc(surface)?;
+        if fourcc == ffi::VA_FOURCC_BGRA {
+            // The converter wrote this buffer in a plain layout: no copy.
+            let target = self.surfaces.get(&surface).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
+            let (buffer, pitch) = target.converted.as_ref().ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
+            let fd = buffer.export_dmabuf().map_err(|e| {
+                log("export", &e);
+                ffi::VA_STATUS_ERROR_OPERATION_FAILED
+            })?;
+            return Ok(Exported {
+                fd,
+                fourcc,
+                width: target.width,
+                height: target.height,
+                pitch: *pitch,
+                chroma: 0,
+                size: buffer.size() as u32,
+            });
+        }
         let sample = if fourcc == ffi::VA_FOURCC_P010 { 2 } else { 1 };
         let target = self.surfaces.get(&surface).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
         let (width, height) = (target.width as usize, target.height as usize);
