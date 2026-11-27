@@ -10,10 +10,17 @@
 //! streams. A caller with other choices is refused.
 
 use crate::batch::Batch;
+use crate::brc::{self, BrcParams, RateControl};
 use crate::drm::{Bo, Context, Device, Map, Waiter};
 use crate::error::{Error, Result};
 use crate::hevcenc_tables as tables;
 use crate::surface::{Nv12Layout, TileWrite};
+
+const HUC_FW_HEVC_BRC_INIT: u32 = 0x8;
+const HUC_FW_HEVC_BRC_UPDATE: u32 = 0x9;
+const STREAM_BYTES_REG: u32 = 0x28a0;
+const SLBB_PIC_OFF: usize = 0x28;
+const SLBB_SLICE_OFF: usize = 0x218;
 
 const TIMEOUT_NS: i64 = 5_000_000_000;
 const MFX_WAIT: u32 = 0x6800_0100;
@@ -76,6 +83,21 @@ impl Pending {
     }
 }
 
+struct HevcBrc {
+    params: BrcParams,
+    needs_init: bool,
+    frame_num: u32,
+    history: Bo,
+    const_intra: Bo,
+    const_inter: Bo,
+    bytecount: Bo,
+    scratch6: Bo,
+    scratch9: Bo,
+    scratch10: Bo,
+    scratch11: Bo,
+    dmem_out: Bo,
+}
+
 pub struct HevcEncoder {
     dev: Device,
     ctx: Context,
@@ -91,6 +113,8 @@ pub struct HevcEncoder {
     records: Bo,
     statistics: Bo,
     small: [Bo; 2],
+    /// Optional HuC bitrate control state (CBR / VBR).
+    brc: Option<HevcBrc>,
 }
 
 impl HevcEncoder {
@@ -122,12 +146,56 @@ impl HevcEncoder {
             records: dev.create_bo(ctbs * 6144 + 65536 + RECORDS_START)?,
             statistics: dev.create_bo(ctbs * 512 + 16384)?,
             small: [dev.create_bo(16384)?, dev.create_bo(16384)?],
+            brc: None,
             layout,
             quarter,
             eighth,
             ctx,
             dev,
         })
+    }
+
+    /// Configures hardware bitrate control (CQP, CBR, or VBR). CBR and VBR
+    /// require authenticated HuC firmware (`Device::huc_status() == true`).
+    pub fn set_rate_control(&mut self, rc: RateControl, frame_rate: (u32, u32), keyint: u32) -> Result<()> {
+        let resolved = rc.resolve(frame_rate, keyint)?;
+        let Some(params) = resolved else {
+            self.brc = None;
+            return Ok(());
+        };
+        if !self.dev.huc_status() {
+            return Err(Error::Unsupported("HuC firmware not authenticated for hardware bitrate control"));
+        }
+        if let Some(brc) = &mut self.brc {
+            if brc.params == params {
+                return Ok(());
+            }
+            brc.params = params;
+            brc.needs_init = true;
+            brc.frame_num = 0;
+            brc.history = zeroed_bo(&self.dev, 8192)?;
+            brc.bytecount = zeroed_bo(&self.dev, 4096)?;
+            return Ok(());
+        }
+        let const_intra = zeroed_bo(&self.dev, 4096)?;
+        const_intra.map()?.write(0, &brc::tables::HEVC_CONST_INTRA)?;
+        let const_inter = zeroed_bo(&self.dev, 4096)?;
+        const_inter.map()?.write(0, &brc::tables::HEVC_CONST_INTER)?;
+        self.brc = Some(HevcBrc {
+            params,
+            needs_init: true,
+            frame_num: 0,
+            history: zeroed_bo(&self.dev, 8192)?,
+            const_intra,
+            const_inter,
+            bytecount: zeroed_bo(&self.dev, 4096)?,
+            scratch6: self.dev.create_bo(16384)?,
+            scratch9: self.dev.create_bo(131072)?,
+            scratch10: self.dev.create_bo(65536)?,
+            scratch11: self.dev.create_bo(4 << 20)?,
+            dmem_out: self.dev.create_bo(4096)?,
+        });
+        Ok(())
     }
 
     /// The frame size the encoder was made for.
@@ -184,7 +252,8 @@ impl HevcEncoder {
     /// frame does not need). Returns the stream written.
     pub fn encode_stateless(&mut self, nv12: &[u8], settings: &FrameSettings, current: &Reconstruction, previous: Option<&Reconstruction>) -> Result<Vec<u8>> {
         let source = self.upload(nv12)?;
-        let pending = self.submit_surface(&source, &self.layout, settings, current, previous)?;
+        let layout = self.layout;
+        let pending = self.submit_surface(&source, &layout, settings, current, previous)?;
         self.finish_with(pending, |map, count| {
             let mut stream = vec![0u8; count];
             map.read(0, &mut stream)?;
@@ -195,7 +264,7 @@ impl HevcEncoder {
     /// Queues one frame directly from a Y-tiled NV12 GPU buffer `source`
     /// laid out as `source_layout`, without waiting for the GPU.
     pub fn submit_surface(
-        &self,
+        &mut self,
         source: &Bo,
         source_layout: &Nv12Layout,
         settings: &FrameSettings,
@@ -225,9 +294,110 @@ impl HevcEncoder {
         let qp = settings.qp;
         let (l, q, e, s) = (self.layout, self.quarter, self.eighth, *source_layout);
         let by_qp = if intra { &tables::BY_QP_INTRA[qp as usize] } else { &tables::BY_QP_PREDICTED[qp as usize] };
-        let dims = |width: u32, height: u32| (height - 1) << 18 | (width - 1) << 4;
-        let pitch_bits = |pitch: u32| (pitch - 1) << 3 | 3;
         let extent = (l.height - 1) << 16 | (l.width - 1);
+
+        // Build CMD1, HCP_PIC_STATE, CMD2, HCP_SLICE_STATE, and headers once:
+        // emitted inline for CQP, or placed into `slbb_in` for HuC BRC to patch.
+        let mut cmd1 = if intra { tables::CMD1_INTRA } else { tables::CMD1_PREDICTED };
+        cmd1[14] = by_qp[0];
+        let mut pic_state = if intra { tables::PIC_STATE_INTRA } else { tables::PIC_STATE_PREDICTED };
+        pic_state[1] = (pic_state[1] & 0x8000) | (l.height / 8 - 1) << 16 | (l.width / 8 - 1);
+        pic_state[19] = (pic_state[19] & !0xff00) | qp << 8;
+        let mut cmd2 = if intra { tables::CMD2_INTRA } else { tables::CMD2_PREDICTED };
+        cmd2[1] = extent;
+        (cmd2[6], cmd2[26], cmd2[27]) = (by_qp[1], by_qp[2], by_qp[3]);
+        if !intra {
+            let byte = |v: i32| v.clamp(-128, 127) as u8 as u32;
+            let (d, n) = (byte(settings.poc.wrapping_sub(settings.reference_poc)), byte(settings.poc));
+            cmd2[3] = d | d << 8 | n << 16 | n << 24;
+            cmd2[4] = (cmd2[4] & 0xffff_0000) | n | n << 8;
+        }
+        let mut slice_state = if intra { tables::SLICE_STATE_INTRA } else { tables::SLICE_STATE_PREDICTED };
+        let temporal = !intra && settings.temporal_mvp && !settings.reference_intra;
+        slice_state[3] = (slice_state[3] & 0x1f) | qp << 6 | (temporal as u32) << 5;
+        (slice_state[9], slice_state[10]) = (by_qp[4], by_qp[5]);
+
+        let brc_frame = if let Some(brc) = &self.brc {
+            // In BRC mode ffmpeg sets `cu_qp_delta_enabled_flag = 1` and
+            // `diff_cu_qp_delta_depth = 3` in the PPS; mirror that in HCP_PIC_STATE dw4.
+            pic_state[4] |= 0xe0;
+            cmd2[16] = 0x0f00_0000 | ((brc.params.max_qp as u32) << 8) | (brc.params.min_qp as u32);
+            let mut slbb_bytes = vec![0u8; 8192];
+            let write_words = |buf: &mut [u8], byte_off: usize, words: &[u32]| {
+                for (i, &w) in words.iter().enumerate() {
+                    let at = byte_off + i * 4;
+                    buf[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                }
+            };
+            // +0x00: HCP_PIPE_MODE_SELECT (0x1e05 = BRC enabled) + MI_BB_END
+            write_words(&mut slbb_bytes, 0x00, &[MFX_WAIT, header(0x7380_0000, 7), 0x1e05, 0, 0, 0, 0, 0, MFX_WAIT, 0x0500_0000]);
+            // +0x28: VDENC_CMD1 (31 dw) + HCP_PIC_STATE (41 dw) + VDENC_CMD2 (51 dw) + MI_BB_END (1 dw)
+            write_words(&mut slbb_bytes, SLBB_PIC_OFF, &cmd1);
+            write_words(&mut slbb_bytes, SLBB_PIC_OFF + cmd1.len() * 4, &pic_state);
+            write_words(&mut slbb_bytes, SLBB_PIC_OFF + (cmd1.len() + pic_state.len()) * 4, &cmd2);
+            write_words(&mut slbb_bytes, SLBB_PIC_OFF + (cmd1.len() + pic_state.len() + cmd2.len()) * 4, &[0x0500_0000]);
+            // +0x218: HCP_SLICE_STATE + HCP_PAK_INSERT_OBJECT (headers) + VDENC_WEIGHTSOFFSETS_STATE + MI_BB_END
+            let mut slice_words = Vec::with_capacity(64);
+            slice_words.extend_from_slice(&slice_state);
+            const LAST_HEADER: u32 = 1 << 2;
+            const ESCAPE: u32 = 1 << 3;
+            for h in settings.headers {
+                let flags = if h.slice { LAST_HEADER | ESCAPE | (h.bits.div_ceil(8) as u32).min(15) << 4 } else { 0 };
+                push_insert(&mut slice_words, &h.data, h.bits, flags);
+            }
+            slice_words.extend_from_slice(&[header(0x7088_0000, 3), 0x1_0001, 0x1_0001, 0x0500_0000]);
+            let slbb_end = SLBB_SLICE_OFF + slice_words.len() * 4;
+            if slbb_end > slbb_bytes.len() {
+                return Err(Error::Invalid("HEVC headers exceed HuC 2nd-level batch buffer"));
+            }
+            write_words(&mut slbb_bytes, SLBB_SLICE_OFF, &slice_words);
+
+            let slbb_in = zeroed_bo(&self.dev, 81920)?;
+            slbb_in.map()?.write(0, &slbb_bytes)?;
+            let slbb_out = zeroed_bo(&self.dev, 81920)?;
+
+            let init_dmem = if brc.needs_init {
+                let bo = zeroed_bo(&self.dev, 4096)?;
+                bo.map()?.write(0, &build_hevc_init_dmem(&brc.params, self.size.0, self.size.1))?;
+                Some(bo)
+            } else {
+                None
+            };
+            let upd_len = (slbb_end.max(0x5d4) as u16) as u32;
+            let upd_p0 = zeroed_bo(&self.dev, 4096)?;
+            upd_p0.map()?.write(
+                0,
+                &build_hevc_update_dmem(
+                    &brc.params,
+                    brc.frame_num + 1,
+                    intra,
+                    settings.poc,
+                    (!intra && !settings.reference_intra).then_some(settings.reference_poc),
+                    self.size.0,
+                    self.size.1,
+                    upd_len,
+                    0,
+                ),
+            )?;
+            let upd_p1 = zeroed_bo(&self.dev, 4096)?;
+            upd_p1.map()?.write(
+                0,
+                &build_hevc_update_dmem(
+                    &brc.params,
+                    brc.frame_num + 1,
+                    intra,
+                    settings.poc,
+                    (!intra && !settings.reference_intra).then_some(settings.reference_poc),
+                    self.size.0,
+                    self.size.1,
+                    upd_len,
+                    1,
+                ),
+            )?;
+            Some((init_dmem, upd_p0, upd_p1, slbb_in, slbb_out))
+        } else {
+            None
+        };
 
         fn put<'a>(b: &mut Batch<'a>, w: &mut [u32], at: usize, bo: &'a Bo, write: bool, attr: Option<u32>) -> Result<()> {
             let [lo, hi] = b.addr(bo, 0, write)?;
@@ -237,167 +407,349 @@ impl HevcEncoder {
             }
             Ok(())
         }
+
+        struct PassCtx<'a> {
+            intra: bool,
+            poc: i32,
+            reference_poc: i32,
+            extent: u32,
+            l: Nv12Layout,
+            q: Nv12Layout,
+            e: Nv12Layout,
+            s: Nv12Layout,
+            by_qp: &'a [u32; 10],
+            source: &'a Bo,
+            current: &'a Reconstruction,
+            previous: Option<&'a Reconstruction>,
+            rows: &'a [Bo; 3],
+            columns: &'a [Bo; 3],
+            reports: &'a [Bo; 4],
+            packing: &'a Bo,
+            records: &'a Bo,
+            statistics: &'a Bo,
+            small: &'a [Bo; 2],
+            output: &'a Bo,
+            status: &'a Bo,
+            cmd1: &'a [u32; 31],
+            pic_state: &'a [u32; 41],
+            cmd2: &'a [u32; 51],
+            slice_state: &'a [u32; 13],
+            headers: &'a [Header],
+        }
+
+        fn emit_encode_pass<'a>(c: &PassCtx<'a>, b: &mut Batch<'a>, slbb: Option<&'a Bo>) -> Result<()> {
+            let (l, q, e, s) = (c.l, c.q, c.e, c.s);
+            let dims = |width: u32, height: u32| (height - 1) << 18 | (width - 1) << 4;
+            let pitch_bits = |pitch: u32| (pitch - 1) << 3 | 3;
+            let pipe_mode = if slbb.is_some() { 0x1e05 } else { 0x1c05 };
+
+            b.emit(&[header(0x708b_0000, 2), 2]);
+            b.emit(&[header(0x738a_0000, 3), 1, 0]);
+            b.emit(&[MFX_WAIT, header(0x7380_0000, 7), pipe_mode, 0, 0, 0, 0, 0, MFX_WAIT]);
+            // HCP_SURFACE_STATE: source, reconstruction, references.
+            for (id, pitch, chroma_row) in [(1, s.pitch, s.aligned_height), (0, l.pitch, l.aligned_height), (5, l.pitch, l.aligned_height)] {
+                b.emit(&[header(0x7381_0000, 5), id << 28 | (pitch - 1), 0x2000_0000 | chroma_row, chroma_row << 16, 0]);
+            }
+
+            // HCP_PIPE_BUF_ADDR_STATE.
+            let mut w = [0u32; 121];
+            w[0] = header(0x7382_0000, 121);
+            put(b, &mut w, 1, &c.current.full, true, Some(ATTR_SURFACE))?;
+            (w[4], w[6]) = (0x4000, ROWSTORE_CACHE);
+            put(b, &mut w, 7, &c.rows[0], true, Some(ATTR_BUFFER))?;
+            put(b, &mut w, 10, &c.columns[0], true, Some(ATTR_BUFFER))?;
+            w[15] = ROWSTORE_CACHE;
+            put(b, &mut w, 16, &c.rows[1], true, Some(ATTR_SURFACE))?;
+            put(b, &mut w, 19, &c.columns[1], true, Some(ATTR_SURFACE))?;
+            (w[22], w[24]) = (0x14000, ROWSTORE_CACHE);
+            put(b, &mut w, 25, &c.rows[2], true, Some(ATTR_SURFACE))?;
+            put(b, &mut w, 28, &c.columns[2], true, Some(ATTR_SURFACE))?;
+            put(b, &mut w, 31, &c.current.motion, true, Some(ATTR_SURFACE))?;
+            if let Some(previous) = c.previous {
+                put(b, &mut w, 37, &previous.full, false, None)?;
+                put(b, &mut w, 66, &previous.motion, false, None)?;
+            }
+            w[53] = ATTR_BUFFER;
+            put(b, &mut w, 54, c.source, false, Some(ATTR_SURFACE))?;
+            put(b, &mut w, 57, &c.reports[0], true, Some(ATTR_SURFACE))?;
+            put(b, &mut w, 60, &c.reports[1], true, Some(ATTR_SURFACE))?;
+            put(b, &mut w, 63, &c.reports[2], true, Some(ATTR_SURFACE))?;
+            w[82] = ATTR_SURFACE;
+            (w[95], w[97]) = (0x1c000, ROWSTORE_CACHE);
+            put(b, &mut w, 98, &c.reports[3], true, Some(ATTR_SURFACE))?;
+            put(b, &mut w, 101, c.packing, true, Some(ATTR_BUFFER))?;
+            b.emit(&w);
+
+            // HCP_IND_OBJ_BASE_ADDR_STATE: the encoder's block records in, the stream out.
+            let mut w = [0u32; 29];
+            w[0] = header(0x7383_0000, 29);
+            let [lo, hi] = b.addr(c.records, RECORDS_START, true)?;
+            (w[6], w[7], w[8]) = (lo, hi, ATTR_SURFACE);
+            put(b, &mut w, 9, c.output, true, Some(ATTR_BUFFER))?;
+            let [lo, hi] = b.bound(c.output, c.output.size() - RECORDS_START)?;
+            (w[12], w[13]) = (lo, hi);
+            b.emit(&w);
+            for command in tables::FQM.iter() {
+                b.emit(command);
+            }
+            for command in tables::QM.iter() {
+                b.emit(command);
+            }
+
+            // VDENC_PIPE_MODE_SELECT and its surfaces.
+            b.emit(&[header(0x7080_0000, 6), 0x0122_8080, 0x002b_030a, 0x0401_0303, 0, 0]);
+            b.emit(&[header(0x7081_0000, 6), 0, dims(l.width, l.height) | 8, 0x2070_0000 | pitch_bits(s.pitch), s.aligned_height, s.aligned_height]);
+            b.emit(&[header(0x7082_0000, 6), 0, dims(l.width, l.height), 0x2000_0000 | pitch_bits(l.pitch), l.aligned_height, l.aligned_height]);
+            b.emit(&[
+                header(0x7083_0000, 10),
+                0,
+                dims(e.width, q.aligned_height),
+                0x2000_0000 | pitch_bits(e.pitch),
+                q.aligned_height,
+                q.aligned_height,
+                dims(q.width, q.aligned_height),
+                0x2000_0000 | pitch_bits(q.pitch),
+                q.aligned_height,
+                q.aligned_height,
+            ]);
+            // VDENC_PIPE_BUF_ADDR_STATE.
+            let mut w = [0u32; 71];
+            w[0] = header(0x7084_0000, 71);
+            put(b, &mut w, 10, c.source, false, Some(ATTR_SURFACE))?;
+            (w[16], w[18]) = (0x1c800, ROWSTORE_CACHE);
+            match c.previous {
+                Some(previous) => {
+                    put(b, &mut w, 1, &previous.eighth, false, Some(ATTR_BUFFER))?;
+                    put(b, &mut w, 19, &previous.motion, false, Some(ATTR_BUFFER))?;
+                    put(b, &mut w, 22, &previous.full, false, Some(ATTR_BUFFER))?;
+                    put(b, &mut w, 37, &previous.quarter, false, Some(ATTR_BUFFER))?;
+                }
+                None => put(b, &mut w, 19, &c.current.motion, true, Some(ATTR_BUFFER))?,
+            }
+            put(b, &mut w, 34, c.statistics, true, Some(ATTR_SURFACE))?;
+            put(b, &mut w, 46, c.records, true, Some(ATTR_BUFFER))?;
+            put(b, &mut w, 49, &c.current.eighth, true, Some(ATTR_BUFFER))?;
+            put(b, &mut w, 52, &c.current.quarter, true, Some(ATTR_BUFFER))?;
+            w[61] = 0xc0;
+            put(b, &mut w, 62, &c.small[0], true, Some(ATTR_BUFFER))?;
+            put(b, &mut w, 65, &c.small[1], true, None)?;
+            b.emit(&w);
+
+            if let Some(slbb_bo) = slbb {
+                brc::emit_bb_start_2nd(b, slbb_bo, SLBB_PIC_OFF as u64)?;
+            } else {
+                b.emit(c.cmd1);
+                b.emit(c.pic_state);
+                b.emit(c.cmd2);
+            }
+            b.emit(if c.intra { &tables::RDOQ_INTRA } else { &tables::RDOQ_PREDICTED });
+            if !c.intra {
+                // HCP_REF_IDX_STATE for both lists: the one reference.
+                let distance = c.poc.wrapping_sub(c.reference_poc).clamp(-128, 127) as u8 as u32;
+                for list in 0..2 {
+                    let mut w = [0u32; 18];
+                    (w[0], w[1], w[2]) = (header(0x7392_0000, 18), list, distance | 1 << 15);
+                    b.emit(&w);
+                }
+            }
+            if let Some(slbb_bo) = slbb {
+                brc::emit_bb_start_2nd(b, slbb_bo, SLBB_SLICE_OFF as u64)?;
+            } else {
+                b.emit(c.slice_state);
+                const LAST_HEADER: u32 = 1 << 2;
+                const ESCAPE: u32 = 1 << 3;
+                for h in c.headers {
+                    let flags = if h.slice { LAST_HEADER | ESCAPE | (h.bits.div_ceil(8) as u32).min(15) << 4 } else { 0 };
+                    insert(b, &h.data, h.bits, flags);
+                }
+                b.emit(&[header(0x7088_0000, 3), 0x1_0001, 0x1_0001]);
+            }
+
+            let mut w = if c.intra { tables::WALKER_INTRA } else { tables::WALKER_PREDICTED };
+            w[2] = l.width.div_ceil(64) << 16 | l.height.div_ceil(64);
+            w[5] = c.extent;
+            w[12..16].copy_from_slice(&c.by_qp[6..10]);
+            b.emit(&w);
+            b.emit(&[header(0x7780_0000, 2), 0x2_001a]);
+            b.emit(&[0x26 << 23 | 0x80 | 2, 0, 0, 0]);
+            b.emit(&[header(0x7780_0000, 2), 0x1_0011]);
+            b.emit(&[0x26 << 23 | 0x80 | 2, 0, 0, 0]);
+            brc::emit_store_reg(b, STREAM_BYTES_REG, c.status, 0)?;
+            Ok(())
+        }
+
+        let pctx = PassCtx {
+            intra,
+            poc: settings.poc,
+            reference_poc: settings.reference_poc,
+            extent,
+            l,
+            q,
+            e,
+            s,
+            by_qp,
+            source,
+            current,
+            previous,
+            rows: &self.rows,
+            columns: &self.columns,
+            reports: &self.reports,
+            packing: &self.packing,
+            records: &self.records,
+            statistics: &self.statistics,
+            small: &self.small,
+            output: &output,
+            status: &status,
+            cmd1: &cmd1,
+            pic_state: &pic_state,
+            cmd2: &cmd2,
+            slice_state: &slice_state,
+            headers: settings.headers,
+        };
+
         let mut batch = Batch::new();
         let b = &mut batch;
         b.emit(&[0x1d << 23, 0x0300_0300]); // wake the power wells of both pipelines
         b.emit(&[0x26 << 23 | 0x80 | 2, 0, 0, 0]);
-        b.emit(&[header(0x708b_0000, 2), 2]);
-        b.emit(&[header(0x738a_0000, 3), 1, 0]);
-        b.emit(&[MFX_WAIT, header(0x7380_0000, 7), 0x1c05, 0, 0, 0, 0, 0, MFX_WAIT]);
-        // HCP_SURFACE_STATE: source, reconstruction, references.
-        for (id, pitch, chroma_row) in [(1, s.pitch, s.aligned_height), (0, l.pitch, l.aligned_height), (5, l.pitch, l.aligned_height)] {
-            b.emit(&[header(0x7381_0000, 5), id << 28 | (pitch - 1), 0x2000_0000 | chroma_row, chroma_row << 16, 0]);
-        }
 
-        // HCP_PIPE_BUF_ADDR_STATE.
-        let mut w = [0u32; 121];
-        w[0] = header(0x7382_0000, 121);
-        put(b, &mut w, 1, &current.full, true, Some(ATTR_SURFACE))?;
-        (w[4], w[6]) = (0x4000, ROWSTORE_CACHE);
-        put(b, &mut w, 7, &self.rows[0], true, Some(ATTR_BUFFER))?;
-        put(b, &mut w, 10, &self.columns[0], true, Some(ATTR_BUFFER))?;
-        w[15] = ROWSTORE_CACHE;
-        put(b, &mut w, 16, &self.rows[1], true, Some(ATTR_SURFACE))?;
-        put(b, &mut w, 19, &self.columns[1], true, Some(ATTR_SURFACE))?;
-        (w[22], w[24]) = (0x14000, ROWSTORE_CACHE);
-        put(b, &mut w, 25, &self.rows[2], true, Some(ATTR_SURFACE))?;
-        put(b, &mut w, 28, &self.columns[2], true, Some(ATTR_SURFACE))?;
-        put(b, &mut w, 31, &current.motion, true, Some(ATTR_SURFACE))?;
-        if let Some(previous) = previous {
-            put(b, &mut w, 37, &previous.full, false, None)?;
-            put(b, &mut w, 66, &previous.motion, false, None)?;
-        }
-        w[53] = ATTR_BUFFER;
-        put(b, &mut w, 54, source, false, Some(ATTR_SURFACE))?;
-        put(b, &mut w, 57, &self.reports[0], true, Some(ATTR_SURFACE))?;
-        put(b, &mut w, 60, &self.reports[1], true, Some(ATTR_SURFACE))?;
-        put(b, &mut w, 63, &self.reports[2], true, Some(ATTR_SURFACE))?;
-        w[82] = ATTR_SURFACE;
-        (w[95], w[97]) = (0x1c000, ROWSTORE_CACHE);
-        put(b, &mut w, 98, &self.reports[3], true, Some(ATTR_SURFACE))?;
-        put(b, &mut w, 101, &self.packing, true, Some(ATTR_BUFFER))?;
-        b.emit(&w);
-
-        // HCP_IND_OBJ_BASE_ADDR_STATE: the encoder's block records in, the stream out.
-        let mut w = [0u32; 29];
-        w[0] = header(0x7383_0000, 29);
-        let [lo, hi] = b.addr(&self.records, RECORDS_START, true)?;
-        (w[6], w[7], w[8]) = (lo, hi, ATTR_SURFACE);
-        put(b, &mut w, 9, &output, true, Some(ATTR_BUFFER))?;
-        let [lo, hi] = b.bound(&output, output.size() - RECORDS_START)?;
-        (w[12], w[13]) = (lo, hi);
-        b.emit(&w);
-        for command in tables::FQM.iter() {
-            b.emit(command);
-        }
-        for command in tables::QM.iter() {
-            b.emit(command);
-        }
-
-        // VDENC_PIPE_MODE_SELECT and its surfaces: source, reference, and
-        // the reference at an eighth and a quarter of the size.
-        b.emit(&[header(0x7080_0000, 6), 0x0122_8080, 0x002b_030a, 0x0401_0303, 0, 0]);
-        b.emit(&[header(0x7081_0000, 6), 0, dims(l.width, l.height) | 8, 0x2070_0000 | pitch_bits(s.pitch), s.aligned_height, s.aligned_height]);
-        b.emit(&[header(0x7082_0000, 6), 0, dims(l.width, l.height), 0x2000_0000 | pitch_bits(l.pitch), l.aligned_height, l.aligned_height]);
-        b.emit(&[
-            header(0x7083_0000, 10),
-            0,
-            dims(e.width, q.aligned_height),
-            0x2000_0000 | pitch_bits(e.pitch),
-            q.aligned_height,
-            q.aligned_height,
-            dims(q.width, q.aligned_height),
-            0x2000_0000 | pitch_bits(q.pitch),
-            q.aligned_height,
-            q.aligned_height,
-        ]);
-        // VDENC_PIPE_BUF_ADDR_STATE.
-        let mut w = [0u32; 71];
-        w[0] = header(0x7084_0000, 71);
-        put(b, &mut w, 10, source, false, Some(ATTR_SURFACE))?;
-        (w[16], w[18]) = (0x1c800, ROWSTORE_CACHE);
-        match previous {
-            Some(previous) => {
-                put(b, &mut w, 1, &previous.eighth, false, Some(ATTR_BUFFER))?;
-                put(b, &mut w, 19, &previous.motion, false, Some(ATTR_BUFFER))?;
-                put(b, &mut w, 22, &previous.full, false, Some(ATTR_BUFFER))?;
-                put(b, &mut w, 37, &previous.quarter, false, Some(ATTR_BUFFER))?;
+        if let (Some(brc), Some((init_dmem, upd_p0, upd_p1, slbb_in, slbb_out))) = (self.brc.as_ref(), brc_frame.as_ref()) {
+            if let Some(init_bo) = init_dmem {
+                brc::emit_huc(b, HUC_FW_HEVC_BRC_INIT, init_bo, 0xc0, &[(0, &brc.history, true)])?;
             }
-            None => put(b, &mut w, 19, &current.motion, true, Some(ATTR_BUFFER))?,
-        }
-        put(b, &mut w, 34, &self.statistics, true, Some(ATTR_SURFACE))?;
-        put(b, &mut w, 46, &self.records, true, Some(ATTR_BUFFER))?;
-        put(b, &mut w, 49, &current.eighth, true, Some(ATTR_BUFFER))?;
-        put(b, &mut w, 52, &current.quarter, true, Some(ATTR_BUFFER))?;
-        w[61] = 0xc0;
-        put(b, &mut w, 62, &self.small[0], true, Some(ATTR_BUFFER))?;
-        put(b, &mut w, 65, &self.small[1], true, None)?;
-        b.emit(&w);
-
-        // The encoder's two settings commands and the picture state, as
-        // captured, with the frame's size, quantiser and distances.
-        let mut w = if intra { tables::CMD1_INTRA } else { tables::CMD1_PREDICTED };
-        w[14] = by_qp[0];
-        b.emit(&w);
-        let mut w = if intra { tables::PIC_STATE_INTRA } else { tables::PIC_STATE_PREDICTED };
-        // (Size in 8x8 blocks; bit 15, which iHD sets, stays.)
-        w[1] = (w[1] & 0x8000) | (l.height / 8 - 1) << 16 | (l.width / 8 - 1);
-        w[19] = (w[19] & !0xff00) | qp << 8;
-        b.emit(&w);
-        let mut w = if intra { tables::CMD2_INTRA } else { tables::CMD2_PREDICTED };
-        w[1] = extent;
-        (w[6], w[26], w[27]) = (by_qp[1], by_qp[2], by_qp[3]);
-        if !intra {
-            // Distances in output order: to the reference, and from the
-            // start of the sequence, each as a signed byte.
-            let byte = |v: i32| v.clamp(-128, 127) as u8 as u32;
-            let (d, n) = (byte(settings.poc.wrapping_sub(settings.reference_poc)), byte(settings.poc));
-            w[3] = d | d << 8 | n << 16 | n << 24;
-            w[4] = (w[4] & 0xffff_0000) | n | n << 8;
-        }
-        b.emit(&w);
-        b.emit(if intra { &tables::RDOQ_INTRA } else { &tables::RDOQ_PREDICTED });
-        if !intra {
-            // HCP_REF_IDX_STATE for both lists: the one reference.
-            let distance = settings.poc.wrapping_sub(settings.reference_poc).clamp(-128, 127) as u8 as u32;
-            for list in 0..2 {
-                let mut w = [0u32; 18];
-                (w[0], w[1], w[2]) = (header(0x7392_0000, 18), list, distance | 1 << 15);
-                b.emit(&w);
-            }
-        }
-        // HCP_SLICE_STATE: one slice.
-        let mut w = if intra { tables::SLICE_STATE_INTRA } else { tables::SLICE_STATE_PREDICTED };
-        let temporal = !intra && settings.temporal_mvp && !settings.reference_intra;
-        w[3] = (w[3] & 0x1f) | qp << 6 | (temporal as u32) << 5;
-        (w[9], w[10]) = (by_qp[4], by_qp[5]);
-        b.emit(&w);
-
-        // The headers. (Escaped already: the hardware is to look for
-        // start codes to escape only behind the slice header.)
-        const LAST_HEADER: u32 = 1 << 2;
-        const ESCAPE: u32 = 1 << 3;
-        for h in settings.headers {
-            let flags = if h.slice { LAST_HEADER | ESCAPE | (h.bits.div_ceil(8) as u32).min(15) << 4 } else { 0 };
-            insert(b, &h.data, h.bits, flags);
+            let const_bo = if intra { &brc.const_intra } else { &brc.const_inter };
+            let huc_surfaces = [
+                (0, &brc.history, true),
+                (1, &self.statistics, true),
+                (2, &self.reports[3], true),
+                (3, slbb_in, false),
+                (4, const_bo, false),
+                (5, slbb_out, true),
+                (6, &brc.scratch6, true),
+                (7, &self.reports[1], true),
+                (8, &brc.bytecount, true),
+                (9, &brc.scratch9, true),
+                (10, &brc.scratch10, true),
+                (11, &brc.scratch11, true),
+                (15, &brc.dmem_out, true),
+            ];
+            // Pass 0: HuC BRC Update + HCP/VDEnc encode + store bitstream byte count
+            // into `brc.bytecount` (reg[8]), then run Pass 1 HuC Update so HuC records
+            // this frame's actual byte count into `brc.history` for subsequent frames.
+            brc::emit_huc(b, HUC_FW_HEVC_BRC_UPDATE, upd_p0, 0xc0, &huc_surfaces)?;
+            emit_encode_pass(&pctx, b, Some(slbb_out))?;
+            brc::emit_store_reg(b, STREAM_BYTES_REG, &brc.bytecount, 0)?;
+            b.emit(&[0x26 << 23 | 0x80 | 2, 0, 0, 0]);
+            brc::emit_huc(b, HUC_FW_HEVC_BRC_UPDATE, upd_p1, 0xc0, &huc_surfaces)?;
+        } else {
+            emit_encode_pass(&pctx, b, None)?;
         }
 
-        b.emit(&[header(0x7088_0000, 3), 0x1_0001, 0x1_0001]);
-        let mut w = if intra { tables::WALKER_INTRA } else { tables::WALKER_PREDICTED };
-        w[2] = l.width.div_ceil(64) << 16 | l.height.div_ceil(64);
-        w[5] = extent;
-        w[12..16].copy_from_slice(&by_qp[6..10]);
-        b.emit(&w);
-        b.emit(&[header(0x7780_0000, 2), 0x2_001a]);
-        b.emit(&[0x26 << 23 | 0x80 | 2, 0, 0, 0]);
-        b.emit(&[header(0x7780_0000, 2), 0x1_0011]);
-        b.emit(&[0x26 << 23 | 0x80 | 2, 0, 0, 0]);
-        // How many bytes were written (a register of the engine).
-        const STREAM_BYTES: u32 = 0x28a0;
-        let [lo, hi] = b.addr(&status, 0, true)?;
-        b.emit(&[0x24 << 23 | 1 << 19 | 2, STREAM_BYTES, lo, hi]);
         batch.submit(&self.dev, &self.ctx)?;
+        if let Some(brc) = &mut self.brc {
+            brc.needs_init = false;
+            brc.frame_num = brc.frame_num.wrapping_add(1);
+        }
         Ok(Pending { output, status })
+    }
+}
+
+fn zeroed_bo(dev: &Device, size: u64) -> Result<Bo> {
+    let bo = dev.create_bo(size)?;
+    let zeros = vec![0u8; size as usize];
+    bo.map()?.write(0, &zeros)?;
+    Ok(bo)
+}
+
+fn build_hevc_init_dmem(p: &BrcParams, width: u32, height: u32) -> [u8; 192] {
+    let mut d = [0u8; 192];
+    let fps_int = (p.frame_rate.0 / p.frame_rate.1).max(1);
+    let max_frame = ((width as u64 * height as u64 * 3 / 4).clamp(65536, 2_000_000)) as u32;
+    brc::put_u32(&mut d, 0x04, max_frame);
+    brc::put_u32(&mut d, 0x08, p.init_fullness);
+    brc::put_u32(&mut d, 0x0c, p.buf_size);
+    brc::put_u32(&mut d, 0x10, p.target_bitrate);
+    brc::put_u32(&mut d, 0x14, p.max_bitrate);
+    brc::put_u32(&mut d, 0x1c, p.frame_rate.0);
+    brc::put_u32(&mut d, 0x20, p.frame_rate.1);
+    brc::put_u32(&mut d, 0x2c, (p.keyint.saturating_sub(1) << 16) | if p.is_vbr { 2 } else { 1 });
+    brc::put_u32(&mut d, 0x30, width << 16);
+    brc::put_u32(&mut d, 0x34, height);
+    brc::put_u32(&mut d, 0x38, ((p.max_qp as u32) << 24) | ((p.min_qp as u32) << 16));
+    brc::put_u32(&mut d, 0x3c, 0x0008_0800);
+    for (i, &w) in brc::dev_thresh(p.buf_size, p.max_bitrate).iter().enumerate() {
+        brc::put_u32(&mut d, 0x44 + i * 4, w);
+    }
+    brc::put_u32(&mut d, 0x5c, 0x7850_3c28);
+    brc::put_u32(&mut d, 0x60, 0x7850_3c23);
+    brc::put_u32(&mut d, 0x64, 0x735a_3c28);
+    brc::put_u32(&mut d, 0x6c, 0x0000_1820);
+    brc::put_u32(&mut d, 0x70, 0x0804_0000);
+    brc::put_u32(&mut d, 0x74, 0x1814_100c);
+    brc::put_u32(&mut d, 0x78, 0x0c08_041c);
+    brc::put_u32(&mut d, 0x7c, 0x1c18_1410);
+    brc::put_u32(&mut d, 0x80, 0x100c_0804);
+    brc::put_u32(&mut d, 0x84, 0x001c_1814);
+    brc::put_u32(&mut d, 0x88, 0x0200_0000);
+    brc::put_u32(&mut d, 0x8c, 1);
+    brc::put_u32(&mut d, 0x94, fps_int);
+    brc::put_u32(&mut d, 0x98, 0x78);
+    brc::put_u32(&mut d, 0x9c, max_frame);
+    brc::put_u32(&mut d, 0xa8, 0x0100);
+    brc::put_u32(&mut d, 0xac, 0x0101);
+    d
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_hevc_update_dmem(
+    p: &BrcParams,
+    frame_num: u32,
+    intra: bool,
+    poc: i32,
+    ref_poc: Option<i32>,
+    width: u32,
+    height: u32,
+    slbb_size: u32,
+    pass: u8,
+) -> [u8; 192] {
+    let mut d = [0u8; 192];
+    brc::put_u32(&mut d, 0x00, p.init_fullness);
+    brc::put_u32(&mut d, 0x04, frame_num);
+    brc::put_u32(&mut d, 0x48, 0x0032_000a);
+    brc::put_u32(&mut d, 0x4c, 0x0096_0064);
+    brc::put_u32(&mut d, 0x50, slbb_size << 16);
+    brc::put_u32(&mut d, 0x54, (0x0148 << 16) | 0x00a4);
+    brc::put_u32(&mut d, 0x58, (0xffff << 16) | (SLBB_PIC_OFF as u32));
+    let cur_p = ((poc as u32) & 0x3f) << 10;
+    let ref_p = ref_poc.map_or(0, |r| ((r as u32) & 0x3f) << 10);
+    brc::put_u32(&mut d, 0x5c, (ref_p << 16) | cur_p);
+    brc::put_u32(&mut d, 0x60, ref_p);
+    let ctbs = width.div_ceil(64) * height.div_ceil(64);
+    let cu_scale = (ctbs / 7).clamp(30, 120);
+    brc::put_u32(&mut d, 0x68, ((if intra { 2u32 } else { 0u32 }) << 24) | (1 << 16) | cu_scale);
+    brc::put_u32(&mut d, 0x6c, 0x1e01_0101);
+    brc::put_u32(&mut d, 0x70, 0x4b28_0200);
+    brc::put_u32(&mut d, 0x74, 0xa07d_6761);
+    brc::put_u32(&mut d, 0x78, 0x0301_0100);
+    brc::put_u32(&mut d, 0x7c, 0x0528_0102);
+    brc::put_u32(&mut d, 0x80, 0xfd01_0305);
+    brc::put_u32(&mut d, 0x84, 0x0100_fffe);
+    brc::put_u32(&mut d, 0x88, 0x6000_0302);
+    brc::put_u32(&mut d, 0x8c, 0x0000_40c0 | ((pass as u32) << 16));
+    brc::put_u32(&mut d, 0x9c, 0x0600_0000);
+    brc::put_u32(&mut d, 0xa4, 0x0000_fb04);
+    d
+}
+
+/// Appends one `HCP_PAK_INSERT_OBJECT` command to `words`.
+fn push_insert(words: &mut Vec<u32>, data: &[u8], bits: usize, flags: u32) {
+    let nwords = bits.div_ceil(32);
+    let in_last = bits - (nwords - 1) * 32;
+    words.push(header(0x73a2_0000, nwords as u32 + 2));
+    words.push(flags | (in_last as u32) << 8);
+    for chunk in data[..bits.div_ceil(8)].chunks(4) {
+        let mut word = [0u8; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        words.push(u32::from_le_bytes(word));
     }
 }
 
