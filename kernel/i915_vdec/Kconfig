@@ -6,6 +6,7 @@ config DRM_I915_VDEC
 	depends on PCI && MMU && X86_64
 	depends on RUST
 	select RUST_DRM_GEM_SHMEM_HELPER
+	select RUST_FW_LOADER_ABSTRACTIONS
 	default n
 	help
 	  Drives the render, video decode and video enhancement engines of

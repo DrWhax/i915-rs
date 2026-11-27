@@ -49,6 +49,7 @@ use kernel::{
 use crate::{
     gem::Bo,
     regs::*,
+    uc::Uc,
     vm::Vm, //
 };
 
@@ -406,6 +407,8 @@ pub(crate) struct Engine<'bound> {
     /// Which subslices the GPU has, and which execution units in each.
     subslices: u8,
     units: u16,
+    /// Loaded GuC and HuC firmware (if installed).
+    uc: Option<Uc>,
     signals: Arc<Signals>,
 }
 
@@ -448,14 +451,25 @@ impl<'bound> Engine<'bound> {
         };
         let rings = [ring(0)?, ring(1)?, ring(2)?];
         let signals = Signals::new([rings[0].hwsp.clone(), rings[1].hwsp.clone(), rings[2].hwsp.clone()])?;
+        let uc = match Uc::new(pdev) {
+            Ok(uc) => uc,
+            Err(e) => {
+                dev_warn!(pdev, "could not prepare GuC/HuC firmware ({:?}); continuing without HuC\n", e);
+                None
+            }
+        };
         let mut engine =
-            Self { pdev, bar, rings, signals, ggtt_scratch: words(1)?, hangs: 0, dead: false, defaults: [None, None, None], lanes: [lane(), lane(), lane()], reap: KVec::new(), interrupts: false, woken: false, asleep: false, subslices: 0, units: 0 };
+            Self { pdev, bar, rings, signals, ggtt_scratch: words(1)?, hangs: 0, dead: false, defaults: [None, None, None], lanes: [lane(), lane(), lane()], reap: KVec::new(), interrupts: false, woken: false, asleep: false, subslices: 0, units: 0, uc };
         engine.start()?;
         engine.rest();
         // The GPU has just been reset and answers: whatever an earlier
         // binding gave up on, nothing is running out of control now.
         crate::vm::clear_wedged();
         Ok(engine)
+    }
+
+    pub(crate) fn huc_status(&self) -> i32 {
+        i32::from(self.uc.as_ref().is_some_and(Uc::huc_authenticated))
     }
 
     fn rd(&self, reg: usize) -> Result<u32> {
@@ -641,6 +655,11 @@ impl<'bound> Engine<'bound> {
         self.wr(0x9424, self.rd(0x9424)? & !(1 << 1))?;
 
         self.read_topology()?;
+        if let Some(uc) = &mut self.uc {
+            if let Err(e) = uc.load(self.pdev, &self.bar) {
+                dev_warn!(self.pdev, "GuC/HuC load failed ({:?}); continuing without HuC\n", e);
+            }
+        }
         self.start_engine(Which::Video)?;
         self.start_engine(Which::Enhance)?;
         self.start_engine(Which::Render)?;

@@ -219,6 +219,7 @@ impl File {
             uapi::I915_PARAM_MMAP_VERSION => 1,
             // Ticks per second of the engines' timestamp counters.
             uapi::I915_PARAM_CS_TIMESTAMP_FREQUENCY => 19_200_000,
+            uapi::I915_PARAM_HUC_STATUS => reg.engine.lock().huc_status(),
             uapi::I915_PARAM_HAS_BLT
             | uapi::I915_PARAM_HAS_BSD2
             | uapi::I915_PARAM_HAS_SECURE_BATCHES

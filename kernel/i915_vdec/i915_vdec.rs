@@ -14,6 +14,7 @@ mod engine;
 mod file;
 mod gem;
 mod regs;
+mod uc;
 mod vm;
 
 kernel::module_pci_driver! {
