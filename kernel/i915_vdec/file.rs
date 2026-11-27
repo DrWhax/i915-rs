@@ -208,6 +208,7 @@ impl File {
             | uapi::I915_PARAM_HAS_EXEC_ASYNC
             | uapi::I915_PARAM_HAS_EXEC_BATCH_FIRST
             | uapi::I915_PARAM_HAS_EXEC_FENCE_ARRAY
+            | uapi::I915_PARAM_HAS_EXEC_TIMELINE_FENCES
             | uapi::I915_PARAM_HAS_CONTEXT_ISOLATION
             | uapi::I915_PARAM_MMAP_GTT_COHERENT
             | uapi::I915_PARAM_HAS_COHERENT_RINGS
@@ -236,7 +237,6 @@ impl File {
             | uapi::I915_PARAM_HAS_EXEC_FENCE
             | uapi::I915_PARAM_HAS_EXEC_CAPTURE
             | uapi::I915_PARAM_HAS_EXEC_SUBMIT_FENCE
-            | uapi::I915_PARAM_HAS_EXEC_TIMELINE_FENCES
             | uapi::I915_PARAM_HAS_USERPTR_PROBE
             | uapi::I915_PARAM_NUM_FENCES_AVAIL
             | uapi::I915_PARAM_HAS_OVERLAY
@@ -520,9 +520,15 @@ impl File {
             | uapi::I915_EXEC_HANDLE_LUT as u64
             | uapi::I915_EXEC_BATCH_FIRST as u64
             | uapi::I915_EXEC_FENCE_ARRAY as u64
+            | uapi::I915_EXEC_USE_EXTENSIONS as u64
             | uapi::I915_EXEC_CONSTANTS_MASK as u64;
         if flags & !known != 0 {
             return Err(unknown(reg, "submission flags", flags & !known));
+        }
+        let has_fence_array = flags & uapi::I915_EXEC_FENCE_ARRAY as u64 != 0;
+        let has_extensions = flags & uapi::I915_EXEC_USE_EXTENSIONS as u64 != 0;
+        if has_fence_array && has_extensions {
+            return Err(EINVAL);
         }
         let count = req.buffer_count as usize;
         if count == 0 || count > MAX_OBJECTS {
@@ -550,9 +556,9 @@ impl File {
         let batch = if flags & uapi::I915_EXEC_BATCH_FIRST as u64 != 0 { 0 } else { count - 1 };
         let (start, length) = (req.batch_start_offset as u64, req.batch_len as u64);
 
-        // Sync objects to wait for before, and to signal after.
-        let mut fences = KVec::new();
-        if flags & uapi::I915_EXEC_FENCE_ARRAY as u64 != 0 {
+        // Sync objects (binary or timeline) to wait for before, and to signal after.
+        let mut fences: KVec<(u32, u32, u64)> = KVec::new();
+        if has_fence_array {
             let fence_count = req.num_cliprects as usize;
             if fence_count > MAX_FENCES {
                 return Err(EINVAL);
@@ -561,7 +567,47 @@ impl File {
             for _ in 0..fence_count {
                 let handle: u32 = reader.read()?;
                 let what: u32 = reader.read()?;
-                fences.push((handle, what), GFP_KERNEL)?;
+                fences.push((handle, what, 0), GFP_KERNEL)?;
+            }
+        } else if has_extensions {
+            if req.num_cliprects != 0 {
+                return Err(EINVAL);
+            }
+            let mut next = req.cliprects_ptr;
+            for _ in 0..MAX_EXTENSIONS {
+                if next == 0 {
+                    break;
+                }
+                // struct drm_i915_gem_execbuffer_ext_timeline_fences (56 bytes):
+                // base (next: u64, name: u32, flags: u32, rsvd: [u32; 4] = 32 bytes),
+                // fence_count: u64, handles_ptr: u64, value_ptr: u64.
+                let mut reader = user(next, 56).reader();
+                let following: u64 = reader.read()?;
+                let name: u32 = reader.read()?;
+                reader.skip(4 + 16)?;
+                if name != uapi::DRM_I915_GEM_EXECBUFFER_EXT_TIMELINE_FENCES {
+                    return Err(unknown(reg, "execbuffer extension", name as u64));
+                }
+                let fence_count = usize::try_from(reader.read::<u64>()?).map_err(|_| EINVAL)?;
+                let handles_ptr: u64 = reader.read()?;
+                let value_ptr: u64 = reader.read()?;
+                if fence_count > MAX_FENCES || fences.len().saturating_add(fence_count) > MAX_FENCES {
+                    return Err(EINVAL);
+                }
+                if fence_count > 0 {
+                    let mut h_reader = user(handles_ptr, fence_count * 8).reader();
+                    let mut v_reader = user(value_ptr, fence_count * 8).reader();
+                    for _ in 0..fence_count {
+                        let handle: u32 = h_reader.read()?;
+                        let what: u32 = h_reader.read()?;
+                        let point: u64 = v_reader.read()?;
+                        fences.push((handle, what, point), GFP_KERNEL)?;
+                    }
+                }
+                next = following;
+            }
+            if next != 0 {
+                return Err(E2BIG);
             }
         }
         let context_id = req.rsvd1 as u32;
@@ -603,18 +649,18 @@ impl File {
         // (on its own engine, by not being put ahead of it); a job of
         // another device is waited for here.
         let mut after = [0u64; 3];
-        for &(handle, what) in fences.iter() {
+        for &(handle, what, point) in fences.iter() {
             if what & uapi::I915_EXEC_FENCE_WAIT == 0 {
                 continue;
             }
-            let Some((_, fence_number, ours)) = syncobj::fence_of(file, handle)? else { continue };
+            let Some((_, fence_number, ours)) = syncobj::fence_of_point(file, handle, point)? else { continue };
             if ours {
                 let (number, other) = crate::engine::job_of(fence_number);
                 if other < after.len() {
                     after[other] = after[other].max(number);
                 }
             } else {
-                syncobj::wait(file, handle, msecs_to_jiffies(10_000))?;
+                syncobj::wait_point(file, handle, point, msecs_to_jiffies(10_000))?;
             }
         }
 
@@ -690,9 +736,9 @@ impl File {
                 for (bo, &(_, _, write)) in kept.iter().zip(wanted.iter()) {
                     fence::attach(&**bo, &fence, write)?;
                 }
-                for &(handle, what) in fences.iter() {
+                for &(handle, what, point) in fences.iter() {
                     if what & uapi::I915_EXEC_FENCE_SIGNAL != 0 {
-                        syncobj::replace(file, handle, &fence)?;
+                        syncobj::add_point(file, handle, point, &fence)?;
                     }
                 }
                 Ok(())

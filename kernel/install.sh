@@ -50,6 +50,11 @@ grep -q FEAT_SYNCOBJ "$tree/rust/kernel/drm/driver.rs" || {
   sed -i 's|^    const FEAT_RENDER: bool = false;|&\n\n    /// Sets the `DRIVER_SYNCOBJ` feature: user space can create sync objects\n    /// on this device and pass them to the driver.\n    const FEAT_SYNCOBJ: bool = false;|' "$tree/rust/kernel/drm/driver.rs"
   sed -i 's|^        if T::FEAT_RENDER {|        if T::FEAT_SYNCOBJ {\n            features \|= drm::driver::FEAT_SYNCOBJ;\n        }\n\n&|' "$tree/rust/kernel/drm/device.rs"
 }
+grep -q FEAT_SYNCOBJ_TIMELINE "$tree/rust/kernel/drm/driver.rs" || {
+  sed -i 's|^pub(crate) const FEAT_SYNCOBJ: u32 = .*|&\npub(crate) const FEAT_SYNCOBJ_TIMELINE: u32 = bindings::drm_driver_feature_DRIVER_SYNCOBJ_TIMELINE;|' "$tree/rust/kernel/drm/driver.rs"
+  sed -i 's|^    const FEAT_SYNCOBJ: bool = false;|&\n\n    /// Sets the `DRIVER_SYNCOBJ_TIMELINE` feature: timeline sync objects.\n    const FEAT_SYNCOBJ_TIMELINE: bool = false;|' "$tree/rust/kernel/drm/driver.rs"
+  sed -i 's|^        if T::FEAT_SYNCOBJ {|        if T::FEAT_SYNCOBJ_TIMELINE {\n            features \|= drm::driver::FEAT_SYNCOBJ_TIMELINE;\n        }\n\n&|' "$tree/rust/kernel/drm/device.rs"
+}
 # The DRM core must not put objects into handle tables that the Rust side
 # did not make: handle lookup assumes the driver's own object type. Dumb
 # buffers and imports of other devices' buffers are made by C helpers as

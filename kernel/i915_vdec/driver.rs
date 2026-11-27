@@ -193,6 +193,7 @@ impl drm::Driver for VdecDrmDriver {
     const INFO: drm::DriverInfo = INFO;
     const FEAT_RENDER: bool = true;
     const FEAT_SYNCOBJ: bool = true;
+    const FEAT_SYNCOBJ_TIMELINE: bool = true;
 
     // One entry per i915 ioctl number (see i915_vdec_drm.h).
     kernel::declare_drm_ioctls! {
