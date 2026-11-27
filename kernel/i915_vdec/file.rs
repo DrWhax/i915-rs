@@ -630,16 +630,17 @@ impl File {
                 vm.pending() < MAX_PENDING
             };
             let quota_ok = fd_ok
-                && crate::engine::with_engine(&reg.engine, |engine| {
-                    let (by_tgid, total) = engine.pending_counts(this.tgid);
-                    if by_tgid < MAX_TGID_PENDING && total < MAX_GLOBAL_PENDING {
-                        true
-                    } else {
-                        engine.pump();
+                && (crate::engine::pending_total() < MAX_TGID_PENDING
+                    || crate::engine::with_engine(&reg.engine, |engine| {
                         let (by_tgid, total) = engine.pending_counts(this.tgid);
-                        by_tgid < MAX_TGID_PENDING && total < MAX_GLOBAL_PENDING
-                    }
-                });
+                        if by_tgid < MAX_TGID_PENDING && total < MAX_GLOBAL_PENDING {
+                            true
+                        } else {
+                            engine.pump();
+                            let (by_tgid, total) = engine.pending_counts(this.tgid);
+                            by_tgid < MAX_TGID_PENDING && total < MAX_GLOBAL_PENDING
+                        }
+                    }));
             if quota_ok {
                 break;
             }
@@ -660,20 +661,19 @@ impl File {
         // meanwhile is then either not found here, or unbound by the close
         // after it was bound here, but never left bound without a handle.
         let mut kept = KVec::with_capacity(count, GFP_KERNEL_ACCOUNT)?;
-        let mut objects = KVec::with_capacity(count, GFP_KERNEL)?;
         let mut batch_at = None;
-        {
+        let vm_gen = {
             let mut vm = vm.lock();
-            for (i, &(handle, address, write)) in wanted.iter().enumerate() {
+            for (i, &(handle, address, _)) in wanted.iter().enumerate() {
                 let bo = Bo::lookup_handle(file, handle)?;
                 vm.bind(reg.pdev.as_ref(), &bo, address, bo.size())?;
                 if i == batch {
                     batch_at = Some((address, bo.size() as u64));
                 }
-                kept.push(bo.clone(), GFP_KERNEL_ACCOUNT)?;
-                objects.push((bo, write), GFP_KERNEL)?;
+                kept.push(bo, GFP_KERNEL_ACCOUNT)?;
             }
-        }
+            vm.generation()
+        };
         let (batch_base, batch_size) = batch_at.ok_or(EINVAL)?;
         if start % 8 != 0 || start >= batch_size || length > batch_size - start {
             return Err(EINVAL);
@@ -687,8 +687,8 @@ impl File {
             // Whoever waits for one of the buffers, or for a sync object the
             // client named, from now on waits for this job.
             let announced = (|| -> Result {
-                for (bo, write) in objects.iter() {
-                    fence::attach(&**bo, &fence, *write)?;
+                for (bo, &(_, _, write)) in kept.iter().zip(wanted.iter()) {
+                    fence::attach(&**bo, &fence, write)?;
                 }
                 for &(handle, what) in fences.iter() {
                     if what & uapi::I915_EXEC_FENCE_SIGNAL != 0 {
@@ -702,8 +702,8 @@ impl File {
             // into the queue all the same, to fail when its turn comes.
             // The jobs on other engines that this one has to follow because of
             // the buffers it shares with them.
-            for (bo, write) in objects.iter() {
-                bo.schedule(lane, number, *write, &mut after);
+            for (bo, &(_, _, write)) in kept.iter().zip(wanted.iter()) {
+                bo.schedule(lane, number, write, &mut after);
             }
             vm.lock().job_submitted();
             engine.submit(
@@ -711,6 +711,7 @@ impl File {
                 Job {
                     image,
                     vm,
+                    vm_gen,
                     batch: batch_address,
                     objects: kept,
                     fence,

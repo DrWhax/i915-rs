@@ -144,13 +144,18 @@ struct Ring {
     seqno: u32,
 }
 
+/// Number of per-engine GGTT context windows kept mapped so alternating
+/// contexts (e.g. a 3D client and Wayland compositor) switch without rewriting
+/// GGTT PTEs or flushing the GGTT on every frame.
+const CONTEXT_SLOTS: usize = 4;
+
 impl Ring {
-    fn context_ggtt(&self) -> u32 {
-        self.ggtt + PAGE as u32
+    fn context_ggtt(&self, slot: usize) -> u32 {
+        self.ggtt + ((1 + slot * self.context_pages) * PAGE) as u32
     }
 
     fn ring_ggtt(&self) -> u32 {
-        self.context_ggtt() + (self.context_pages * PAGE) as u32
+        self.ggtt + ((1 + CONTEXT_SLOTS * self.context_pages) * PAGE) as u32
     }
 }
 
@@ -237,6 +242,9 @@ impl Drop for ContextImage {
 pub(crate) struct Job {
     pub(crate) image: Arc<Mutex<ContextImage>>,
     pub(crate) vm: Arc<Mutex<Vm>>,
+    /// `Vm::generation()` at submission time, used to skip redundant TLB flushes
+    /// when chaining batches on the same context with unchanged page tables.
+    pub(crate) vm_gen: u64,
     /// GPU address of the first command.
     pub(crate) batch: u64,
     /// The buffers the client named: kept so that none is freed under the GPU.
@@ -285,9 +293,16 @@ struct Lane {
     flying: KVec<Flight>,
     /// Words of the ring used by the jobs in flight.
     tail: usize,
-    /// The context whose image the engine's context window shows: that of
-    /// the jobs in flight, or of the last ones (see `Engine::settle`).
-    parked: Option<Arc<Mutex<ContextImage>>>,
+    /// Context images currently mapped into this engine's GGTT context windows,
+    /// with LRU timestamps so hot contexts switch with zero GGTT remapping.
+    slots: [Option<Arc<Mutex<ContextImage>>>; CONTEXT_SLOTS],
+    slot_age: [u64; CONTEXT_SLOTS],
+    slot_tick: u64,
+    /// GGTT context slot currently active on this engine.
+    active_slot: usize,
+    /// `(vm_ptr, vm_gen)` of the last job emitted into the currently active ring,
+    /// cleared on context switch, idle, or reset.
+    last_vm: Option<(usize, u64)>,
     /// When the engine got to the oldest job in flight.
     started: Instant<Monotonic>,
     /// The engine is to be given a submission only once it has taken note
@@ -486,10 +501,18 @@ impl<'bound> Signals<'bound> {
 /// remember the numbers of the jobs that use them.
 static NUMBER: Atomic<i64> = Atomic::new(0);
 
+/// Total jobs currently queued or flying across all engines, read locklessly
+/// on the `execbuffer2` fast path to skip acquiring the engine mutex for quota checks.
+static PENDING_TOTAL: Atomic<i32> = Atomic::new(0);
+
+pub(crate) fn pending_total() -> usize {
+    PENDING_TOTAL.load(Relaxed).max(0) as usize
+}
+
 /// Most jobs given to the hardware ahead of time, and the room in the ring
 /// a job may need. Low-priority contexts chain fewer jobs so they yield
 /// promptly when normal or high-priority work arrives.
-const MAX_FLYING: usize = 16;
+const MAX_FLYING: usize = 32;
 const MAX_FLYING_LOW_PRIO: usize = 4;
 const PREALLOC_JOBS: usize = 64;
 const JOB_WORDS: usize = 64;
@@ -551,7 +574,7 @@ impl<'bound> Engine<'bound> {
         let words = |pages: usize| Coherent::<u32>::zeroed_slice(dev, pages * PAGE / 4, GFP_KERNEL);
         let ring = |index: usize| -> Result<Ring> {
             // Each engine's pages follow the previous engine's in the global GTT.
-            let before: usize = LAYOUTS[..index].iter().map(|l| 1 + l.context_pages + RING_PAGES).sum();
+            let before: usize = LAYOUTS[..index].iter().map(|l| 1 + CONTEXT_SLOTS * l.context_pages + RING_PAGES).sum();
             Ok(Ring {
                 hwsp: Arc::new(words(1)?, GFP_KERNEL)?,
                 ring: words(RING_PAGES)?,
@@ -565,7 +588,11 @@ impl<'bound> Engine<'bound> {
                 queue: KVec::with_capacity(PREALLOC_JOBS, GFP_KERNEL)?,
                 flying: KVec::with_capacity(PREALLOC_JOBS, GFP_KERNEL)?,
                 tail: 0,
-                parked: None,
+                slots: [const { None }; CONTEXT_SLOTS],
+                slot_age: [0; CONTEXT_SLOTS],
+                slot_tick: 0,
+                active_slot: 0,
+                last_vm: None,
                 told: None,
                 untold: false,
                 used: true,
@@ -759,9 +786,9 @@ impl<'bound> Engine<'bound> {
         for index in 0..GGTT_ENTRIES {
             self.bar.try_write64(scratch, GGTT_PTES + index * 8)?;
         }
-        // (Which leaves no context's image in any engine's window.)
+        // (Which leaves no context's image in any engine's windows.)
         for lane in 0..self.lanes.len() {
-            self.park(lane, None);
+            self.clear_slots(lane);
         }
 
         // Per engine: its status page, a window for context images (which
@@ -851,10 +878,10 @@ impl<'bound> Engine<'bound> {
         Ok(())
     }
 
-    /// Points an engine's context window at `image`, or at the scratch page.
-    fn map_context(&self, which: Which, image: Option<&ContextImage>) -> Result {
+    /// Points one of an engine's context windows (`slot`) at `image`, or at the scratch page.
+    fn map_context(&self, which: Which, slot: usize, image: Option<&ContextImage>) -> Result {
         let ring = &self.rings[which as usize];
-        let first = (ring.context_ggtt() >> 12) as usize;
+        let first = (ring.context_ggtt(slot) >> 12) as usize;
         for page in 0..ring.context_pages {
             let pte = match image {
                 Some(image) => image.memory.dma_address() + (page * PAGE) as u64,
@@ -998,6 +1025,7 @@ impl<'bound> Engine<'bound> {
             at -= 1;
         }
         // (Room was made for it: see `reserve`.)
+        PENDING_TOTAL.fetch_add(1, Relaxed);
         if let Err(refused) = queue.insert_within_capacity(at, job) {
             match refused {
                 InsertError::OutOfCapacity(job) | InsertError::IndexOutOfBounds(job) => self.fail(job, ENOMEM),
@@ -1137,6 +1165,9 @@ impl<'bound> Engine<'bound> {
     fn begin(&mut self, lane: usize, job: Job) {
         let which = LAYOUTS_WHICH[lane];
         let idle = self.lanes.iter().all(|lane| lane.flying.is_empty());
+        let vm_key = core::ptr::from_ref(&*job.vm) as usize;
+        let vm_gen = job.vm_gen;
+        let (slot, remap) = self.pick_slot(lane, &job.image);
         let started = (|| -> Result<(u32, usize)> {
             let pml4 = {
                 let mut vm = job.vm.lock();
@@ -1161,15 +1192,16 @@ impl<'bound> Engine<'bound> {
                 }
                 image.fresh = false;
             }
-            let shown = self.lanes[lane].parked.as_ref().is_some_and(|parked| Arc::ptr_eq(parked, &job.image));
-            self.launch(&mut image, pml4, Some(job.batch), !shown)
+            self.launch(&mut image, pml4, Some(job.batch), slot, remap, true)
         })();
         match started {
             Ok((seqno, words)) => {
                 self.lanes[lane].used = true;
                 self.lanes[lane].tail = words;
                 self.lanes[lane].started = Instant::now();
-                self.park(lane, Some(job.image.clone()));
+                self.lanes[lane].active_slot = slot;
+                self.lanes[lane].last_vm = Some((vm_key, vm_gen));
+                self.park_slot(lane, slot, Some(job.image.clone()));
                 let announced = self.signals.expect(lane, seqno, &job.fence);
                 if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight { job, seqno, announced }) {
                     core::mem::forget(refused);
@@ -1179,9 +1211,10 @@ impl<'bound> Engine<'bound> {
                 // The engine must not be left looking at an image that may
                 // be freed.
                 if !self.dead {
-                    let _ = self.map_context(which, None);
+                    let _ = self.map_context(which, slot, None);
                 }
-                self.park(lane, None);
+                self.park_slot(lane, slot, None);
+                self.lanes[lane].last_vm = None;
                 self.fail(job, e);
                 self.settle();
             }
@@ -1193,7 +1226,9 @@ impl<'bound> Engine<'bound> {
     /// that the ring has grown.
     fn follow(&mut self, lane: usize, job: &Job) -> Result<u32> {
         let which = LAYOUTS_WHICH[lane];
-        let (words, count, seqno) = self.commands(which, None, Some(job.batch))?;
+        let vm_key = core::ptr::from_ref(&*job.vm) as usize;
+        let tlb_dirty = self.lanes[lane].last_vm != Some((vm_key, job.vm_gen));
+        let (words, count, seqno) = self.commands(which, None, Some(job.batch), tlb_dirty)?;
         let at = self.lanes[lane].tail;
         let ring = &self.rings[lane];
         for (i, word) in words[..count].iter().enumerate() {
@@ -1203,10 +1238,12 @@ impl<'bound> Engine<'bound> {
         // the context is submitted again; it never writes it.
         job.image.lock().reg(0x07, ((at + count) * 4) as u32)?;
         self.lanes[lane].tail = at + count;
+        self.lanes[lane].last_vm = Some((vm_key, job.vm_gen));
         // The engine learns of it now, or, if it has yet to note the
         // submission before, when it has (see `tell`).
+        let slot = self.lanes[lane].active_slot;
         if self.noted(lane) {
-            self.submit_context(which, false)?;
+            self.submit_context(which, slot, false)?;
         } else {
             self.lanes[lane].untold = true;
         }
@@ -1216,6 +1253,7 @@ impl<'bound> Engine<'bound> {
     /// Ends a job that will not run (any more) with `error`. It is the
     /// oldest of its engine.
     fn fail(&mut self, job: Job, error: Error) {
+        PENDING_TOTAL.fetch_add(-1, Relaxed);
         job.vm.lock().job_done();
         if !job.signalled {
             job.fence.signal(Some(error));
@@ -1236,6 +1274,7 @@ impl<'bound> Engine<'bound> {
     /// Completes the oldest job in flight, as failed if `error` is given.
     fn complete(&mut self, lane: usize, error: Option<Error>) {
         let Ok(flight) = self.lanes[lane].flying.remove(0) else { return };
+        PENDING_TOTAL.fetch_add(-1, Relaxed);
         let mut job = flight.job;
         job.signalled |= flight.announced && !self.signals.forget(lane, flight.seqno);
         let ended = self.lanes[lane].flying.is_empty();
@@ -1290,13 +1329,45 @@ impl<'bound> Engine<'bound> {
         Ok(())
     }
 
-    /// Records which context's image an engine's window shows.
-    fn park(&mut self, lane: usize, image: Option<Arc<Mutex<ContextImage>>>) {
-        if let Some(old) = core::mem::replace(&mut self.lanes[lane].parked, image) {
+    /// Finds `image` in this lane's GGTT context slots, or selects an empty/LRU
+    /// slot to map it into. Returns `(slot, needs_remap)`.
+    fn pick_slot(&self, lane: usize, image: &Arc<Mutex<ContextImage>>) -> (usize, bool) {
+        let l = &self.lanes[lane];
+        for (i, slot) in l.slots.iter().enumerate() {
+            if slot.as_ref().is_some_and(|parked| Arc::ptr_eq(parked, image)) {
+                return (i, false);
+            }
+        }
+        if let Some(empty) = l.slots.iter().position(Option::is_none) {
+            return (empty, true);
+        }
+        let mut best = 0;
+        for i in 1..CONTEXT_SLOTS {
+            if l.slot_age[i] < l.slot_age[best] {
+                best = i;
+            }
+        }
+        (best, true)
+    }
+
+    /// Records which context's image a GGTT window slot shows.
+    fn park_slot(&mut self, lane: usize, slot: usize, image: Option<Arc<Mutex<ContextImage>>>) {
+        let l = &mut self.lanes[lane];
+        l.slot_tick = l.slot_tick.wrapping_add(1);
+        l.slot_age[slot] = if image.is_some() { l.slot_tick } else { 0 };
+        if let Some(old) = core::mem::replace(&mut l.slots[slot], image) {
             if crate::vm::wedged() {
                 core::mem::forget(old);
             }
         }
+    }
+
+    /// Clears all GGTT context window slots for `lane`.
+    fn clear_slots(&mut self, lane: usize) {
+        for slot in 0..CONTEXT_SLOTS {
+            self.park_slot(lane, slot, None);
+        }
+        self.lanes[lane].last_vm = None;
     }
 
     /// True if the engines have nothing to do but are still awake. See
@@ -1388,9 +1459,11 @@ impl<'bound> Engine<'bound> {
         for other in 0..self.lanes.len() {
             if other == lane || which != Which::Video {
                 if which == Which::Video && !self.dead {
-                    let _ = self.map_context(which, None);
+                    for slot in 0..CONTEXT_SLOTS {
+                        let _ = self.map_context(which, slot, None);
+                    }
                 }
-                self.park(other, None);
+                self.clear_slots(other);
             }
         }
         // The culprit goes back as the only one in flight, to be completed
@@ -1417,7 +1490,7 @@ impl<'bound> Engine<'bound> {
             vm.lock().reaped();
         }
         for lane in 0..self.lanes.len() {
-            self.park(lane, None);
+            self.clear_slots(lane);
         }
     }
 
@@ -1504,7 +1577,7 @@ impl<'bound> Engine<'bound> {
     /// than `limit`; the engine is then left as it is.
     fn run(&mut self, image: &mut ContextImage, pml4: u64, batch: Option<u64>, limit: Delta) -> Result {
         let which = image.which;
-        let (seqno, _) = self.launch(image, pml4, batch, true)?;
+        let (seqno, _) = self.launch(image, pml4, batch, 0, true, true)?;
         let ring = &self.rings[which as usize];
         // Most batches finish within tens of microseconds, less than a sleep
         // takes: look without sleeping for that long first.
@@ -1513,7 +1586,7 @@ impl<'bound> Engine<'bound> {
         done.map_err(|_| ETIMEDOUT)?;
         image.fresh = false;
         // The image belongs to its context again, which may free it.
-        self.map_context(which, None)
+        self.map_context(which, 0, None)
     }
 
     /// The commands for one job, which run with privileges: enter the
@@ -1523,7 +1596,13 @@ impl<'bound> Engine<'bound> {
     /// that i915 emits there and that Mesa's drivers count on: without the
     /// flush, what a batch drew can still sit in the GPU's caches when the
     /// next reader looks at the buffer.
-    fn commands(&mut self, which: Which, settings: Option<[(u32, u32); 6]>, batch: Option<u64>) -> Result<([u32; JOB_WORDS], usize, u32)> {
+    fn commands(
+        &mut self,
+        which: Which,
+        settings: Option<[(u32, u32); 6]>,
+        batch: Option<u64>,
+        tlb_dirty: bool,
+    ) -> Result<([u32; JOB_WORDS], usize, u32)> {
         let layout = &LAYOUTS[which as usize];
         let ring = &mut self.rings[which as usize];
         ring.seqno = ring.seqno.wrapping_add(1);
@@ -1550,14 +1629,17 @@ impl<'bound> Engine<'bound> {
         // ahead is off until the flush is done.
         const READ_AHEAD_OFF: u32 = 0x05 << 23 | 1 << 8 | 1;
         const READ_AHEAD_ON: u32 = 0x05 << 23 | 1 << 8;
-        emit(&[READ_AHEAD_OFF, 0]);
+        if tlb_dirty {
+            emit(&[READ_AHEAD_OFF, 0]);
+        }
         if which == Which::Render {
-            // Invalidate the caches of commands, translations, instructions,
-            // textures, vertices, constants and state; the engine notes
-            // completion in a scratch slot of the context's status page.
-            let invalidate = 1 << 29 | TLB_INVALIDATE | 1 << 11 | 1 << 10 | 1 << 4 | 1 << 3 | 1 << 2;
+            // Invalidate the caches of commands, instructions, textures,
+            // vertices, constants and state (plus TLB when page tables changed);
+            // the engine notes completion in a scratch slot of the context's status page.
+            let tlb = if tlb_dirty { TLB_INVALIDATE } else { 0 };
+            let invalidate = 1 << 29 | tlb | 1 << 11 | 1 << 10 | 1 << 4 | 1 << 3 | 1 << 2;
             emit(&[PIPE_CONTROL, invalidate | CS_STALL | 1 << 21 | 1 << 14, 0x34 * 4, 0, 0, 0, 0, 0]);
-        } else {
+        } else if tlb_dirty {
             // The media engines' flush: forget cached translations (the
             // client may have placed buffers since the job before), noting
             // completion in the same scratch slot.
@@ -1566,10 +1648,14 @@ impl<'bound> Engine<'bound> {
         }
         // Have the engine drop what it cached of the tables that locate
         // compression data, and wait until it has.
-        let aux = layout.aux_invalidate;
-        emit(&[0x22 << 23 | 1 << 17 | 1, aux, 1]);
-        emit(&[0x1c << 23 | 1 << 16 | 1 << 15 | 4 << 12 | 3, 0, aux, 0, 0]);
-        emit(&[READ_AHEAD_ON, 0]);
+        if which == Which::Render || tlb_dirty {
+            let aux = layout.aux_invalidate;
+            emit(&[0x22 << 23 | 1 << 17 | 1, aux, 1]);
+            emit(&[0x1c << 23 | 1 << 16 | 1 << 15 | 4 << 12 | 3, 0, aux, 0, 0]);
+        }
+        if tlb_dirty {
+            emit(&[READ_AHEAD_ON, 0]);
+        }
         if let Some(batch) = batch {
             // The engine's watchdog runs while the batch does, and
             // interrupts if the batch is still at it after the time allowed
@@ -1583,7 +1669,7 @@ impl<'bound> Engine<'bound> {
         if which == Which::Render {
             // Flush the tile, render target, depth and data caches.
             let flush = 1 << 28 | 1 << 27 | 1 << 13 | 1 << 12 | 1 << 7 | 1 << 5 | 1 << 0;
-            emit(&[PIPE_CONTROL | 1 << 9, flush | CS_STALL | TLB_INVALIDATE, 0, 0, 0, 0]);
+            emit(&[PIPE_CONTROL | 1 << 9, flush | CS_STALL, 0, 0, 0, 0]);
         }
         // The job's marker in the status page. A media engine writes it as
         // part of a flush, so that it stands there only once everything
@@ -1602,20 +1688,21 @@ impl<'bound> Engine<'bound> {
         Ok((words, count, seqno))
     }
 
-    /// Submits the context whose image is in the engine's context window:
+    /// Submits the context whose image is in GGTT context window `slot`:
     /// to run it, or, if it is running, to have the engine read the end of
     /// its ring again.
-    fn submit_context(&mut self, which: Which, restore: bool) -> Result {
+    fn submit_context(&mut self, which: Which, slot: usize, restore: bool) -> Result {
         let layout = &LAYOUTS[which as usize];
         let ring = &self.rings[which as usize];
         // Context descriptor: valid, privileged ring, 4-level tables;
-        // context id 1; the engine's class. With `restore`, the engine is
-        // made to load the context from its image even if it believes it
-        // still has it (it then picks up the page tables and the start of
-        // the ring); without, an engine that has the context loaded only
-        // reads the new end of the ring.
+        // unique non-zero context id per slot; the engine's class. With `restore`,
+        // the engine is made to load the context from its image even if it
+        // believes it still has it (it then picks up the page tables and the
+        // start of the ring); without, an engine that has the context loaded
+        // only reads the new end of the ring.
         let force = if restore { 1 << 2 } else { 0 };
-        let descriptor = ring.context_ggtt() as u64 | 1 | force | 3 << 3 | 1 << 8 | 1u64 << 37 | layout.class << 61;
+        let ctx_id = (slot as u64) + 1;
+        let descriptor = ring.context_ggtt(slot) as u64 | 1 | force | 3 << 3 | 1 << 8 | ctx_id << 37 | layout.class << 61;
         let base = layout.base;
         self.wr(base + RING_EXECLIST_SQ_CONTENTS + 8, 0)?;
         self.wr(base + RING_EXECLIST_SQ_CONTENTS + 12, 0)?;
@@ -1649,7 +1736,8 @@ impl<'bound> Engine<'bound> {
         if !self.lanes[lane].untold || self.lanes[lane].flying.is_empty() || !self.noted(lane) {
             return false;
         }
-        if self.submit_context(LAYOUTS_WHICH[lane], false).is_err() {
+        let slot = self.lanes[lane].active_slot;
+        if self.submit_context(LAYOUTS_WHICH[lane], slot, false).is_err() {
             self.lanes[lane].untold = false;
         }
         true
@@ -1660,19 +1748,19 @@ impl<'bound> Engine<'bound> {
     /// top-level page table is at bus address `pml4`. Returns the number
     /// the engine will leave in its status page when it is done, and how
     /// much of the ring is used. The engine must be awake, and its context
-    /// window show the image unless `remap`.
-    fn launch(&mut self, image: &mut ContextImage, pml4: u64, batch: Option<u64>, remap: bool) -> Result<(u32, usize)> {
+    /// window `slot` show the image unless `remap`.
+    fn launch(&mut self, image: &mut ContextImage, pml4: u64, batch: Option<u64>, slot: usize, remap: bool, tlb_dirty: bool) -> Result<(u32, usize)> {
         let which = image.which;
         // (The engine forgets the translations it has cached at the start
-        // of every job: see `commands`.)
+        // of every job when `tlb_dirty`: see `commands`.)
         if remap {
-            self.map_context(which, Some(image))?;
+            self.map_context(which, slot, Some(image))?;
         }
         // A render context that starts without state (the one the default
         // state is recorded from) gets the settings every render context
         // must have (see `render_context_settings`).
         let settings = if which == Which::Render && image.fresh { Some(self.render_context_settings()?) } else { None };
-        let (words, count, seqno) = self.commands(which, settings, batch)?;
+        let (words, count, seqno) = self.commands(which, settings, batch, tlb_dirty)?;
         let ring = &self.rings[which as usize];
         for (i, word) in words[..count].iter().enumerate() {
             io_write!(ring.ring, [try: i], *word);
@@ -1686,7 +1774,7 @@ impl<'bound> Engine<'bound> {
         image.reg(0x0b, ((RING_PAGES - 1) * PAGE) as u32 | 1)?;
         image.reg(0x31, (pml4 >> 32) as u32)?;
         image.reg(0x33, pml4 as u32)?;
-        self.submit_context(which, true)?;
+        self.submit_context(which, slot, true)?;
         Ok((seqno, count))
     }
 

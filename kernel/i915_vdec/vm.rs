@@ -156,6 +156,8 @@ pub(crate) struct Vm {
     /// asked to stop for their release.
     retired_pages: usize,
     listed: bool,
+    /// Incremented whenever any page-table entry is modified (bind/move/clear).
+    generation: u64,
 }
 
 fn key(bo: &Bo) -> usize {
@@ -174,7 +176,12 @@ impl Vm {
             io_write!(scratch[3], [try: i], scratch[2].dma_address() | PTE_PRESENT_RW);
         }
         let root = Table::new(dev, scratch[3].dma_address() | PTE_PRESENT_RW, false)?;
-        Ok(Self { root, scratch, bound: RBTree::new(), count: 0, tables: 0, retired: KVec::new(), submitted: 0, completed: 0, closing: KVec::new(), hangs: 0, abandoned: false, retired_pages: 0, listed: false })
+        Ok(Self { root, scratch, bound: RBTree::new(), count: 0, tables: 0, retired: KVec::new(), submitted: 0, completed: 0, closing: KVec::new(), hangs: 0, abandoned: false, retired_pages: 0, listed: false, generation: 1 })
+    }
+
+    /// Monotonic counter bumped whenever page tables are modified.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// The entry every slot of a table at `level` starts out with
@@ -224,6 +231,7 @@ impl Vm {
 
     /// Points `pages` pages from `address` on at the scratch page again.
     fn clear(&mut self, address: u64, pages: u64) {
+        self.generation = self.generation.wrapping_add(1);
         let (scratch, scratch_table) = (self.empty(1), self.empty(2));
         let end = address + pages * PAGE as u64;
         let mut at = address;
@@ -344,6 +352,7 @@ impl Vm {
         if let Some(binding) = self.bound.get_mut(&key(bo)) {
             binding.at = Some((address, pages));
         }
+        self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
 
