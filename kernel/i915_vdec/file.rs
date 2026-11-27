@@ -712,6 +712,9 @@ impl File {
             let mut vm = vm.lock();
             for (i, &(handle, address, _)) in wanted.iter().enumerate() {
                 let bo = Bo::lookup_handle(file, handle)?;
+                if i == batch && bo.is_dumb() {
+                    return Err(ENOENT);
+                }
                 vm.bind(reg.pdev.as_ref(), &bo, address, bo.size())?;
                 if i == batch {
                     batch_at = Some((address, bo.size() as u64));
@@ -860,8 +863,8 @@ impl File {
         req: &mut uapi::drm_i915_gem_get_tiling,
         file: &DrmFile,
     ) -> Result<u32> {
-        Bo::lookup_handle(file, req.handle)?;
-        req.tiling_mode = uapi::I915_TILING_NONE;
+        let bo = Bo::lookup_handle(file, req.handle)?;
+        req.tiling_mode = bo.tiling();
         req.swizzle_mode = uapi::I915_BIT_6_SWIZZLE_NONE;
         req.phys_swizzle_mode = uapi::I915_BIT_6_SWIZZLE_NONE;
         Ok(0)
@@ -873,8 +876,13 @@ impl File {
         req: &mut uapi::drm_i915_gem_set_tiling,
         file: &DrmFile,
     ) -> Result<u32> {
-        // Tiling is the client's business since there are no fence registers.
-        Bo::lookup_handle(file, req.handle)?;
+        let bo = Bo::lookup_handle(file, req.handle)?;
+        match req.tiling_mode {
+            uapi::I915_TILING_NONE | uapi::I915_TILING_X | uapi::I915_TILING_Y => {
+                bo.set_tiling(req.tiling_mode);
+            }
+            _ => return Err(EINVAL),
+        }
         req.swizzle_mode = uapi::I915_BIT_6_SWIZZLE_NONE;
         Ok(0)
     }

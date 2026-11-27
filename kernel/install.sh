@@ -24,8 +24,11 @@ grep -q i915_vdec "$tree/rust/uapi/uapi_helper.h" ||
 cp "$here/tree/rust/kernel/drm/syncobj.rs" "$tree/rust/kernel/drm/"
 cp "$here/tree/rust/kernel/drm/fence.rs" "$tree/rust/kernel/drm/"
 cp "$here/tree/rust/kernel/drm/huge.rs" "$tree/rust/kernel/drm/"
+cp "$here/tree/rust/kernel/drm/kms.rs" "$tree/rust/kernel/drm/"
 grep -q "pub mod huge" "$tree/rust/kernel/drm/mod.rs" ||
   sed -i 's|^pub mod ioctl;|pub mod huge;\n&|' "$tree/rust/kernel/drm/mod.rs"
+grep -q "pub mod kms" "$tree/rust/kernel/drm/mod.rs" ||
+  sed -i 's|^pub mod ioctl;|pub mod kms;\n&|' "$tree/rust/kernel/drm/mod.rs"
 cp "$here/tree/rust/kernel/meminfo.rs" "$tree/rust/kernel/"
 cp "$here/tree/rust/kernel/capability.rs" "$tree/rust/kernel/"
 grep -q "pub mod capability" "$tree/rust/kernel/lib.rs" ||
@@ -39,10 +42,15 @@ grep -q "pub mod fence" "$tree/rust/kernel/drm/mod.rs" ||
 grep -q "linux/dma-resv.h" "$tree/rust/bindings/bindings_helper.h" ||
   sed -i 's|^#include <drm/drm_ioctl.h>|&\n#include <linux/dma-resv.h>|' "$tree/rust/bindings/bindings_helper.h"
 cp "$here/tree/rust/helpers/drm_syncobj.c" "$tree/rust/helpers/"
+cp "$here/tree/rust/helpers/drm_kms.c" "$tree/rust/helpers/"
 grep -q drm_syncobj "$tree/rust/helpers/helpers.c" ||
   sed -i 's|^#include "drm.c"|&\n#include "drm_syncobj.c"|' "$tree/rust/helpers/helpers.c"
+grep -q drm_kms "$tree/rust/helpers/helpers.c" ||
+  sed -i 's|^#include "drm_syncobj.c"|&\n#include "drm_kms.c"|' "$tree/rust/helpers/helpers.c"
 grep -q drm_syncobj "$tree/rust/bindings/bindings_helper.h" ||
   sed -i 's|^#include <drm/drm_ioctl.h>|&\n#include <drm/drm_syncobj.h>\n#include <linux/dma-fence.h>|' "$tree/rust/bindings/bindings_helper.h"
+grep -q drm_atomic_helper "$tree/rust/bindings/bindings_helper.h" ||
+  sed -i 's|^#include <drm/drm_syncobj.h>|&\n#include <drm/drm_atomic.h>\n#include <drm/drm_atomic_helper.h>\n#include <drm/drm_atomic_state_helper.h>\n#include <drm/drm_connector.h>\n#include <drm/drm_crtc.h>\n#include <drm/drm_dumb_buffers.h>\n#include <drm/drm_edid.h>\n#include <drm/drm_encoder.h>\n#include <drm/drm_fbdev_shmem.h>\n#include <drm/drm_fourcc.h>\n#include <drm/drm_framebuffer.h>\n#include <drm/drm_gem_framebuffer_helper.h>\n#include <drm/drm_modes.h>\n#include <drm/drm_modeset_helper_vtables.h>\n#include <drm/drm_plane.h>\n#include <drm/drm_probe_helper.h>\n#include <drm/drm_vblank.h>\n#include <drm/clients/drm_client_setup.h>\n#include <linux/backlight.h>|' "$tree/rust/bindings/bindings_helper.h"
 grep -q "pub mod syncobj" "$tree/rust/kernel/drm/mod.rs" ||
   sed -i 's|^pub mod ioctl;|&\npub mod syncobj;|' "$tree/rust/kernel/drm/mod.rs"
 grep -q FEAT_SYNCOBJ "$tree/rust/kernel/drm/driver.rs" || {
@@ -54,6 +62,14 @@ grep -q FEAT_SYNCOBJ_TIMELINE "$tree/rust/kernel/drm/driver.rs" || {
   sed -i 's|^pub(crate) const FEAT_SYNCOBJ: u32 = .*|&\npub(crate) const FEAT_SYNCOBJ_TIMELINE: u32 = bindings::drm_driver_feature_DRIVER_SYNCOBJ_TIMELINE;|' "$tree/rust/kernel/drm/driver.rs"
   sed -i 's|^    const FEAT_SYNCOBJ: bool = false;|&\n\n    /// Sets the `DRIVER_SYNCOBJ_TIMELINE` feature: timeline sync objects.\n    const FEAT_SYNCOBJ_TIMELINE: bool = false;|' "$tree/rust/kernel/drm/driver.rs"
   sed -i 's|^        if T::FEAT_SYNCOBJ {|        if T::FEAT_SYNCOBJ_TIMELINE {\n            features \|= drm::driver::FEAT_SYNCOBJ_TIMELINE;\n        }\n\n&|' "$tree/rust/kernel/drm/device.rs"
+}
+grep -q FEAT_MODESET "$tree/rust/kernel/drm/driver.rs" || {
+  sed -i 's|^pub(crate) const FEAT_SYNCOBJ_TIMELINE: u32 = .*|&\npub(crate) const FEAT_MODESET: u32 = bindings::drm_driver_feature_DRIVER_MODESET;\npub(crate) const FEAT_ATOMIC: u32 = bindings::drm_driver_feature_DRIVER_ATOMIC;|' "$tree/rust/kernel/drm/driver.rs"
+  sed -i 's|^    const FEAT_SYNCOBJ_TIMELINE: bool = false;|&\n\n    /// Sets the `DRIVER_MODESET` feature: KMS display support.\n    const FEAT_MODESET: bool = false;\n\n    /// Sets the `DRIVER_ATOMIC` feature: atomic modesetting.\n    const FEAT_ATOMIC: bool = false;\n\n    /// Enables shmem fbdev emulation via `drm_fbdev_shmem_driver_fbdev_probe`.\n    const FEAT_FBDEV: bool = false;\n\n    /// Optional driver-provided dumb buffer allocator.\n    const DUMB_CREATE: Option<unsafe extern "C" fn(*mut bindings::drm_file, *mut bindings::drm_device, *mut bindings::drm_mode_create_dumb) -> core::ffi::c_int> = None;|' "$tree/rust/kernel/drm/driver.rs"
+  sed -i 's|^        if T::FEAT_SYNCOBJ_TIMELINE {|        if T::FEAT_MODESET {\n            features \|= drm::driver::FEAT_MODESET;\n        }\n        if T::FEAT_ATOMIC {\n            features \|= drm::driver::FEAT_ATOMIC;\n        }\n\n&|' "$tree/rust/kernel/drm/device.rs"
+  sed -i 's|^        dumb_create: T::Object::ALLOC_OPS.dumb_create,|        dumb_create: if T::DUMB_CREATE.is_some() { T::DUMB_CREATE } else { T::Object::ALLOC_OPS.dumb_create },|' "$tree/rust/kernel/drm/device.rs"
+  sed -i 's|^        dumb_map_offset: T::Object::ALLOC_OPS.dumb_map_offset,|        dumb_map_offset: if T::DUMB_CREATE.is_some() { Some(bindings::drm_gem_dumb_map_offset) } else { T::Object::ALLOC_OPS.dumb_map_offset },|' "$tree/rust/kernel/drm/device.rs"
+  sed -i 's|^        fbdev_probe: None,|        fbdev_probe: if T::FEAT_FBDEV { Some(bindings::drm_fbdev_shmem_driver_fbdev_probe) } else { None },|' "$tree/rust/kernel/drm/device.rs"
 }
 # The DRM core must not put objects into handle tables that the Rust side
 # did not make: handle lookup assumes the driver's own object type. Dumb

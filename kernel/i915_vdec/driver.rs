@@ -3,6 +3,7 @@
 //! Binding to the PCI device and registration with DRM.
 
 use kernel::{
+    bindings,
     device::{
         Bound,
         Core,
@@ -14,7 +15,12 @@ use kernel::{
     },
     drm::{
         self,
-        ioctl, //
+        gem::shmem,
+        ioctl,
+        kms::{
+            self,
+            SinglePipeKms, //
+        }, //
     },
     irq,
     new_mutex,
@@ -27,6 +33,7 @@ use kernel::{
 };
 
 use crate::{
+    display::DisplayBridge,
     engine::Engine,
     file::File,
     gem::Bo,
@@ -53,11 +60,18 @@ pub(crate) struct RegData<'drm> {
 pub(crate) struct Interrupt<'bound> {
     engine: Arc<Mutex<Engine<'bound>>>,
     signals: Arc<crate::engine::Signals<'bound>>,
+    kms: Option<Arc<SinglePipeKms<DisplayBridge>>>,
 }
 
 impl irq::ThreadedHandler for Interrupt<'_> {
     fn handle(&self) -> irq::ThreadedIrqReturn {
-        if self.signals.on_irq() {
+        let (wake, vblank) = self.signals.on_irq();
+        if vblank {
+            if let Some(kms) = &self.kms {
+                kms.handle_vblank();
+            }
+        }
+        if wake {
             irq::ThreadedIrqReturn::WakeThread
         } else {
             irq::ThreadedIrqReturn::Handled
@@ -85,6 +99,7 @@ pub(crate) struct VdecData<'bound> {
     // Then the interrupt handler, before the vectors it was registered on.
     _irq: Pin<KBox<irq::ThreadedRegistration<'bound, Interrupt<'bound>>>>,
     _vectors: KBox<pci::IrqVectorRegistration<'bound>>,
+    kms: Option<Arc<SinglePipeKms<DisplayBridge>>>,
     engine: Arc<Mutex<Engine<'bound>>>,
 }
 
@@ -138,15 +153,49 @@ impl pci::Driver for VdecPciDriver {
         // the GPU's page tables then map them 2 MiB at a time. Without,
         // everything still works, in small pages.
         let _ = drm::huge::use_huge_pages(&drm, c"within_size");
+        let (topology, is_tgl, disp_bar) = {
+            let eng = engine.lock();
+            (eng.topology(), eng.is_tigerlake(), eng.bar())
+        };
+        let kms = if is_tgl {
+            // SAFETY: `VdecPciDriver::unbind` calls `kms.callbacks().detach()`
+            // before `'bound` ends (and on probe failure `detach` runs below).
+            let bridge = unsafe { DisplayBridge::new(pdev, disp_bar)? };
+            match SinglePipeKms::init(&drm, bridge) {
+                Ok(kms) => Some(kms),
+                Err(e) => {
+                    dev_warn!(pdev, "KMS init failed ({:?}); continuing headless\n", e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let for_ioctls = engine.clone();
-        let topology = engine.lock().topology();
         let reg_data = pin_init!(RegData { pdev, engine: for_ioctls, topology });
         // SAFETY: the registration is stored in the driver's device data,
         // which the driver core drops when the device is unbound; it is
         // never leaked, so the registration data cannot outlive `'bound`.
-        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, reg_data, 0)? };
+        let reg = match unsafe { drm::Registration::new(pdev.as_ref(), drm, reg_data, 0) } {
+            Ok(reg) => reg,
+            Err(e) => {
+                if let Some(kms) = &kms {
+                    kms.callbacks().detach();
+                }
+                return Err(e);
+            }
+        };
 
-        let vectors = KBox::new(pdev.alloc_irq_vectors(1, 1, pci::IrqTypes::default().with(pci::IrqType::Msi))?, GFP_KERNEL)?;
+        let vectors = match pdev.alloc_irq_vectors(1, 1, pci::IrqTypes::default().with(pci::IrqType::Msi)) {
+            Ok(v) => KBox::new(v, GFP_KERNEL)?,
+            Err(e) => {
+                if let Some(kms) = &kms {
+                    kms.shutdown();
+                    kms.callbacks().detach();
+                }
+                return Err(e);
+            }
+        };
         // SAFETY: the reference is to the heap allocation of `vectors`, which
         // does not move when the box does. The box goes into the driver's
         // device data in a field declared after the interrupt registration,
@@ -155,31 +204,56 @@ impl pci::Driver for VdecPciDriver {
         let stable: &'bound pci::IrqVectorRegistration<'bound> = unsafe { &*core::ptr::from_ref(&*vectors) };
         let request: irq::IrqRequest<'bound> = stable.index(0)?.into();
         let signals = engine.lock().signals();
-        let handler = Interrupt { engine: engine.clone(), signals };
+        let handler = Interrupt { engine: engine.clone(), signals, kms: kms.clone() };
         // SAFETY: the registration is stored in the driver's device data,
         // which the driver core drops when the device is unbound; it is
         // never leaked, so the handler cannot run after `'bound` ends.
-        let irq = KBox::pin_init(
+        let irq = match KBox::pin_init(
             unsafe { irq::ThreadedRegistration::new(request, irq::Flags::TRIGGER_NONE, c"i915_vdec", Ok(handler)) },
             GFP_KERNEL,
-        )?;
+        ) {
+            Ok(irq) => irq,
+            Err(e) => {
+                if let Some(kms) = &kms {
+                    kms.shutdown();
+                    kms.callbacks().detach();
+                }
+                return Err(e);
+            }
+        };
         engine.lock().enable_interrupts()?;
+        if let Some(kms) = &kms {
+            kms.register_backlight(pdev.as_ref());
+            kms.setup_fbdev();
+            dev_info!(pdev, "eDP-1 KMS display and backlight ready\n");
+        }
         dev_info!(pdev, "render, video and enhancement engines ready\n");
-        Ok(VdecData { _reg: reg, _irq: irq, _vectors: vectors, engine })
+        Ok(VdecData { _reg: reg, _irq: irq, _vectors: vectors, kms, engine })
     }
 
     fn unbind<'bound>(_pdev: &'bound pci::Device<Core<'_>>, this: Pin<&Self::Data<'bound>>) {
+        if let Some(kms) = &this.kms {
+            kms.shutdown();
+            kms.callbacks().detach();
+        }
         // Waits for a running batch, then stops the GPU for good, before any
         // memory it could reach is unmapped or freed.
         this.engine.lock().shutdown();
     }
 
     fn suspend<'bound>(_pdev: &'bound pci::Device<Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
+        if let Some(kms) = &this.kms {
+            kms.callbacks().suspend();
+        }
         this.engine.lock().suspend()
     }
 
     fn resume<'bound>(_pdev: &'bound pci::Device<Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
-        this.engine.lock().resume()
+        this.engine.lock().resume()?;
+        if let Some(kms) = &this.kms {
+            kms.callbacks().resume();
+        }
+        Ok(())
     }
 }
 
@@ -193,6 +267,26 @@ const INFO: drm::DriverInfo = drm::DriverInfo {
     desc: c"Intel Graphics (i915-vdec, Rust)",
 };
 
+impl VdecDrmDriver {
+    /// Allocates a write-combined shmem dumb scanout buffer as a genuine `Bo`
+    /// (marked `dumb` so `execbuffer2` rejects it per DRM spec).
+    unsafe extern "C" fn dumb_create(
+        file_priv: *mut bindings::drm_file,
+        dev: *mut bindings::drm_device,
+        args: *mut bindings::drm_mode_create_dumb,
+    ) -> core::ffi::c_int {
+        // SAFETY: called from DRM's `dumb_create` hook for `VdecDrmDriver`.
+        unsafe {
+            kms::dumb_create_with::<Self, _>(file_priv, dev, args, |drm_dev, size| {
+                let config = shmem::ObjectConfig { map_wc: true, parent_resv_obj: None };
+                let bo = Bo::new(drm_dev, size, config, ())?;
+                bo.mark_dumb();
+                Ok(bo)
+            })
+        }
+    }
+}
+
 #[vtable]
 impl drm::Driver for VdecDrmDriver {
     type Data = ();
@@ -205,6 +299,16 @@ impl drm::Driver for VdecDrmDriver {
     const FEAT_RENDER: bool = true;
     const FEAT_SYNCOBJ: bool = true;
     const FEAT_SYNCOBJ_TIMELINE: bool = true;
+    const FEAT_MODESET: bool = true;
+    const FEAT_ATOMIC: bool = true;
+    const FEAT_FBDEV: bool = true;
+    const DUMB_CREATE: Option<
+        unsafe extern "C" fn(
+            *mut bindings::drm_file,
+            *mut bindings::drm_device,
+            *mut bindings::drm_mode_create_dumb,
+        ) -> core::ffi::c_int,
+    > = Some(Self::dumb_create);
 
     // One entry per i915 ioctl number (see i915_vdec_drm.h).
     kernel::declare_drm_ioctls! {

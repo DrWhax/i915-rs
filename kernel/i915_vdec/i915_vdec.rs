@@ -9,6 +9,7 @@
 //! client gets its own GPU address space, in which only its own buffers
 //! are mapped. There is no display support.
 
+mod display;
 mod driver;
 mod engine;
 mod file;

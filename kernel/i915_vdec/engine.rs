@@ -347,10 +347,28 @@ struct SignalState {
 }
 
 /// Clears what the GPU has raised so that it can interrupt again, and
-/// returns the events each engine reported. Safe to call in hard-IRQ context.
-fn ack_irq(bar: &Bar0<'_>) -> Result<[u32; 3]> {
+/// returns `(raised_engines, vblank_fired)`. Safe to call in hard-IRQ context.
+fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; 3], bool)> {
     let mut raised = [0; 3];
+    let mut vblank = false;
+    let mstr = bar.try_read32(GFX_MSTR_IRQ)?;
     bar.try_write32(0, GFX_MSTR_IRQ)?;
+    if mstr & (1 << 16) != 0 {
+        let disp_ctl = bar.try_read32(crate::display::GEN11_DISPLAY_INT_CTL)?;
+        bar.try_write32(0, crate::display::GEN11_DISPLAY_INT_CTL)?;
+        if disp_ctl & crate::display::GEN11_DE_PIPE_A_IRQ != 0 {
+            let iir = bar.try_read32(crate::display::GEN8_DE_PIPE_IIR_A)?;
+            if iir != 0 {
+                bar.try_write32(iir, crate::display::GEN8_DE_PIPE_IIR_A)?;
+                if iir & crate::display::GEN8_PIPE_VBLANK != 0 {
+                    vblank = true;
+                }
+            }
+        }
+        if disp_ctl & crate::display::GEN11_DISPLAY_IRQ_ENABLE != 0 {
+            bar.try_write32(crate::display::GEN11_DISPLAY_IRQ_ENABLE, crate::display::GEN11_DISPLAY_INT_CTL)?;
+        }
+    }
     for group in 0..2 {
         let pending = bar.try_read32(GT_INTR_DW + 4 * group)?;
         for bit in (0..32).filter(|bit| pending >> bit & 1 == 1) {
@@ -377,7 +395,7 @@ fn ack_irq(bar: &Bar0<'_>) -> Result<[u32; 3]> {
         }
     }
     bar.try_write32(1 << 31, GFX_MSTR_IRQ)?;
-    Ok(raised)
+    Ok((raised, vblank))
 }
 
 /// What the hard-IRQ handler needs to acknowledge interrupts and signal
@@ -462,7 +480,7 @@ impl<'bound> Signals<'bound> {
     fn take_raised(&self, poll_hw: bool) -> [u32; 3] {
         let mut st = self.state.lock();
         if poll_hw && st.irq_enabled {
-            if let Ok(hw) = ack_irq(&self.bar) {
+            if let Ok((hw, _)) = ack_irq(&self.bar) {
                 for lane in 0..3 {
                     st.raised[lane] |= hw[lane];
                 }
@@ -473,17 +491,21 @@ impl<'bound> Signals<'bound> {
         raised
     }
 
-    /// Hard-IRQ entry point: acknowledges GPU interrupts and signals finished
-    /// fences immediately. Returns `true` if the IRQ thread must wake up.
-    pub(crate) fn on_irq(&self) -> bool {
+    /// Hard-IRQ entry point: acknowledges GPU & display interrupts and signals
+    /// finished fences immediately. Returns `(wake_engine_thread, vblank_fired)`.
+    pub(crate) fn on_irq(&self) -> (bool, bool) {
         let mut st = self.state.lock();
         if !st.irq_enabled {
-            return false;
+            return (false, false);
         }
-        let raised = ack_irq(&self.bar).unwrap_or([0; 3]);
+        let (raised, vblank) = ack_irq(&self.bar).unwrap_or(([0; 3], false));
         let mut wake = st.needs_pump;
         let mut any_signalled = false;
+        let mut any_gt_event = false;
         for lane in 0..self.pages.len() {
+            if raised[lane] != 0 {
+                any_gt_event = true;
+            }
             if raised[lane] & (WATCHDOG | COMMAND_ERROR) != 0 {
                 st.raised[lane] |= raised[lane];
                 wake = true;
@@ -504,11 +526,12 @@ impl<'bound> Signals<'bound> {
                 wake = true;
             }
         }
-        // Wake on any unexpected/untracked completion so nothing can ever stall.
-        if !any_signalled {
+        // Wake on any unexpected/untracked GT completion so nothing can ever stall
+        // (pure display vblank IRQs without GT events need not wake the GT thread).
+        if !any_signalled && (any_gt_event || !vblank) {
             wake = true;
         }
-        wake
+        (wake, vblank)
     }
 }
 
@@ -791,8 +814,12 @@ impl<'bound> Engine<'bound> {
         i32::from(self.uc.as_ref().is_some_and(Uc::huc_authenticated))
     }
 
-    fn is_tigerlake(&self) -> bool {
+    pub(crate) fn is_tigerlake(&self) -> bool {
         (self.pdev.device_id() & 0xff00) == 0x9a00
+    }
+
+    pub(crate) fn bar(&self) -> Arc<Bar0<'bound>> {
+        self.bar.clone()
     }
 
     fn rd(&self, reg: usize) -> Result<u32> {
@@ -939,11 +966,13 @@ impl<'bound> Engine<'bound> {
         }
 
         // The global GTT still holds whatever firmware and earlier drivers
-        // mapped, by now pointing at memory that belongs to others. Nothing
-        // unprivileged can reach it, but nothing should be there to reach
-        // either: every entry goes to a page of ours.
+        // mapped, by now pointing at memory that belongs to others. On Tiger
+        // Lake, preserve the reserved display scanout region `[0 .. 96 MiB)` so
+        // an active UEFI GOP or KMS scanout framebuffer never flashes black
+        // across GT reset; every other entry goes to our scratch page.
         let scratch = self.ggtt_scratch.dma_address() | 1;
-        for index in 0..GGTT_ENTRIES {
+        let first_clear = if self.is_tigerlake() { crate::display::DISPLAY_GGTT_END_PAGE } else { 0 };
+        for index in first_clear..GGTT_ENTRIES {
             self.bar.try_write64(scratch, GGTT_PTES + index * 8)?;
         }
         // (Which leaves no context's image in any engine's windows.)

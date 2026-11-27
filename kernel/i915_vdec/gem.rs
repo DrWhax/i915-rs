@@ -58,9 +58,30 @@ pub(crate) struct BoData {
     /// the last that only reads it (see `schedule`).
     written: [Atomic<i64>; 3],
     read: [Atomic<i64>; 3],
+    /// Non-zero for dumb scanout buffers created via `DRM_IOCTL_MODE_CREATE_DUMB`
+    /// (must not be used for GPU command submission per DRM spec).
+    dumb: Atomic<i64>,
+    /// Legacy GEM tiling mode set via `DRM_I915_GEM_SET_TILING` (`0`=none,
+    /// `1`=X-tiled, `2`=Y-tiled), used when legacy `ADDFB` omits format modifiers.
+    tiling: Atomic<i64>,
 }
 
 impl BoData {
+    pub(crate) fn mark_dumb(&self) {
+        self.dumb.store(1, Relaxed);
+    }
+
+    pub(crate) fn is_dumb(&self) -> bool {
+        self.dumb.load(Relaxed) != 0
+    }
+
+    pub(crate) fn set_tiling(&self, mode: u32) {
+        self.tiling.store(mode as i64, Relaxed);
+    }
+
+    pub(crate) fn tiling(&self) -> u32 {
+        self.tiling.load(Relaxed) as u32
+    }
     /// Records that job `number` of engine `lane` uses the buffer, writing
     /// it if `write`, and raises `after` to the jobs on other engines that
     /// it therefore has to follow: a reader follows the writers, a writer
@@ -108,6 +129,8 @@ impl gem::DriverObject for BoData {
             pinned: Atomic::new(0),
             written: [Atomic::new(0), Atomic::new(0), Atomic::new(0)],
             read: [Atomic::new(0), Atomic::new(0), Atomic::new(0)],
+            dumb: Atomic::new(0),
+            tiling: Atomic::new(0),
         })
     }
 
