@@ -105,6 +105,8 @@ pub struct HevcEncoder {
     dev: Device,
     ctx: Context,
     size: (u32, u32),
+    coded: (u32, u32),
+    bit_depth: u8,
     layout: Nv12Layout,
     quarter: Nv12Layout,
     eighth: Nv12Layout,
@@ -132,22 +134,43 @@ impl HevcEncoder {
         Self::with_context(dev, ctx, width, height)
     }
 
+    /// Creates a 10-bit HEVC Main 10 encoder (expecting P010 input).
+    pub fn new_10bit(dev: Device, width: u32, height: u32) -> Result<Self> {
+        let ctx = dev.create_context()?;
+        Self::with_context_bit_depth(dev, ctx, width, height, 10)
+    }
+
     /// Like [`HevcEncoder::new`], submitting onto a caller-owned `ctx`.
     pub fn with_context(dev: Device, ctx: Context, width: u32, height: u32) -> Result<Self> {
+        Self::with_context_bit_depth(dev, ctx, width, height, 8)
+    }
+
+    /// Like [`HevcEncoder::with_context`], selecting 8-bit Main (`8`) or
+    /// 10-bit Main 10 (`10`).
+    pub fn with_context_bit_depth(dev: Device, ctx: Context, width: u32, height: u32, bit_depth: u8) -> Result<Self> {
         if !(MIN_SIZE..=MAX_SIZE).contains(&width) || !(MIN_SIZE..=MAX_SIZE).contains(&height) || width % 2 != 0 || height % 2 != 0 {
             return Err(Error::Unsupported("HEVC encoding of this frame size"));
         }
+        if bit_depth != 8 && bit_depth != 10 {
+            return Err(Error::Unsupported("HEVC encoding bit depth other than 8 or 10"));
+        }
+        let ten_bit = bit_depth > 8;
+        let sample_bytes = if ten_bit { 2u32 } else { 1 };
         // Whole 8x8 blocks.
         let (w, h) = (width.next_multiple_of(8), height.next_multiple_of(8));
-        let layout = Nv12Layout::new(w, h);
+        let layout = Nv12Layout::new(w * sample_bytes, h);
+        // Quarter and eighth downscaled reference surfaces stay 8-bit even for Main 10.
         let quarter = Nv12Layout::new((w / 4).next_multiple_of(16), (h / 4).next_multiple_of(64));
         // (An eighth of the width; described with the rows of the quarter size.)
         let eighth = Nv12Layout::new((w / 8).next_multiple_of(8), quarter.height);
         let ctbs = (w.div_ceil(64) * h.div_ceil(64)) as u64;
-        let rows = || dev.create_bo(w.next_multiple_of(64) as u64 * 128 + 16384);
-        let columns = || dev.create_bo(h.next_multiple_of(64) as u64 * 160 + 16384);
+        let wide = sample_bytes as u64;
+        let rows = || dev.create_bo(w.next_multiple_of(64) as u64 * 128 * wide + 16384);
+        let columns = || dev.create_bo(h.next_multiple_of(64) as u64 * 160 * wide + 16384);
         Ok(Self {
             size: (width, height),
+            coded: (w, h),
+            bit_depth,
             rows: [rows()?, rows()?, rows()?],
             columns: [columns()?, columns()?, columns()?],
             reports: [dev.create_bo(ctbs * 1100 + 65536)?, dev.create_bo(ctbs * 1100 + 65536)?, dev.create_bo(16384)?, dev.create_bo(ctbs * 256 + 16384)?],
@@ -254,10 +277,15 @@ impl HevcEncoder {
         self.size
     }
 
+    /// The bit depth the encoder was made for (`8` or `10`).
+    pub fn bit_depth(&self) -> u8 {
+        self.bit_depth
+    }
+
     /// Buffers for one frame's reconstruction.
     pub fn reconstruction(&self) -> Result<Reconstruction> {
         let (l, q, e) = (&self.layout, &self.quarter, &self.eighth);
-        let motion_units = (l.width.div_ceil(64) * l.height.div_ceil(16)).next_multiple_of(2);
+        let motion_units = (self.coded.0.div_ceil(64) * self.coded.1.div_ceil(16)).next_multiple_of(2);
         Ok(Reconstruction {
             full: self.dev.create_bo(l.size())?,
             quarter: self.dev.create_bo(q.size())?,
@@ -266,14 +294,21 @@ impl HevcEncoder {
         })
     }
 
-    /// Uploads plain NV12 into a pooled Y-tiled GPU buffer.
-    fn upload(&self, nv12: &[u8]) -> Result<Bo> {
+    /// Uploads plain NV12 (8-bit) or P010 (10-bit) into a pooled Y-tiled GPU buffer.
+    fn upload(&self, pixels: &[u8]) -> Result<Bo> {
         let bo = self.dev.create_bo(self.layout.size())?;
         let mut map = bo.map()?;
-        let ok = self.layout.tile_nv12(self.size.0, self.size.1, nv12, |op| match op {
-            TileWrite::Gather(band, src) => map.gather(band, src),
-            TileWrite::Raw(off, bytes) => map.write(off, bytes),
-        })?;
+        let ok = if self.bit_depth > 8 {
+            self.layout.tile_p010(self.size.0, self.size.1, pixels, |op| match op {
+                TileWrite::Gather(band, src) => map.gather(band, src),
+                TileWrite::Raw(off, bytes) => map.write(off, bytes),
+            })?
+        } else {
+            self.layout.tile_nv12(self.size.0, self.size.1, pixels, |op| match op {
+                TileWrite::Gather(band, src) => map.gather(band, src),
+                TileWrite::Raw(off, bytes) => map.write(off, bytes),
+            })?
+        };
         if !ok {
             return Err(Error::Invalid("frame of the wrong size"));
         }
@@ -319,7 +354,7 @@ impl HevcEncoder {
             let stream = headers::Stream {
                 width: self.size.0,
                 height: self.size.1,
-                bit_depth: 8,
+                bit_depth: self.bit_depth,
                 frame_rate: self.frame_rate,
                 cu_qp_delta: brc,
             };
@@ -413,17 +448,25 @@ impl HevcEncoder {
         let output = self.dev.create_bo(2 * self.layout.size() + RECORDS_START)?;
         let status = self.dev.create_bo(4096)?;
         let qp = settings.qp;
+        let ten_bit = self.bit_depth > 8;
+        let (coded_w, coded_h) = self.coded;
         let (l, q, e, s) = (self.layout, self.quarter, self.eighth, *source_layout);
         let by_qp = if intra { &tables::BY_QP_INTRA[qp as usize] } else { &tables::BY_QP_PREDICTED[qp as usize] };
-        let extent = (l.height - 1) << 16 | (l.width - 1);
+        let extent = (coded_h - 1) << 16 | (coded_w - 1);
 
         // Build CMD1, HCP_PIC_STATE, CMD2, HCP_SLICE_STATE, and headers once:
         // emitted inline for CQP, or placed into `slbb_in` for HuC BRC to patch.
         let mut cmd1 = if intra { tables::CMD1_INTRA } else { tables::CMD1_PREDICTED };
         cmd1[14] = by_qp[0];
         let mut pic_state = if intra { tables::PIC_STATE_INTRA } else { tables::PIC_STATE_PREDICTED };
-        pic_state[1] = (pic_state[1] & 0x8000) | (l.height / 8 - 1) << 16 | (l.width / 8 - 1);
+        pic_state[1] = (pic_state[1] & 0x8000) | (coded_h / 8 - 1) << 16 | (coded_w / 8 - 1);
         pic_state[19] = (pic_state[19] & !0xff00) | qp << 8;
+        if ten_bit {
+            // bit_depth_luma_minus8 = 2 (bits 25:24), bit_depth_chroma_minus8 = 2 (bits 29:28)
+            pic_state[5] = 0x1200_4800;
+            pic_state[6] = 0x9000;
+            pic_state[35] = 0x0220_0000;
+        }
         let mut cmd2 = if intra { tables::CMD2_INTRA } else { tables::CMD2_PREDICTED };
         cmd2[1] = extent;
         (cmd2[6], cmd2[26], cmd2[27]) = (by_qp[1], by_qp[2], by_qp[3]);
@@ -479,7 +522,7 @@ impl HevcEncoder {
 
             let init_dmem = if brc.needs_init {
                 let bo = zeroed_bo(&self.dev, 4096)?;
-                bo.map()?.write(0, &build_hevc_init_dmem(&brc.params, self.size.0, self.size.1))?;
+                bo.map()?.write(0, &build_hevc_init_dmem(&brc.params, self.size.0, self.size.1, self.bit_depth))?;
                 Some(bo)
             } else {
                 None
@@ -531,6 +574,8 @@ impl HevcEncoder {
 
         struct PassCtx<'a> {
             intra: bool,
+            ten_bit: bool,
+            coded: (u32, u32),
             poc: i32,
             reference_poc: i32,
             extent: u32,
@@ -560,6 +605,7 @@ impl HevcEncoder {
 
         fn emit_encode_pass<'a>(c: &PassCtx<'a>, b: &mut Batch<'a>, slbb: Option<&'a Bo>) -> Result<()> {
             let (l, q, e, s) = (c.l, c.q, c.e, c.s);
+            let (coded_w, coded_h) = c.coded;
             let dims = |width: u32, height: u32| (height - 1) << 18 | (width - 1) << 4;
             let pitch_bits = |pitch: u32| (pitch - 1) << 3 | 3;
             let pipe_mode = if slbb.is_some() { 0x1e05 } else { 0x1c05 };
@@ -568,8 +614,14 @@ impl HevcEncoder {
             b.emit(&[header(0x738a_0000, 3), 1, 0]);
             b.emit(&[MFX_WAIT, header(0x7380_0000, 7), pipe_mode, 0, 0, 0, 0, 0, MFX_WAIT]);
             // HCP_SURFACE_STATE: source, reconstruction, references.
-            for (id, pitch, chroma_row) in [(1, s.pitch, s.aligned_height), (0, l.pitch, l.aligned_height), (5, l.pitch, l.aligned_height)] {
-                b.emit(&[header(0x7381_0000, 5), id << 28 | (pitch - 1), 0x2000_0000 | chroma_row, chroma_row << 16, 0]);
+            let src_fmt = if c.ten_bit { 0x6800_0000 } else { 0x2000_0000 };
+            let rec_fmt = if c.ten_bit { 0x1800_0000 } else { 0x2000_0000 };
+            for (id, pitch, chroma_row, fmt) in [
+                (1, s.pitch, s.aligned_height, src_fmt),
+                (0, l.pitch, l.aligned_height, rec_fmt),
+                (5, l.pitch, l.aligned_height, rec_fmt),
+            ] {
+                b.emit(&[header(0x7381_0000, 5), id << 28 | (pitch - 1), fmt | chroma_row, chroma_row << 16, 0]);
             }
 
             // HCP_PIPE_BUF_ADDR_STATE.
@@ -618,9 +670,11 @@ impl HevcEncoder {
             }
 
             // VDENC_PIPE_MODE_SELECT and its surfaces.
-            b.emit(&[header(0x7080_0000, 6), 0x0122_8080, 0x002b_030a, 0x0401_0303, 0, 0]);
-            b.emit(&[header(0x7081_0000, 6), 0, dims(l.width, l.height) | 8, 0x2070_0000 | pitch_bits(s.pitch), s.aligned_height, s.aligned_height]);
-            b.emit(&[header(0x7082_0000, 6), 0, dims(l.width, l.height), 0x2000_0000 | pitch_bits(l.pitch), l.aligned_height, l.aligned_height]);
+            let vdenc_mode = if c.ten_bit { 0x0122_a080 } else { 0x0122_8080 };
+            let vdenc_src_fmt = if c.ten_bit { 0x6870_0000 } else { 0x2070_0000 };
+            b.emit(&[header(0x7080_0000, 6), vdenc_mode, 0x002b_030a, 0x0401_0303, 0, 0]);
+            b.emit(&[header(0x7081_0000, 6), 0, dims(coded_w, coded_h) | 8, vdenc_src_fmt | pitch_bits(s.pitch), s.aligned_height, s.aligned_height]);
+            b.emit(&[header(0x7082_0000, 6), 0, dims(coded_w, coded_h), 0x2000_0000 | pitch_bits(l.pitch), l.aligned_height, l.aligned_height]);
             b.emit(&[
                 header(0x7083_0000, 10),
                 0,
@@ -663,7 +717,13 @@ impl HevcEncoder {
                 b.emit(c.pic_state);
                 b.emit(c.cmd2);
             }
-            b.emit(if c.intra { &tables::RDOQ_INTRA } else { &tables::RDOQ_PREDICTED });
+            let rdoq = match (c.ten_bit, c.intra) {
+                (true, true) => &tables::RDOQ10_INTRA,
+                (true, false) => &tables::RDOQ10_PREDICTED,
+                (false, true) => &tables::RDOQ_INTRA,
+                (false, false) => &tables::RDOQ_PREDICTED,
+            };
+            b.emit(rdoq);
             if !c.intra {
                 // HCP_REF_IDX_STATE for both lists: the one reference.
                 let distance = c.poc.wrapping_sub(c.reference_poc).clamp(-128, 127) as u8 as u32;
@@ -687,7 +747,7 @@ impl HevcEncoder {
             }
 
             let mut w = if c.intra { tables::WALKER_INTRA } else { tables::WALKER_PREDICTED };
-            w[2] = l.width.div_ceil(64) << 16 | l.height.div_ceil(64);
+            w[2] = coded_w.div_ceil(64) << 16 | coded_h.div_ceil(64);
             w[5] = c.extent;
             w[12..16].copy_from_slice(&c.by_qp[6..10]);
             b.emit(&w);
@@ -701,6 +761,8 @@ impl HevcEncoder {
 
         let pctx = PassCtx {
             intra,
+            ten_bit,
+            coded: self.coded,
             poc: settings.poc,
             reference_poc: settings.reference_poc,
             extent,
@@ -781,7 +843,7 @@ fn zeroed_bo(dev: &Device, size: u64) -> Result<Bo> {
     Ok(bo)
 }
 
-fn build_hevc_init_dmem(p: &BrcParams, width: u32, height: u32) -> [u8; 192] {
+fn build_hevc_init_dmem(p: &BrcParams, width: u32, height: u32, bit_depth: u8) -> [u8; 192] {
     let mut d = [0u8; 192];
     let fps_int = (p.frame_rate.0 / p.frame_rate.1).max(1);
     let max_frame = ((width as u64 * height as u64 * 3 / 4).clamp(65536, 2_000_000)) as u32;
@@ -796,7 +858,8 @@ fn build_hevc_init_dmem(p: &BrcParams, width: u32, height: u32) -> [u8; 192] {
     brc::put_u32(&mut d, 0x30, width << 16);
     brc::put_u32(&mut d, 0x34, height);
     brc::put_u32(&mut d, 0x38, ((p.max_qp as u32) << 24) | ((p.min_qp as u32) << 16));
-    brc::put_u32(&mut d, 0x3c, 0x0008_0800);
+    let bd = bit_depth as u32;
+    brc::put_u32(&mut d, 0x3c, (bd << 16) | (bd << 8));
     for (i, &w) in brc::dev_thresh(p.buf_size, p.max_bitrate).iter().enumerate() {
         brc::put_u32(&mut d, 0x44 + i * 4, w);
     }

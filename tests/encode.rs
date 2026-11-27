@@ -175,3 +175,77 @@ fn standalone_hevc_encode_cqp_and_brc() {
         assert!((250_000.0..=600_000.0).contains(&actual_bps), "HEVC standalone CBR actual {actual_bps:.0} bps");
     }
 }
+
+/// PSNR between two P010 (10-bit in top bits of u16 LE) frames, in dB.
+fn psnr_p010(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for (ca, cb) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
+        let va = (u16::from_le_bytes([ca[0], ca[1]]) >> 6) as f64;
+        let vb = (u16::from_le_bytes([cb[0], cb[1]]) >> 6) as f64;
+        let d = va - vb;
+        sum += d * d;
+        count += 1;
+    }
+    let mse = sum / count as f64;
+    if mse == 0.0 { 100.0 } else { 10.0 * (1023.0 * 1023.0 / mse).log10() }
+}
+
+#[test]
+fn hevc_main10_encode_cqp_and_brc() {
+    use i915_vdec::brc::RateControl;
+    use i915_vdec::hevcenc::HevcEncoder;
+    use i915_vdec::hevcstream::HevcStreamDecoder;
+
+    let input = fs::read(format!("{CAPTURES}/vp9a/vp9a.sw.yuv")).unwrap();
+    let (width, height) = (352usize, 288usize);
+    let frame_size = width * height * 3 / 2;
+    // Promote 8-bit NV12 samples to 10-bit P010 (top 10 bits of LE u16).
+    let frames_p010: Vec<Vec<u8>> = input
+        .chunks_exact(frame_size)
+        .map(|f| f.iter().flat_map(|&v| ((v as u16) << 8).to_le_bytes()).collect())
+        .collect();
+
+    // 1. Standalone 10-bit Main 10 CQP round-trip through HevcStreamDecoder.
+    let mut enc = HevcEncoder::new_10bit(device(), width as u32, height as u32).unwrap();
+    enc.set_qp(24).unwrap();
+    enc.set_keyint(5).unwrap();
+    let mut stream = Vec::new();
+    for f in &frames_p010 {
+        stream.extend(enc.encode(f).unwrap());
+    }
+    let decoded = HevcStreamDecoder::new(device()).unwrap().decode(&stream).unwrap();
+    assert_eq!(decoded.len(), frames_p010.len());
+    for (i, (out, orig)) in decoded.iter().zip(&frames_p010).enumerate() {
+        assert_eq!((out.width, out.height, out.bit_depth), (width as u32, height as u32, 10));
+        let q = psnr_p010(&out.nv12, orig);
+        assert!(q > 35.0, "HEVC Main 10 CQP frame {i}: {q:.2} dB");
+    }
+
+    // 2. Standalone 10-bit Main 10 HuC CBR round-trip when HuC is authenticated.
+    if device().huc_status() {
+        let total = 60usize;
+        let mut enc = HevcEncoder::new_10bit(device(), width as u32, height as u32).unwrap();
+        enc.set_rate_control(RateControl::cbr(500_000), (30, 1), 30).unwrap();
+        let mut stream = Vec::new();
+        for i in 0..total {
+            stream.extend(enc.encode(&frames_p010[i % frames_p010.len()]).unwrap());
+        }
+        let actual_bps = (stream.len() as f64 * 8.0) / (total as f64 / 30.0);
+        let decoded = HevcStreamDecoder::new(device()).unwrap().decode(&stream).unwrap();
+        assert_eq!(decoded.len(), total);
+        let avg_psnr: f64 = decoded
+            .iter()
+            .enumerate()
+            .map(|(i, out)| {
+                assert_eq!(out.bit_depth, 10);
+                psnr_p010(&out.nv12, &frames_p010[i % frames_p010.len()])
+            })
+            .sum::<f64>()
+            / total as f64;
+        eprintln!("HEVC Main 10 CBR 500k: actual={:.1} kbps, avg_psnr={avg_psnr:.2} dB", actual_bps / 1000.0);
+        assert!(avg_psnr > 32.0, "HEVC Main 10 CBR PSNR too low: {avg_psnr:.2} dB");
+        assert!((300_000.0..=750_000.0).contains(&actual_bps), "HEVC Main 10 CBR actual {actual_bps:.0} bps");
+    }
+}

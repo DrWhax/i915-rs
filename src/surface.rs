@@ -197,19 +197,44 @@ impl Nv12Layout {
         nv12: &[u8],
         out: impl FnMut(TileWrite) -> Result<(), E>,
     ) -> Result<bool, E> {
-        let (w, h) = (width as usize, height as usize);
-        if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || width > self.width || height > self.height {
+        self.tile_pixels(width, height, 1, nv12, out)
+    }
+
+    /// Like [`Nv12Layout::tile_nv12`], for a plain P010 picture (`width` x
+    /// `height` luma samples, 2 bytes per sample). `self.width` is in bytes
+    /// (`coded_width * 2`).
+    pub fn tile_p010<E>(
+        &self,
+        width: u32,
+        height: u32,
+        p010: &[u8],
+        out: impl FnMut(TileWrite) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        self.tile_pixels(width, height, 2, p010, out)
+    }
+
+    fn tile_pixels<E>(
+        &self,
+        width: u32,
+        height: u32,
+        sample_bytes: u32,
+        pixels: &[u8],
+        out: impl FnMut(TileWrite) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let (w, h, sb) = (width as usize, height as usize, sample_bytes as usize);
+        if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || width * sample_bytes > self.width || height > self.height {
             return Ok(false);
         }
-        if nv12.len() != w * h * 3 / 2 {
+        if pixels.len() != w * sb * h * 3 / 2 {
             return Ok(false);
         }
-        self.tile_nv12_from(
+        self.tile_pixels_from(
             width,
             height,
-            |offset, into| into.copy_from_slice(&nv12[offset..offset + into.len()]),
+            sample_bytes,
+            |offset, into| into.copy_from_slice(&pixels[offset..offset + into.len()]),
             &mut Vec::new(),
-            Some(nv12),
+            Some(pixels),
             out,
         )
     }
@@ -222,15 +247,44 @@ impl Nv12Layout {
         &self,
         width: u32,
         height: u32,
+        read: impl FnMut(usize, &mut [u8]),
+        scratch: &mut Vec<u8>,
+        direct: Option<&[u8]>,
+        out: impl FnMut(TileWrite) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        self.tile_pixels_from(width, height, 1, read, scratch, direct, out)
+    }
+
+    /// Like [`Nv12Layout::tile_nv12_from`], for a plain P010 picture (2 bytes
+    /// per sample; `self.width` is in bytes).
+    pub fn tile_p010_from<E>(
+        &self,
+        width: u32,
+        height: u32,
+        read: impl FnMut(usize, &mut [u8]),
+        scratch: &mut Vec<u8>,
+        direct: Option<&[u8]>,
+        out: impl FnMut(TileWrite) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        self.tile_pixels_from(width, height, 2, read, scratch, direct, out)
+    }
+
+    fn tile_pixels_from<E>(
+        &self,
+        width: u32,
+        height: u32,
+        sample_bytes: u32,
         mut read: impl FnMut(usize, &mut [u8]),
         scratch: &mut Vec<u8>,
         direct: Option<&[u8]>,
         mut out: impl FnMut(TileWrite) -> Result<(), E>,
     ) -> Result<bool, E> {
-        let (w, h) = (width as usize, height as usize);
-        if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || width > self.width || height > self.height {
+        let sb = sample_bytes as usize;
+        let (w_samples, h) = (width as usize, height as usize);
+        if w_samples == 0 || h == 0 || w_samples % 2 != 0 || h % 2 != 0 || width * sample_bytes > self.width || height > self.height {
             return Ok(false);
         }
+        let w = w_samples * sb;
         let tile_h = TILE_H as usize;
         let col_w = Band::COLUMN_W;
         let tiles_per_row = (self.pitch / TILE_W) as usize;
@@ -244,6 +298,7 @@ impl Nv12Layout {
         // Reusable single-row buffer only needed when padding bottom rows.
         let mut last_row = Vec::new();
         for (first_row, total_rows, plane_at, have_rows, chroma) in planes {
+            let unit = sb * (1 + chroma);
             for band_idx in 0..total_rows.div_ceil(tile_h) {
                 let y0 = band_idx * tile_h;
                 let y1 = (y0 + tile_h).min(total_rows);
@@ -288,11 +343,7 @@ impl Nv12Layout {
                             let pad_end = coded_w.saturating_sub(x0).min(col_w);
                             for dx in copy..pad_end {
                                 let x = x0 + dx;
-                                dst[dx] = if chroma == 0 {
-                                    row_slice[w - 1]
-                                } else {
-                                    row_slice[w - 2 + ((x - w) & 1)]
-                                };
+                                dst[dx] = row_slice[w - unit + ((x - w) % unit)];
                             }
                         }
                         out(TileWrite::Raw(band_offset + c * col_w * tile_h, &col_buf[..real_rows * col_w]))?;
@@ -310,7 +361,7 @@ impl Nv12Layout {
                         None => read(last_at, &mut last_row[..w]),
                     }
                     for x in w..coded_w {
-                        last_row[x] = last_row[x - 1 - chroma];
+                        last_row[x] = last_row[x - unit];
                     }
                     for c in 0..total_cols {
                         let mut col_buf = [0u8; Band::COLUMN_W * Band::COLUMN_ROWS];

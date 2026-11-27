@@ -186,11 +186,12 @@ unsafe extern "C" fn query_config_entrypoints(
 }
 
 /// The value of a configuration attribute for encoding, or "not supported":
-/// 8-bit 4:2:0, CQP (plus CBR and VBR when HuC firmware is authenticated),
-/// headers packed by the application, one reference frame, one slice.
+/// 8-bit 4:2:0 (and 10-bit 4:2:0 for HEVC Main 10), CQP (plus CBR and VBR when
+/// HuC firmware is authenticated), headers packed by the application, one slice.
 fn encode_attribute(profile: VAProfile, kind: VAConfigAttribType, huc: bool) -> u32 {
     const PACKED_HEADERS: u32 = 0x1f;
-    let hevc = profile == VAProfile_VAProfileHEVCMain;
+    let hevc = profile == VAProfile_VAProfileHEVCMain || profile == VAProfile_VAProfileHEVCMain10;
+    let hevc10 = profile == VAProfile_VAProfileHEVCMain10;
     match kind {
         // HEVC frames predict from the frame before through both of a B
         // slice's lists (which then hold the same picture), and are coded
@@ -199,6 +200,7 @@ fn encode_attribute(profile: VAProfile, kind: VAConfigAttribType, huc: bool) -> 
         VAConfigAttribType_VAConfigAttribPredictionDirection if hevc => VA_PREDICTION_DIRECTION_PREVIOUS | VA_PREDICTION_DIRECTION_BI_NOT_EMPTY,
         VAConfigAttribType_VAConfigAttribEncHEVCFeatures if hevc => 0x0190_0464,
         VAConfigAttribType_VAConfigAttribEncHEVCBlockSizes if hevc => 0x88cf,
+        VAConfigAttribType_VAConfigAttribRTFormat if hevc10 => VA_RT_FORMAT_YUV420_10,
         VAConfigAttribType_VAConfigAttribRTFormat => VA_RT_FORMAT_YUV420,
         VAConfigAttribType_VAConfigAttribRateControl => {
             if huc {
@@ -280,8 +282,15 @@ unsafe extern "C" fn create_config(
                     }
                     rc_mode = a.value & supported_rc;
                 }
-                if a.type_ == VAConfigAttribType_VAConfigAttribRTFormat && a.value & attribute(profile, a.type_) == 0 {
-                    return Err(VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+                if a.type_ == VAConfigAttribType_VAConfigAttribRTFormat {
+                    let allowed = if encode {
+                        encode_attribute(profile, a.type_, driver.huc_ready())
+                    } else {
+                        attribute(profile, a.type_)
+                    };
+                    if a.value & allowed == 0 {
+                        return Err(VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+                    }
                 }
             }
             put(config, driver.create_config(profile, entrypoint, rc_mode)?)
@@ -324,6 +333,7 @@ unsafe fn make_surfaces(
     width: u32,
     height: u32,
     rgb: bool,
+    ten_bit: bool,
     out: *mut VASurfaceID,
     count: u32,
 ) -> VAStatus {
@@ -335,7 +345,7 @@ unsafe fn make_surfaces(
             }
             let mut made = Vec::new();
             for _ in 0..count {
-                match driver.create_surface(width, height, rgb) {
+                match driver.create_surface(width, height, rgb, ten_bit) {
                     Ok(id) => made.push(id),
                     Err(status) => {
                         for id in made {
@@ -366,8 +376,10 @@ unsafe extern "C" fn create_surfaces(
     }
     // SAFETY: `surfaces` has room for `count` ids.
     unsafe {
-        let rgb = format as u32 & VA_RT_FORMAT_RGB32 != 0;
-        make_surfaces(ctx, width.max(0) as u32, height.max(0) as u32, rgb, surfaces, count.max(0) as u32)
+        let fmt = format as u32;
+        let rgb = fmt & VA_RT_FORMAT_RGB32 != 0;
+        let ten_bit = !rgb && fmt & VA_RT_FORMAT_YUV420_10 != 0 && fmt & VA_RT_FORMAT_YUV420 == 0;
+        make_surfaces(ctx, width.max(0) as u32, height.max(0) as u32, rgb, ten_bit, surfaces, count.max(0) as u32)
     }
 }
 
@@ -387,6 +399,7 @@ unsafe extern "C" fn create_surfaces2(
     // SAFETY: `attributes` holds `attribute_count` entries; `surfaces` has room for `count` ids.
     unsafe {
         let mut rgb = format & VA_RT_FORMAT_RGB32 != 0;
+        let mut ten_bit = !rgb && format & VA_RT_FORMAT_YUV420_10 != 0 && format & VA_RT_FORMAT_YUV420 == 0;
         for a in take(attributes.cast_const(), attribute_count as usize) {
             let settable = a.flags & VA_SURFACE_ATTRIB_SETTABLE != 0;
             // Only a value that says it is an integer is read as one.
@@ -395,6 +408,15 @@ unsafe extern "C" fn create_surfaces2(
             let acceptable = match a.type_ {
                 VASurfaceAttribType_VASurfaceAttribPixelFormat if settable && RGB_FORMATS.contains(&value) => {
                     rgb = true;
+                    ten_bit = false;
+                    true
+                }
+                VASurfaceAttribType_VASurfaceAttribPixelFormat if settable && value == VA_FOURCC_P010 => {
+                    ten_bit = true;
+                    true
+                }
+                VASurfaceAttribType_VASurfaceAttribPixelFormat if settable && value == VA_FOURCC_NV12 => {
+                    ten_bit = false;
                     true
                 }
                 VASurfaceAttribType_VASurfaceAttribPixelFormat => value == VA_FOURCC_NV12 || value == VA_FOURCC_P010,
@@ -408,7 +430,7 @@ unsafe extern "C" fn create_surfaces2(
                 return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE as VAStatus;
             }
         }
-        make_surfaces(ctx, width, height, rgb, surfaces, count)
+        make_surfaces(ctx, width, height, rgb, ten_bit, surfaces, count)
     }
 }
 
