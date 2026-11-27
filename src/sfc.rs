@@ -77,6 +77,16 @@ const IEF_AND_COLOUR_CONVERSION: [u32; 24] = [
     0x00002541, 0x00950662, 0x03981e6f, 0x010244a8, 0x00000000, 0x000007c0, 0x00000600, 0x00000600,
 ];
 
+/// What the converter reads from the Y-tiled source surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputFormat {
+    /// 8-bit 4:2:0 semi-planar (NV12); `layout.width` is in samples (bytes).
+    Nv12,
+    /// 10-bit 4:2:0 semi-planar (P010, 16-bit LE samples in the high 10 bits);
+    /// `layout.width` is in bytes (`coded_width * 2`).
+    P010,
+}
+
 /// What the converter writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Output {
@@ -85,6 +95,9 @@ pub enum Output {
     /// 8-bit luma rows, then rows of interleaved chroma starting at luma
     /// row `chroma_row`.
     Nv12 { chroma_row: u32 },
+    /// 10-bit luma rows (16-bit LE samples in the high 10 bits), then rows of
+    /// interleaved chroma starting at luma row `chroma_row`.
+    P010 { chroma_row: u32 },
 }
 
 /// A destination surface of `pitch` bytes per row.
@@ -103,7 +116,7 @@ impl Target<'_> {
     pub fn bytes(&self) -> u64 {
         let rows = match self.output {
             Output::Bgra => self.height,
-            Output::Nv12 { chroma_row } => chroma_row + self.height.div_ceil(2),
+            Output::Nv12 { chroma_row } | Output::P010 { chroma_row } => chroma_row + self.height.div_ceil(2),
         };
         self.pitch as u64 * rows as u64
     }
@@ -125,9 +138,9 @@ impl Scratch {
         // The VEBOX state must read as zeros, and buffers may be recycled.
         let state = dev.create_bo(STATE_BYTES)?;
         state.map()?.write(0, &vec![0u8; STATE_BYTES as usize])?;
-        // Per row of the picture: 40 bytes for the scaler, 16 for edge enhancement.
-        let avs_lines = dev.create_bo((layout.height as u64 * 40).max(4096))?;
-        let ief_lines = dev.create_bo((out_height as u64 * 16).max(4096))?;
+        // Per row of the picture: up to 80 bytes for 10-bit AVS scaling, 32 for IEF.
+        let avs_lines = dev.create_bo((layout.height as u64 * 80).max(4096))?;
+        let ief_lines = dev.create_bo((out_height as u64 * 32).max(4096))?;
         // VEBOX statistics, which it writes whether wanted or not: a row of
         // 64-aligned width per four picture rows, and a fixed-size tail.
         let stats = layout.width.next_multiple_of(64) as u64 * (layout.height.div_ceil(4) as u64 + 64);
@@ -154,11 +167,28 @@ pub fn build<'a>(
     b: &mut Batch<'a>,
     source: &'a Bo,
     layout: &Nv12Layout,
+    visible: (u32, u32),
+    target: &Target<'a>,
+    scratch: &'a Scratch,
+) -> Result<()> {
+    build_with_format(b, source, layout, InputFormat::Nv12, visible, target, scratch)
+}
+
+/// Like [`build`], with explicit source pixel format (`Nv12` or `P010`).
+pub fn build_with_format<'a>(
+    b: &mut Batch<'a>,
+    source: &'a Bo,
+    layout: &Nv12Layout,
+    input: InputFormat,
     (width, height): (u32, u32),
     target: &Target<'a>,
     scratch: &'a Scratch,
 ) -> Result<()> {
-    if width < 16 || height < 16 || width > layout.width || height > layout.height || width > 4096 || height > 4096 {
+    let in_sample_bytes = match input {
+        InputFormat::Nv12 => 1u32,
+        InputFormat::P010 => 2u32,
+    };
+    if width < 16 || height < 16 || width * in_sample_bytes > layout.width || height > layout.height || width > 4096 || height > 4096 {
         return Err(Error::Invalid("source size"));
     }
     if target.width < 16 || target.height < 16 || target.width > 4096 || target.height > 4096 {
@@ -169,16 +199,20 @@ pub fn build<'a>(
     if !in_range(width, target.width) || !in_range(height, target.height) {
         return Err(Error::Unsupported("scaling ratio"));
     }
-    let bytes_per_pixel = if target.output == Output::Bgra { 4 } else { 1 };
+    let bytes_per_pixel = match target.output {
+        Output::Bgra => 4,
+        Output::Nv12 { .. } => 1,
+        Output::P010 { .. } => 2,
+    };
     if target.pitch < target.width * bytes_per_pixel || target.pitch > 1 << 17 || target.buffer.size() < target.bytes() {
         return Err(Error::Invalid("output surface too small"));
     }
-    if let Output::Nv12 { chroma_row } = target.output {
+    if let Output::Nv12 { chroma_row } | Output::P010 { chroma_row } = target.output {
         if chroma_row < target.height || chroma_row > 0xffff {
             return Err(Error::Invalid("output chroma position"));
         }
         if !target.tiled {
-            return Err(Error::Unsupported("linear NV12 output"));
+            return Err(Error::Unsupported("linear YUV output"));
         }
     }
     if target.tiled && (!target.pitch.is_multiple_of(128) || !target.buffer.size().is_multiple_of(4096)) {
@@ -203,15 +237,20 @@ pub fn build<'a>(
     state.extend([0, 0, 0x0000_0c00]); // chroma up- and downsampling bypassed
     b.emit(&state);
 
-    // VEBOX_SURFACE_STATE for the input: Y-tiled NV12.
+    // VEBOX_SURFACE_STATE for the input: Y-tiled NV12 (4) or P010 (12).
     const TILED_Y: u32 = 0b11;
     const INTERLEAVED_CHROMA: u32 = 1 << 20;
     const PLANAR_420_8: u32 = 4 << 27;
+    const PLANAR_420_16: u32 = 12 << 27;
+    let in_format = match input {
+        InputFormat::Nv12 => PLANAR_420_8,
+        InputFormat::P010 => PLANAR_420_16,
+    };
     b.emit(&[
         0x7400_0007,
         0,
         (width - 1) << 4 | (height - 1) << 18,
-        TILED_Y | (layout.pitch - 1) << 3 | INTERLEAVED_CHROMA | PLANAR_420_8,
+        TILED_Y | (layout.pitch - 1) << 3 | INTERLEAVED_CHROMA | in_format,
         layout.aligned_height,
         0,
         0,
@@ -228,6 +267,8 @@ pub fn build<'a>(
         Output::Bgra => (1u32, 1 << 5, 1u32 << 19, 0u32),
         // Chroma sited as in the input (vertically centred); chroma rows interleaved.
         Output::Nv12 { .. } => (4, 4 << 8, 0, 1 << 27),
+        // Gen12 SFC P010/P016 output format type = 9 (10-bit 4:2:0 semi-planar).
+        Output::P010 { .. } => (9, 4 << 8, 0, 1 << 27),
     };
     const POLYPHASE: u32 = 1 << 4;
     const SCALING: u32 = 1 << 7;
@@ -240,7 +281,7 @@ pub fn build<'a>(
     let (fx, fy) = (factor(width, target.width), factor(height, target.height));
     let mut sfc = vec![0u32; 50];
     sfc[0] = 0x7501_0030;
-    sfc[1] = 0x11; // VEBOX-to-SFC mode, 4:2:0 input, 8 bits
+    sfc[1] = 0x11; // VEBOX-to-SFC mode, 4:2:0 input
     sfc[2] = size(width, height);
     sfc[3] = format | swap_and_siting;
     sfc[4] = POLYPHASE | CHROMA_UPSAMPLING | convert | if scaled { SCALING } else { NO_ADAPTIVE_FILTER };
@@ -258,7 +299,7 @@ pub fn build<'a>(
     sfc[23..25].copy_from_slice(&address(b, &scratch.ief_lines, 0, 0, true)?);
     sfc[25] = ATTR_LINE_BUFFER;
     sfc[29] = (target.pitch - 1) << 3 | tiling | format << 28 | if target.tiled { TILED_Y } else { 0 };
-    if let Output::Nv12 { chroma_row } = target.output {
+    if let Output::Nv12 { chroma_row } | Output::P010 { chroma_row } = target.output {
         sfc[30] = chroma_row;
     }
     if scaled {
@@ -288,7 +329,7 @@ pub fn build<'a>(
     Ok(())
 }
 
-/// Scales and converts a picture, and waits for the result.
+/// Scales and converts an NV12 picture, and waits for the result.
 pub fn convert(
     dev: &Device,
     ctx: &Context,
@@ -298,7 +339,21 @@ pub fn convert(
     target: &Target,
     scratch: &Scratch,
 ) -> Result<()> {
+    convert_with_format(dev, ctx, source, layout, InputFormat::Nv12, visible, target, scratch)
+}
+
+/// Scales and converts an NV12 or P010 picture, and waits for the result.
+pub fn convert_with_format(
+    dev: &Device,
+    ctx: &Context,
+    source: &Bo,
+    layout: &Nv12Layout,
+    input: InputFormat,
+    visible: (u32, u32),
+    target: &Target,
+    scratch: &Scratch,
+) -> Result<()> {
     let mut batch = Batch::new();
-    build(&mut batch, source, layout, visible, target, scratch)?;
+    build_with_format(&mut batch, source, layout, input, visible, target, scratch)?;
     batch.run_on(dev, ctx, Engine::Enhance, TIMEOUT_NS)
 }

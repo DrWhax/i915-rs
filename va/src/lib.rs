@@ -225,7 +225,9 @@ fn attribute(profile: VAProfile, kind: VAConfigAttribType) -> u32 {
         VAConfigAttribType_VAConfigAttribRTFormat if profile == VAProfile_VAProfileAV1Profile0 => {
             VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10
         }
-        VAConfigAttribType_VAConfigAttribRTFormat if profile == PROCESSING => VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_RGB32,
+        VAConfigAttribType_VAConfigAttribRTFormat if profile == PROCESSING => {
+            VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10 | VA_RT_FORMAT_RGB32
+        }
         VAConfigAttribType_VAConfigAttribRTFormat => VA_RT_FORMAT_YUV420,
         VAConfigAttribType_VAConfigAttribDecSliceMode => VA_DEC_SLICE_MODE_NORMAL,
         _ => VA_ATTRIB_NOT_SUPPORTED,

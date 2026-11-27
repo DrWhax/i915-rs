@@ -122,6 +122,8 @@ struct Target {
     hevc: Option<i915_vdec::hevcdec::Decoded>,
     /// A picture the application uploaded (Y-tiled NV12 or P010 in a GPU buffer, with bit depth 8 or 10), ready to encode.
     upload: Option<(Bo, Nv12Layout, u8)>,
+    /// A YUV picture produced by video processing (Y-tiled NV12 or P010, with bit depth 8 or 10).
+    processed: Option<(Bo, Nv12Layout, u8)>,
     /// The reconstruction of the frame encoded into this surface.
     reconstruction: Option<Rc<i915_vdec::h264enc::Reconstruction>>,
     /// The same for an HEVC frame, with whether it was an intra frame.
@@ -435,7 +437,7 @@ impl Driver {
         let taken: Vec<u16> = self.surfaces.values().map(|t| t.picture_id).collect();
         let picture_id = (0..0xffffu16).find(|n| !taken.contains(n)).ok_or(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED)?;
         let id = self.id();
-        self.surfaces.insert(id, Target { h264: None, av1: None, vp9: None, hevc: None, upload: None, reconstruction: None, hevc_reconstruction: None, export: None, stale: false, rgb, ten_bit, converted: None, picture_id, width, height });
+        self.surfaces.insert(id, Target { h264: None, av1: None, vp9: None, hevc: None, upload: None, processed: None, reconstruction: None, hevc_reconstruction: None, export: None, stale: false, rgb, ten_bit, converted: None, picture_id, width, height });
         Ok(id)
     }
 
@@ -451,7 +453,7 @@ impl Driver {
     /// should populate the image from it; otherwise it is an empty or upload surface).
     pub fn has_picture(&self, id: u32) -> Outcome<bool> {
         let t = self.surfaces.get(&id).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
-        Ok(t.h264.is_some() || t.av1.is_some() || t.vp9.is_some() || t.hevc.is_some() || t.converted.is_some())
+        Ok(t.h264.is_some() || t.av1.is_some() || t.vp9.is_some() || t.hevc.is_some() || t.processed.is_some() || t.converted.is_some())
     }
 
     pub fn create_context(&mut self, config: u32, width: u32, height: u32) -> Outcome<u32> {
@@ -674,16 +676,17 @@ impl Driver {
         Ok(())
     }
 
-    /// Scales and converts a decoded picture into the target surface, on
-    /// the video enhancement engine.
+    /// Scales and converts a decoded or uploaded picture (8-bit NV12 or 10-bit
+    /// P010) into the target surface (BGRA, NV12, or P010) on the video
+    /// enhancement engine.
     fn process(&mut self, target_id: u32, picture: &Picture) -> i915_vdec::Result<()> {
-        use i915_vdec::Error::{Invalid, Unsupported};
+        use i915_vdec::Error::Invalid;
         let pipeline = picture.pipeline.ok_or(Invalid("no pipeline parameters"))?;
         if pipeline.source == target_id {
             return Err(Invalid("processing a surface into itself"));
         }
-        let (rgb, out_width, out_height) = match self.surfaces.get(&target_id) {
-            Some(t) => (t.rgb, t.width, t.height),
+        let (rgb, ten_bit, out_width, out_height) = match self.surfaces.get(&target_id) {
+            Some(t) => (t.rgb, t.ten_bit, t.width, t.height),
             None => return Err(Invalid("unknown target surface")),
         };
         // Storage for the result.
@@ -695,37 +698,54 @@ impl Driver {
                     t.converted = Some((buffer, pitch));
                 }
             }
+        } else if ten_bit {
+            if self.surfaces.get(&target_id).is_some_and(|t| t.processed.as_ref().is_none_or(|(_, _, bd)| *bd != 10)) {
+                let layout = Nv12Layout::new(out_width.next_multiple_of(16) * 2, out_height.next_multiple_of(16));
+                let buffer = self.dev.create_bo(layout.size())?;
+                if let Some(t) = self.surfaces.get_mut(&target_id) {
+                    t.processed = Some((buffer, layout, 10));
+                    t.h264 = None;
+                }
+            }
         } else if self.surfaces.get(&target_id).is_some_and(|t| t.h264.is_none()) {
             let surface = Surface::new(&self.dev, out_width, out_height)?;
             if let Some(t) = self.surfaces.get_mut(&target_id) {
                 t.h264 = Some(surface);
+                t.processed = None;
             }
         }
         let source = self.surfaces.get(&pipeline.source).ok_or(Invalid("unknown source surface"))?;
         let target = self.surfaces.get(&target_id).ok_or(Invalid("unknown target surface"))?;
-        // The decoded picture: Y-tiled NV12, 8 bits.
-        let (buffer, layout, (width, height)) = match (&source.av1, &source.h264) {
+        let (buffer, layout, input_format, (width, height)) = match (&source.av1, &source.h264) {
             _ if source.vp9.is_some() => {
                 let decoded = source.vp9.as_ref().expect("checked");
                 let (buffer, layout) = decoded.surface();
-                (buffer, layout, decoded.size())
+                (buffer, layout, sfc::InputFormat::Nv12, decoded.size())
             }
-            _ if source.hevc.as_ref().is_some_and(|d| d.bit_depth() > 8) => return Err(Unsupported("processing of 10-bit pictures")),
             _ if source.hevc.is_some() => {
                 let decoded = source.hevc.as_ref().expect("checked");
                 let (buffer, layout) = decoded.surface();
-                (buffer, layout, decoded.size())
+                let fmt = if decoded.bit_depth() > 8 { sfc::InputFormat::P010 } else { sfc::InputFormat::Nv12 };
+                (buffer, layout, fmt, decoded.size())
             }
-            (Some((decoded, _)), _) if decoded.bit_depth() == 8 => {
+            (Some((decoded, _)), _) => {
                 let (buffer, layout) = decoded.surface();
-                (buffer, layout, decoded.size())
+                let fmt = if decoded.bit_depth() > 8 { sfc::InputFormat::P010 } else { sfc::InputFormat::Nv12 };
+                (buffer, layout, fmt, decoded.size())
             }
-            (Some(_), _) => return Err(Unsupported("processing of 10-bit pictures")),
             (None, Some(surface)) => {
                 let size = (source.width.min(surface.layout.width), source.height.min(surface.layout.height));
-                (surface.picture(), &surface.layout, size)
+                (surface.picture(), &surface.layout, sfc::InputFormat::Nv12, size)
             }
-            (None, None) => return Err(Invalid("source surface holds no picture")),
+            (None, None) => match source.processed.as_ref().or(source.upload.as_ref()) {
+                Some((bo, layout, bd)) => {
+                    let sample = if *bd > 8 { 2u32 } else { 1 };
+                    let fmt = if *bd > 8 { sfc::InputFormat::P010 } else { sfc::InputFormat::Nv12 };
+                    let size = (source.width.min(layout.width / sample), source.height.min(layout.height));
+                    (bo, layout, fmt, size)
+                }
+                None => return Err(Invalid("source surface holds no picture")),
+            },
         };
         let visible = match pipeline.region {
             Some((w, h)) => (w.min(width), h.min(height)),
@@ -735,11 +755,19 @@ impl Driver {
             self.scratch = Some(Scratch::new(&self.dev, layout, out_height)?);
         }
         let scratch = self.scratch.as_ref().ok_or(Invalid("no working buffers"))?;
-        let destination = match (&target.converted, &target.h264) {
-            (Some((buffer, pitch)), _) if rgb => {
+        let destination = match (&target.converted, &target.processed, &target.h264) {
+            (Some((buffer, pitch)), ..) if rgb => {
                 sfc::Target { buffer, width: out_width, height: out_height, pitch: *pitch, output: Output::Bgra, tiled: false }
             }
-            (_, Some(surface)) => sfc::Target {
+            (_, Some((buffer, out_layout, _)), _) if ten_bit => sfc::Target {
+                buffer,
+                width: out_width,
+                height: out_height,
+                pitch: out_layout.pitch,
+                output: Output::P010 { chroma_row: out_layout.aligned_height },
+                tiled: true,
+            },
+            (_, _, Some(surface)) => sfc::Target {
                 buffer: surface.picture(),
                 width: out_width,
                 height: out_height,
@@ -749,7 +777,7 @@ impl Driver {
             },
             _ => return Err(Invalid("target surface has no storage")),
         };
-        sfc::convert(&self.dev, &self.ctx, buffer, layout, visible, &destination, scratch)?;
+        sfc::convert_with_format(&self.dev, &self.ctx, buffer, layout, input_format, visible, &destination, scratch)?;
         if let Some(t) = self.surfaces.get_mut(&target_id) {
             t.stale = true;
         }
@@ -777,7 +805,7 @@ impl Driver {
     /// decoded, or video-processed).
     fn encode_source(t: &Target, bit_depth: u8) -> i915_vdec::Result<(&Bo, Nv12Layout)> {
         use i915_vdec::Error::{Invalid, Unsupported};
-        if let Some((bo, layout, bd)) = &t.upload {
+        if let Some((bo, layout, bd)) = t.processed.as_ref().or(t.upload.as_ref()) {
             if *bd != bit_depth {
                 return Err(Unsupported("encoding source bit depth mismatch"));
             }
@@ -1331,6 +1359,7 @@ impl Driver {
             t.av1 = None;
             t.vp9 = None;
             t.upload = None;
+            t.processed = None;
             t.stale = true;
         }
         Ok(())
@@ -1380,6 +1409,7 @@ impl Driver {
             t.av1 = None;
             t.hevc = None;
             t.upload = None;
+            t.processed = None;
             t.stale = true;
         }
         Ok(())
@@ -1454,6 +1484,7 @@ impl Driver {
                 t.vp9 = None;
                 t.hevc = None;
                 t.upload = None;
+                t.processed = None;
                 t.stale = true;
             }
         };
@@ -1678,7 +1709,12 @@ impl Driver {
             _ if target.rgb => ffi::VA_FOURCC_BGRA,
             _ if target.hevc.as_ref().is_some_and(|d| d.bit_depth() > 8) => ffi::VA_FOURCC_P010,
             Some((decoded, _)) if decoded.bit_depth() > 8 => ffi::VA_FOURCC_P010,
-            _ if target.upload.as_ref().is_some_and(|(_, _, bd)| *bd > 8) || target.ten_bit => ffi::VA_FOURCC_P010,
+            _ if target.processed.as_ref().is_some_and(|(_, _, bd)| *bd > 8)
+                || target.upload.as_ref().is_some_and(|(_, _, bd)| *bd > 8)
+                || target.ten_bit =>
+            {
+                ffi::VA_FOURCC_P010
+            }
             _ => ffi::VA_FOURCC_NV12,
         })
     }
@@ -1697,6 +1733,7 @@ impl Driver {
                         && target.av1.is_none()
                         && target.vp9.is_none()
                         && target.hevc.is_none()
+                        && target.processed.is_none()
                         && !target.rgb
                         && (image.width, image.height) == (target.width, target.height)
                 });
@@ -1752,7 +1789,7 @@ impl Driver {
                 let pixels = picture.read_nv12(w, h).map_err(failed)?.ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
                 (pixels, w as usize, h as usize, 1)
             }
-            (None, None) => match &target.upload {
+            (None, None) => match target.processed.as_ref().or(target.upload.as_ref()) {
                 Some((bo, layout, bd)) => {
                     let sample = if *bd > 8 { 2u32 } else { 1 };
                     let (w, h) = (target.width.min(layout.width / sample), target.height.min(layout.height));
@@ -1826,7 +1863,7 @@ impl Driver {
                 let (w, h) = (target.width.min(picture.layout.width), target.height.min(picture.layout.height));
                 Some((picture.picture(), &picture.layout, w, h, 1))
             }
-            (None, None) => target.upload.as_ref().map(|(bo, layout, bd)| {
+            (None, None) => target.processed.as_ref().or(target.upload.as_ref()).map(|(bo, layout, bd)| {
                 let sample = if *bd > 8 { 2usize } else { 1 };
                 let (w, h) = (target.width.min(layout.width / sample as u32), target.height.min(layout.height));
                 (bo, layout, w, h, sample)
@@ -1937,7 +1974,7 @@ impl Driver {
             }
             (Some(_), _) => None,
             (None, Some(picture)) => Some((picture.picture(), &picture.layout, target.width, target.height)),
-            (None, None) => target.upload.as_ref().map(|(bo, layout, _)| (bo, layout, target.width, target.height)),
+            (None, None) => target.processed.as_ref().or(target.upload.as_ref()).map(|(bo, layout, _)| (bo, layout, target.width, target.height)),
         };
         if let Some((buffer, layout, width, height)) = decoded {
             let fd = buffer.export_dmabuf().map_err(|e| {
