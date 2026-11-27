@@ -140,6 +140,58 @@ pub fn hevc_sequence(sequence: &[u8]) -> Result<(u32, u32, bool), Error> {
     Ok((width, height, fits))
 }
 
+/// Rate-control hints carried in `VAEncSequenceParameterBuffer{H264,HEVC}`
+/// (identical offsets for both codecs).
+pub struct SequenceRc {
+    pub intra_period: u32,
+    pub bits_per_second: u32,
+}
+
+pub fn sequence_rc(sequence: &[u8]) -> Result<SequenceRc, Error> {
+    let intra_period = u32_at(sequence, 4)?;
+    let intra_idr_period = u32_at(sequence, 8)?;
+    let bits_per_second = u32_at(sequence, 16)?;
+    let period = if intra_idr_period > 0 { intra_idr_period } else { intra_period };
+    Ok(SequenceRc { intra_period: period, bits_per_second })
+}
+
+/// Decoded `VAEncMiscParameterBuffer` entries relevant to bitrate control.
+pub enum MiscParam {
+    FrameRate { num: u32, den: u32 },
+    RateControl { bits_per_second: u32, target_percentage: u32, min_qp: u8, max_qp: u8 },
+    Hrd { initial_fullness: u32, buffer_size: u32 },
+    Other,
+}
+
+pub fn misc_param(buffer: &[u8]) -> Result<MiscParam, Error> {
+    let kind = u32_at(buffer, 0)?;
+    let data = buffer.get(4..).ok_or(Invalid("misc parameter buffer too small"))?;
+    match kind {
+        // VAEncMiscParameterTypeFrameRate = 0
+        0 => {
+            let fr = u32_at(data, 0)?;
+            let num = fr & 0xffff;
+            let den = (fr >> 16).max(1);
+            Ok(MiscParam::FrameRate { num: num.max(1), den })
+        }
+        // VAEncMiscParameterTypeRateControl = 1
+        1 => {
+            let bits_per_second = u32_at(data, 0)?;
+            let target_percentage = u32_at(data, 4)?;
+            let min_qp = u32_at(data, 16).unwrap_or(0).min(51) as u8;
+            let max_qp = u32_at(data, 32).unwrap_or(0).min(51) as u8;
+            Ok(MiscParam::RateControl { bits_per_second, target_percentage, min_qp, max_qp })
+        }
+        // VAEncMiscParameterTypeHRD = 5
+        5 => {
+            let initial_fullness = u32_at(data, 0)?;
+            let buffer_size = u32_at(data, 4)?;
+            Ok(MiscParam::Hrd { initial_fullness, buffer_size })
+        }
+        _ => Ok(MiscParam::Other),
+    }
+}
+
 /// Puts emulation prevention bytes into a NAL unit that has none: behind
 /// its start code and header byte, wherever two zero bytes are followed by
 /// a byte of three or less.

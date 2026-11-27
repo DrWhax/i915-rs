@@ -186,9 +186,9 @@ unsafe extern "C" fn query_config_entrypoints(
 }
 
 /// The value of a configuration attribute for encoding, or "not supported":
-/// 8-bit 4:2:0, a constant quantiser, headers packed by the application,
-/// one reference frame, one slice.
-fn encode_attribute(profile: VAProfile, kind: VAConfigAttribType) -> u32 {
+/// 8-bit 4:2:0, CQP (plus CBR and VBR when HuC firmware is authenticated),
+/// headers packed by the application, one reference frame, one slice.
+fn encode_attribute(profile: VAProfile, kind: VAConfigAttribType, huc: bool) -> u32 {
     const PACKED_HEADERS: u32 = 0x1f;
     let hevc = profile == VAProfile_VAProfileHEVCMain;
     match kind {
@@ -200,7 +200,13 @@ fn encode_attribute(profile: VAProfile, kind: VAConfigAttribType) -> u32 {
         VAConfigAttribType_VAConfigAttribEncHEVCFeatures if hevc => 0x0190_0464,
         VAConfigAttribType_VAConfigAttribEncHEVCBlockSizes if hevc => 0x88cf,
         VAConfigAttribType_VAConfigAttribRTFormat => VA_RT_FORMAT_YUV420,
-        VAConfigAttribType_VAConfigAttribRateControl => VA_RC_CQP,
+        VAConfigAttribType_VAConfigAttribRateControl => {
+            if huc {
+                VA_RC_CQP | VA_RC_CBR | VA_RC_VBR
+            } else {
+                VA_RC_CQP
+            }
+        }
         VAConfigAttribType_VAConfigAttribEncPackedHeaders => PACKED_HEADERS,
         VAConfigAttribType_VAConfigAttribEncMaxRefFrames => 1,
         VAConfigAttribType_VAConfigAttribEncMaxSlices => 1,
@@ -231,17 +237,18 @@ unsafe extern "C" fn get_config_attributes(
 ) -> VAStatus {
     // SAFETY: `list` holds `count` attributes that the caller owns.
     unsafe {
-        with(ctx, |_| {
+        with(ctx, |driver| {
             if !PROFILES.contains(&profile) {
                 return Err(VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
             }
             if list.is_null() {
                 return Ok(());
             }
+            let huc = driver.huc_ready();
             for i in 0..count.clamp(0, 1 << 10) as usize {
                 let entry = list.add(i);
                 (*entry).value = if entrypoint == ENCODE && encodes(profile) {
-                    encode_attribute(profile, (*entry).type_)
+                    encode_attribute(profile, (*entry).type_, huc)
                 } else {
                     attribute(profile, (*entry).type_)
                 };
@@ -263,16 +270,21 @@ unsafe extern "C" fn create_config(
     unsafe {
         let wanted = take(attributes.cast_const(), count.max(0) as usize);
         with(ctx, |driver| {
+            let encode = entrypoint == ENCODE && encodes(profile);
+            let supported_rc = encode_attribute(profile, VAConfigAttribType_VAConfigAttribRateControl, driver.huc_ready());
+            let mut rc_mode = VA_RC_CQP;
             for a in &wanted {
-                let encode = entrypoint == ENCODE && encodes(profile);
-                if a.type_ == VAConfigAttribType_VAConfigAttribRateControl && encode && a.value & VA_RC_CQP == 0 {
-                    return Err(VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+                if a.type_ == VAConfigAttribType_VAConfigAttribRateControl && encode {
+                    if a.value & supported_rc == 0 {
+                        return Err(VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+                    }
+                    rc_mode = a.value & supported_rc;
                 }
                 if a.type_ == VAConfigAttribType_VAConfigAttribRTFormat && a.value & attribute(profile, a.type_) == 0 {
                     return Err(VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
                 }
             }
-            put(config, driver.create_config(profile, entrypoint)?)
+            put(config, driver.create_config(profile, entrypoint, rc_mode)?)
         })
     }
 }

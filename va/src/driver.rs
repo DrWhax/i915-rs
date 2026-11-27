@@ -17,7 +17,7 @@ use i915_vdec::h264::{Pps, ScalingLists, Sps, Structure};
 use i915_vdec::sfc::{self, Output, Scratch};
 use i915_vdec::stateless::{self, H264ListEntry, H264Reference, H264Slice, Surface};
 use i915_vdec::surface::{Detile, Nv12Layout, TileWrite};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// The one entry point each profile has: decoding, or processing.
@@ -194,6 +194,94 @@ pub struct Pipeline {
     pub region: Option<(u32, u32)>,
 }
 
+#[derive(Clone, Copy)]
+struct RcState {
+    mode: u32,
+    bits_per_second: u32,
+    target_percentage: u32,
+    buffer_size: u32,
+    initial_fullness: u32,
+    min_qp: u8,
+    max_qp: u8,
+    frame_rate: (u32, u32),
+    intra_period: u32,
+}
+
+impl Default for RcState {
+    fn default() -> Self {
+        Self {
+            mode: ffi::VA_RC_CQP,
+            bits_per_second: 0,
+            target_percentage: 100,
+            buffer_size: 0,
+            initial_fullness: 0,
+            min_qp: 0,
+            max_qp: 0,
+            frame_rate: (30, 1),
+            intra_period: 30,
+        }
+    }
+}
+
+impl RcState {
+    fn apply_seq(&mut self, seq: crate::enc::SequenceRc) {
+        if seq.intra_period > 0 {
+            self.intra_period = seq.intra_period;
+        }
+        if seq.bits_per_second > 0 && self.bits_per_second == 0 {
+            self.bits_per_second = seq.bits_per_second;
+        }
+    }
+
+    fn apply_misc(&mut self, misc: crate::enc::MiscParam) {
+        use crate::enc::MiscParam;
+        match misc {
+            MiscParam::FrameRate { num, den } => self.frame_rate = (num, den),
+            MiscParam::RateControl { bits_per_second, target_percentage, min_qp, max_qp } => {
+                if bits_per_second > 0 {
+                    self.bits_per_second = bits_per_second;
+                }
+                if target_percentage > 0 {
+                    self.target_percentage = target_percentage.min(100);
+                }
+                self.min_qp = min_qp;
+                self.max_qp = max_qp;
+            }
+            MiscParam::Hrd { initial_fullness, buffer_size } => {
+                self.initial_fullness = initial_fullness;
+                self.buffer_size = buffer_size;
+            }
+            MiscParam::Other => {}
+        }
+    }
+
+    fn rate_control(&self, qp: u32) -> (i915_vdec::brc::RateControl, (u32, u32), u32) {
+        use i915_vdec::brc::RateControl;
+        let rc = if self.mode & ffi::VA_RC_CBR != 0 && self.bits_per_second > 0 {
+            RateControl::Cbr {
+                bitrate: self.bits_per_second,
+                buf_size: self.buffer_size,
+                init_fullness: self.initial_fullness,
+                min_qp: self.min_qp,
+                max_qp: self.max_qp,
+            }
+        } else if self.mode & ffi::VA_RC_VBR != 0 && self.bits_per_second > 0 {
+            let target = ((self.bits_per_second as u64) * (self.target_percentage.clamp(1, 100) as u64) / 100) as u32;
+            RateControl::Vbr {
+                bitrate: target.max(10_000),
+                max_bitrate: self.bits_per_second,
+                buf_size: self.buffer_size,
+                init_fullness: self.initial_fullness,
+                min_qp: self.min_qp,
+                max_qp: self.max_qp,
+            }
+        } else {
+            RateControl::Cqp(qp)
+        };
+        (rc, self.frame_rate, self.intra_period.max(1))
+    }
+}
+
 #[derive(Default)]
 struct Picture {
     pipeline: Option<Pipeline>,
@@ -207,6 +295,8 @@ struct Picture {
     /// Coded picture dimensions announced by `vaCreateContext` or the sequence
     /// parameter buffer (may be smaller than a decoded input surface's padded size).
     encode_size: Option<(u32, u32)>,
+    /// Rate-control state persisted across frames of an encode context.
+    rc: RcState,
     given: Vec<(ffi::VABufferType, Vec<u8>)>,
 }
 
@@ -223,8 +313,8 @@ pub struct Driver {
     scratch: Option<Scratch>,
     next_id: u32,
     configs: HashMap<u32, ffi::VAProfile>,
-    /// The configurations that are for encoding.
-    encode_configs: HashSet<u32>,
+    /// The configurations that are for encoding, mapped to their rate-control mode.
+    encode_configs: HashMap<u32, u32>,
     /// Made when the first picture to encode arrives, for its size.
     encoder: Option<i915_vdec::h264enc::H264Encoder>,
     hevc_encoder: Option<i915_vdec::hevcenc::HevcEncoder>,
@@ -264,7 +354,7 @@ impl Driver {
             scratch: None,
             next_id: 1,
             configs: HashMap::new(),
-            encode_configs: HashSet::new(),
+            encode_configs: HashMap::new(),
             encoder: None,
             hevc_encoder: None,
             contexts: HashMap::new(),
@@ -293,7 +383,12 @@ impl Driver {
             >= MAX_OBJECTS
     }
 
-    pub fn create_config(&mut self, profile: ffi::VAProfile, entrypoint: ffi::VAEntrypoint) -> Outcome<u32> {
+    /// True when the kernel driver reports authenticated HuC firmware (enabling CBR/VBR).
+    pub fn huc_ready(&self) -> bool {
+        self.dev.huc_status()
+    }
+
+    pub fn create_config(&mut self, profile: ffi::VAProfile, entrypoint: ffi::VAEntrypoint, rc_mode: u32) -> Outcome<u32> {
         if !PROFILES.contains(&profile) {
             return Err(ffi::VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
         }
@@ -307,7 +402,7 @@ impl Driver {
         let id = self.id();
         self.configs.insert(id, profile);
         if encode {
-            self.encode_configs.insert(id);
+            self.encode_configs.insert(id, rc_mode);
         }
         Ok(id)
     }
@@ -356,9 +451,11 @@ impl Driver {
             return Err(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED);
         }
         let id = self.id();
-        let encode = self.encode_configs.contains(&config);
+        let rc_mode = self.encode_configs.get(&config).copied();
+        let encode = rc_mode.is_some();
         let encode_size = (encode && width > 0 && height > 0).then_some((width, height));
-        self.contexts.insert(id, Picture { profile, encode, encode_size, ..Picture::default() });
+        let rc = RcState { mode: rc_mode.unwrap_or(ffi::VA_RC_CQP), ..RcState::default() };
+        self.contexts.insert(id, Picture { profile, encode, encode_size, rc, ..Picture::default() });
         Ok(id)
     }
 
@@ -454,7 +551,7 @@ impl Driver {
             return Err(ffi::VA_STATUS_ERROR_INVALID_SURFACE);
         }
         let picture = self.contexts.get_mut(&context).ok_or(ffi::VA_STATUS_ERROR_INVALID_CONTEXT)?;
-        *picture = Picture { profile: picture.profile, encode: picture.encode, encode_size: picture.encode_size, target: Some(target), ..Picture::default() };
+        *picture = Picture { profile: picture.profile, encode: picture.encode, encode_size: picture.encode_size, rc: picture.rc, target: Some(target), ..Picture::default() };
         Ok(())
     }
 
@@ -504,17 +601,22 @@ impl Driver {
         let slot = self.contexts.get_mut(&context).ok_or(ffi::VA_STATUS_ERROR_INVALID_CONTEXT)?;
         let mut picture = std::mem::replace(
             slot,
-            Picture { profile: slot.profile, encode: slot.encode, encode_size: slot.encode_size, ..Picture::default() },
+            Picture { profile: slot.profile, encode: slot.encode, encode_size: slot.encode_size, rc: slot.rc, ..Picture::default() },
         );
         let target = picture.target.ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
         let decoded = if picture.encode && picture.profile == ffi::VAProfile_VAProfileHEVCMain {
             let r = self.encode_hevc(target, &mut picture);
             if let Some(slot) = self.contexts.get_mut(&context) {
                 slot.encode_size = picture.encode_size;
+                slot.rc = picture.rc;
             }
             r
         } else if picture.encode {
-            self.encode_h264(target, &picture)
+            let r = self.encode_h264(target, &mut picture);
+            if let Some(slot) = self.contexts.get_mut(&context) {
+                slot.rc = picture.rc;
+            }
+            r
         } else if picture.profile == PROCESSING {
             self.process(target, &picture)
         } else if picture.profile == ffi::VAProfile_VAProfileAV1Profile0 {
@@ -847,7 +949,7 @@ impl Driver {
 
     /// Encodes the picture in surface `source`, with the headers packed by the
     /// application, submitting asynchronously into the coded buffer it names.
-    fn encode_h264(&mut self, source: u32, picture: &Picture) -> i915_vdec::Result<()> {
+    fn encode_h264(&mut self, source: u32, picture: &mut Picture) -> i915_vdec::Result<()> {
         use crate::enc;
         use i915_vdec::h264enc::{FrameSettings, H264Encoder, Header};
         use i915_vdec::Error::{Invalid, Unsupported};
@@ -857,6 +959,14 @@ impl Driver {
         let mut packed: Option<enc::PackedHeader> = None;
         for (kind, bytes) in &picture.given {
             match *kind {
+                ffi::VABufferType_VAEncSequenceParameterBufferType => {
+                    if let Ok(seq) = enc::sequence_rc(bytes) {
+                        picture.rc.apply_seq(seq);
+                    }
+                }
+                ffi::VABufferType_VAEncMiscParameterBufferType => {
+                    picture.rc.apply_misc(enc::misc_param(bytes)?);
+                }
                 ffi::VABufferType_VAEncPictureParameterBufferType => parameters = Some(enc::picture(bytes)?),
                 ffi::VABufferType_VAEncSliceParameterBufferType => {
                     if slice.is_some() || bytes.len() > enc::SLICE_SIZE {
@@ -873,8 +983,6 @@ impl Driver {
                     let (data, bits) = if p.escaped { (bytes[..p.bits.div_ceil(8)].to_vec(), p.bits) } else { enc::escape(bytes, p.bits) };
                     headers.push(Header { data, bits, slice: p.kind == enc::PACKED_SLICE });
                 }
-                // Sequence parameters, rate control and the like: what
-                // matters of them is in the headers the application packed.
                 _ => {}
             }
         }
@@ -904,7 +1012,11 @@ impl Driver {
         if s.first_macroblock != 0 || s.macroblocks != width.div_ceil(16) * height.div_ceil(16) {
             return Err(Unsupported("H.264 encoding with more than one slice"));
         }
-        let qp = (p.pic_init_qp + s.qp_delta).clamp(1, 51) as u32;
+        let qp = if picture.rc.mode != ffi::VA_RC_CQP && p.pic_init_qp == 0 {
+            26
+        } else {
+            (p.pic_init_qp + s.qp_delta).clamp(1, 51) as u32
+        };
 
         if self.encoder.as_ref().is_none_or(|e| e.size() != (width, height)) {
             // Drain any pending H.264 encodes before replacing the encoder.
@@ -915,6 +1027,8 @@ impl Driver {
             self.encoder = Some(H264Encoder::with_context(self.dev.clone(), self.ctx.clone(), width, height, qp, 1, (30, 1))?);
         }
         let Some(encoder) = self.encoder.as_mut() else { return Err(Invalid("no encoder")) };
+        let (rc, fps, keyint) = picture.rc.rate_control(qp);
+        encoder.set_rate_control(rc, fps, keyint)?;
         let (source_bo, source_layout) = Self::encode_source(self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?)?;
         let previous = match intra {
             true => None,
@@ -986,6 +1100,12 @@ impl Driver {
                     if w > 0 && h > 0 {
                         picture.encode_size = Some((w, h));
                     }
+                    if let Ok(seq) = enc::sequence_rc(bytes) {
+                        picture.rc.apply_seq(seq);
+                    }
+                }
+                ffi::VABufferType_VAEncMiscParameterBufferType => {
+                    picture.rc.apply_misc(enc::misc_param(bytes)?);
                 }
                 ffi::VABufferType_VAEncPictureParameterBufferType => parameters = Some(enc::hevc_picture(bytes)?),
                 ffi::VABufferType_VAEncSliceParameterBufferType => {
@@ -1033,7 +1153,11 @@ impl Driver {
         if s.first_block != 0 || s.blocks != blocks {
             return Err(Unsupported("HEVC encoding with more than one slice"));
         }
-        let qp = (p.pic_init_qp + s.qp_delta).clamp(1, 51) as u32;
+        let qp = if picture.rc.mode != ffi::VA_RC_CQP && p.pic_init_qp == 0 {
+            26
+        } else {
+            (p.pic_init_qp + s.qp_delta).clamp(1, 51) as u32
+        };
         if self.hevc_encoder.as_ref().is_none_or(|e| e.size() != (width, height)) {
             while let Some(i) = self.pending_encodes.iter().position(|j| matches!(j.job, Encoded::Hevc(_))) {
                 let earlier = self.pending_encodes.remove(i);
@@ -1041,7 +1165,9 @@ impl Driver {
             }
             self.hevc_encoder = Some(HevcEncoder::with_context(self.dev.clone(), self.ctx.clone(), width, height)?);
         }
-        let Some(encoder) = self.hevc_encoder.as_ref() else { return Err(Invalid("no encoder")) };
+        let Some(encoder) = self.hevc_encoder.as_mut() else { return Err(Invalid("no encoder")) };
+        let (rc, fps, keyint) = picture.rc.rate_control(qp);
+        encoder.set_rate_control(rc, fps, keyint)?;
         let (source_bo, source_layout) = Self::encode_source(self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?)?;
         let previous = match intra {
             true => None,
