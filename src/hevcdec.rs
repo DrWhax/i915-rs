@@ -113,6 +113,7 @@ pub struct HevcDecoder {
     scratch: Option<Scratch>,
     detile: Detile,
     spare: Vec<Vec<u8>>,
+    pipelined: bool,
 }
 
 fn invalid<T>(what: &'static str) -> Result<T> {
@@ -122,7 +123,34 @@ fn invalid<T>(what: &'static str) -> Result<T> {
 impl HevcDecoder {
     pub fn new(dev: Device) -> Result<Self> {
         let ctx = dev.create_context()?;
-        Ok(Self { dev, ctx, scratch: None, detile: Detile::default(), spare: Vec::new() })
+        Ok(Self { dev, ctx, scratch: None, detile: Detile::default(), spare: Vec::new(), pipelined: false })
+    }
+
+    /// Has [`HevcDecoder::decode_stateless`] return once a picture is handed
+    /// to the GPU instead of when it is decoded. Reading a picture waits
+    /// for it, and tells if a batch had to be stopped.
+    pub fn set_pipelined(&mut self, on: bool) {
+        self.pipelined = on;
+    }
+
+    /// A picture of one flat mid-grey, with motion vectors that say nothing:
+    /// what stands in for a reference picture that a stream refers to but
+    /// never sent.
+    pub fn blank(&mut self, width: u32, height: u32, bit_depth: u8) -> Result<Decoded> {
+        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+            return invalid("HEVC picture size");
+        }
+        let ten_bit = bit_depth > 8;
+        let layout = Nv12Layout::new(width * if ten_bit { 2 } else { 1 }, height);
+        let surface = self.dev.create_bo(layout.size())?;
+        // (As 16-bit samples the value is 0x8000: half of the range in
+        // the upper ten bits.)
+        let grey: Vec<u8> = if ten_bit { [0x00, 0x80].repeat(layout.size() as usize / 2) } else { vec![0x80; layout.size() as usize] };
+        surface.map()?.write(0, &grey)?;
+        let motion_units = (width.div_ceil(64) * height.div_ceil(16)).next_multiple_of(2);
+        let motion = self.dev.create_bo(motion_units as u64 * 64 * 2)?;
+        motion.map()?.write(0, &vec![0; motion_units as usize * 64 * 2])?;
+        Ok(Decoded(Rc::new(Picture { surface, layout, motion, width, height, bit_depth })))
     }
 
     /// Takes back a frame the caller is done with, to reuse its memory.
@@ -154,6 +182,10 @@ impl HevcDecoder {
         };
         if !done {
             return invalid("HEVC picture size");
+        }
+        drop(map);
+        if self.pipelined {
+            self.ctx.check()?;
         }
         Ok(Frame { width: p.width - left - right, height: p.height - top - bottom, bit_depth: p.bit_depth, nv12 })
     }
@@ -207,7 +239,10 @@ impl HevcDecoder {
             return invalid("HEVC PCM block sizes");
         }
         let min_cb = 1u32 << pic.log2_min_cb;
-        if p.width == 0 || p.height == 0 || p.width % min_cb != 0 || p.height % min_cb != 0 || p.width > MAX_DIMENSION || p.height > MAX_DIMENSION {
+        if p.width > MAX_DIMENSION || p.height > MAX_DIMENSION {
+            return Err(Error::Unsupported("HEVC pictures larger than 8192x8192"));
+        }
+        if p.width == 0 || p.height == 0 || p.width % min_cb != 0 || p.height % min_cb != 0 {
             return invalid("HEVC picture size");
         }
         if pic.width_min_cbs != p.width / min_cb || pic.height_min_cbs != p.height / min_cb {
@@ -419,7 +454,11 @@ impl HevcDecoder {
             hcp::bsd_object(&mut batch, slice.data_offset as u32, slice.data_len as u32);
         }
         hcp::finish(&mut batch);
-        batch.run(&self.dev, &self.ctx, TIMEOUT_NS)?;
+        if self.pipelined {
+            batch.submit(&self.dev, &self.ctx)?;
+        } else {
+            batch.run(&self.dev, &self.ctx, TIMEOUT_NS)?;
+        }
         Ok(Decoded(Rc::new(Picture { surface, layout, motion, width: p.width, height: p.height, bit_depth: pic.bit_depth_luma as u8 })))
     }
 }

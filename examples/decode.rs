@@ -28,6 +28,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let dev = Device::open(node)?;
     let frames = match i915_vdec::sniff(&stream) {
         i915_vdec::Format::H264 => Decoder::new(dev)?.decode(&stream)?,
+        i915_vdec::Format::Hevc => i915_vdec::hevcstream::HevcStreamDecoder::new(dev)?.decode(&stream)?,
         i915_vdec::Format::Vp9Ivf => i915_vdec::vp9dec::Vp9Decoder::new(dev)?.decode(&stream)?,
         _ => Av1Decoder::new(dev)?.decode(&stream)?,
     };

@@ -165,3 +165,29 @@ fn vp9_matches_software() {
         }
     }
 }
+
+/// HEVC: whole, in small pieces and pipelined, the frames are what software
+/// decoding gives.
+#[test]
+fn hevc_matches_software() {
+    for clip in ["hevca", "hevcsl"] {
+        let stream = fs::read(format!("{CAPTURES}/{clip}/{clip}.h265")).unwrap();
+        let reference = fs::read(format!("{CAPTURES}/{clip}/{clip}.sw.yuv")).unwrap();
+        for (piece, pipelined) in [(usize::MAX, false), (7, false), (4096, true)] {
+            let mut decoder = i915_vdec::hevcstream::HevcStreamDecoder::new(device()).unwrap();
+            decoder.set_pipelined(pipelined);
+            let mut out = Vec::new();
+            for chunk in stream.chunks(piece.min(stream.len())) {
+                for f in decoder.push(chunk).unwrap() {
+                    out.extend_from_slice(&f.nv12);
+                    decoder.recycle(f);
+                }
+            }
+            for f in decoder.flush().unwrap() {
+                out.extend_from_slice(&f.nv12);
+            }
+            assert!(out == reference, "{clip} in pieces of {piece} (pipelined: {pipelined}) differs from software decode");
+            assert_eq!(decoder.dropped(), 0);
+        }
+    }
+}

@@ -13,6 +13,7 @@ use i915_vdec::av1;
 use i915_vdec::av1dec::Av1Decoder;
 use i915_vdec::decoder::{Decoder, Frame};
 use i915_vdec::drm::Device;
+use i915_vdec::hevcstream::HevcStreamDecoder;
 use i915_vdec::sandbox;
 use i915_vdec::vp9dec::Vp9Decoder;
 use i915_vdec::Format;
@@ -70,6 +71,8 @@ fn run() -> Res<()> {
     av1dec.set_pipelined(true);
     let mut vp9dec = Vp9Decoder::new(dev.clone())?;
     vp9dec.set_pipelined(true);
+    let mut hevc = HevcStreamDecoder::new(dev.clone())?;
+    hevc.set_pipelined(true);
     if sandboxed {
         if sandbox::running_as_root() {
             dev.prepare_to_drop_privileges()?;
@@ -111,7 +114,20 @@ fn run() -> Res<()> {
         // (Enough to see what an IVF container holds.)
         fill(&mut input, &mut buf, 12)?;
         let format = i915_vdec::sniff(&buf);
-        if format == Format::H264 {
+        if format == Format::Hevc {
+            loop {
+                for f in write(hevc.push(&buf)?)? {
+                    hevc.recycle(f);
+                }
+                buf.clear();
+                if !fill(&mut input, &mut buf, 1)? {
+                    break;
+                }
+            }
+            for f in write(hevc.flush()?)? {
+                hevc.recycle(f);
+            }
+        } else if format == Format::H264 {
             loop {
                 for f in write(h264.push(&buf)?)? {
                     h264.recycle(f);
@@ -195,6 +211,7 @@ fn run() -> Res<()> {
         write(h264.salvage())?;
         write(av1dec.salvage())?;
         write(vp9dec.salvage())?;
+        write(hevc.salvage())?;
         return Err(e);
     }
     for f in write(av1dec.flush()?)? {
@@ -202,7 +219,7 @@ fn run() -> Res<()> {
     }
     write(vp9dec.flush()?)?;
     out.flush()?;
-    let dropped = h264.dropped() + av1dec.dropped() + vp9dec.dropped();
+    let dropped = h264.dropped() + av1dec.dropped() + vp9dec.dropped() + hevc.dropped();
     if dropped > 0 {
         eprintln!("{dropped} damaged or undecodable pictures skipped");
     }

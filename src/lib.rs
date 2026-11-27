@@ -18,7 +18,9 @@ pub mod drm;
 pub mod error;
 pub mod h264;
 pub mod hcp;
+pub mod hevc;
 pub mod hevcdec;
+pub mod hevcstream;
 pub mod mfx;
 pub mod native;
 #[cfg(feature = "sandbox")]
@@ -44,6 +46,8 @@ pub enum Format {
     Av1Obu,
     /// VP9 in an IVF container.
     Vp9Ivf,
+    /// HEVC Annex B byte stream.
+    Hevc,
 }
 
 /// Guesses the format from the first bytes of a stream (two are enough,
@@ -51,6 +55,8 @@ pub enum Format {
 pub fn sniff(start: &[u8]) -> Format {
     if vp9::is_ivf(start) {
         Format::Vp9Ivf
+    } else if hevc::is_annex_b(start) {
+        Format::Hevc
     } else if start.starts_with(b"DKIF") {
         Format::Av1Ivf
     } else if start.starts_with(&[0x12, 0x00]) {
