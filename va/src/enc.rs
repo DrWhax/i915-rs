@@ -220,8 +220,8 @@ pub fn misc_param(buffer: &[u8]) -> Result<MiscParam, Error> {
         1 => {
             let bits_per_second = u32_at(data, 0)?;
             let target_percentage = u32_at(data, 4)?;
-            let min_qp = u32_at(data, 16).unwrap_or(0).min(51) as u8;
-            let max_qp = u32_at(data, 32).unwrap_or(0).min(51) as u8;
+            let min_qp = u32_at(data, 16).unwrap_or(0).min(255) as u8;
+            let max_qp = u32_at(data, 32).unwrap_or(0).min(255) as u8;
             Ok(MiscParam::RateControl { bits_per_second, target_percentage, min_qp, max_qp })
         }
         // VAEncMiscParameterTypeHRD = 5
@@ -232,6 +232,72 @@ pub fn misc_param(buffer: &[u8]) -> Result<MiscParam, Error> {
         }
         _ => Ok(MiscParam::Other),
     }
+}
+
+/// `VAEncSequenceParameterBufferVP9` (`va/va_enc_vp9.h`).
+pub struct Vp9Sequence {
+    pub max_width: u32,
+    pub max_height: u32,
+    pub bits_per_second: u32,
+    pub intra_period: u32,
+}
+
+pub fn vp9_sequence(buffer: &[u8]) -> Result<Vp9Sequence, Error> {
+    let kf_max_dist = u32_at(buffer, 16)?;
+    let intra_period = u32_at(buffer, 24)?;
+    Ok(Vp9Sequence {
+        max_width: u32_at(buffer, 0)?,
+        max_height: u32_at(buffer, 4)?,
+        bits_per_second: u32_at(buffer, 20)?,
+        intra_period: if intra_period > 0 { intra_period } else { kf_max_dist },
+    })
+}
+
+/// `VAEncPictureParameterBufferVP9` (`va/va_enc_vp9.h`).
+pub struct Vp9Picture {
+    pub width: u32,
+    pub height: u32,
+    pub reconstructed: u32,
+    pub reference_frames: [u32; 8],
+    pub coded_buffer: u32,
+    pub key_frame: bool,
+    pub refresh_frame_flags: u8,
+    pub ref_frame_idx: [u8; 3],
+    pub ref_frame_sign_bias: [bool; 3],
+    pub q_index: u8,
+    pub filter_level: u8,
+    pub sharpness_level: u8,
+}
+
+pub fn vp9_picture(buffer: &[u8]) -> Result<Vp9Picture, Error> {
+    let mut reference_frames = [0xffff_ffffu32; 8];
+    for (i, slot) in reference_frames.iter_mut().enumerate() {
+        *slot = u32_at(buffer, 20 + i * 4)?;
+    }
+    let ref_flags = u32_at(buffer, 56)?;
+    let pic_flags = u32_at(buffer, 60)?;
+    let force_kf = ref_flags & 1 != 0;
+    let frame_type = pic_flags & 1; // 0 = KEY, 1 = INTER
+    let ref_last_idx = ((ref_flags >> 7) & 7) as u8;
+    let ref_last_sb = ((ref_flags >> 10) & 1) != 0;
+    let ref_gf_idx = ((ref_flags >> 11) & 7) as u8;
+    let ref_gf_sb = ((ref_flags >> 14) & 1) != 0;
+    let ref_arf_idx = ((ref_flags >> 15) & 7) as u8;
+    let ref_arf_sb = ((ref_flags >> 18) & 1) != 0;
+    Ok(Vp9Picture {
+        width: u32_at(buffer, 0)?,
+        height: u32_at(buffer, 4)?,
+        reconstructed: u32_at(buffer, 16)?,
+        reference_frames,
+        coded_buffer: u32_at(buffer, 52)?,
+        key_frame: force_kf || frame_type == 0,
+        refresh_frame_flags: u8_at(buffer, 64)?,
+        ref_frame_idx: [ref_last_idx, ref_gf_idx, ref_arf_idx],
+        ref_frame_sign_bias: [ref_last_sb, ref_gf_sb, ref_arf_sb],
+        q_index: u8_at(buffer, 65)?,
+        filter_level: u8_at(buffer, 69)?,
+        sharpness_level: u8_at(buffer, 70)?,
+    })
 }
 
 /// Puts emulation prevention bytes into a NAL unit that has none: behind

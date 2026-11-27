@@ -249,3 +249,56 @@ fn hevc_main10_encode_cqp_and_brc() {
         assert!((300_000.0..=750_000.0).contains(&actual_bps), "HEVC Main 10 CBR actual {actual_bps:.0} bps");
     }
 }
+
+#[test]
+fn vp9_encode_cqp_and_brc() {
+    use i915_vdec::brc::RateControl;
+    use i915_vdec::vp9dec::Vp9Decoder;
+    use i915_vdec::vp9enc::Vp9Encoder;
+
+    if !device().huc_status() {
+        return; // Gen12 VP9 VDEnc requires authenticated HuC firmware
+    }
+    let input = fs::read(format!("{CAPTURES}/vp9a/vp9a.sw.yuv")).unwrap();
+    let (width, height) = (352usize, 288usize);
+    let frame_size = width * height * 3 / 2;
+    let frames: Vec<&[u8]> = input.chunks_exact(frame_size).collect();
+
+    // 1. Standalone VP9 CQP round-trip through our hardware Vp9Decoder.
+    let mut enc = Vp9Encoder::new(device(), width as u32, height as u32).unwrap();
+    enc.set_rate_control(RateControl::Cqp(80), (30, 1), 5).unwrap();
+    let mut dec = Vp9Decoder::new(device()).unwrap();
+    for (i, orig) in frames.iter().enumerate() {
+        let vp9_frame = enc.encode(orig).unwrap();
+        let outs = dec.push(&vp9_frame).unwrap();
+        assert_eq!(outs.len(), 1, "VP9 CQP frame {i} failed to decode");
+        let out = &outs[0];
+        assert_eq!((out.width, out.height), (width as u32, height as u32));
+        let q = psnr(&out.nv12, orig);
+        eprintln!("VP9 CQP frame {i}: {} bytes, PSNR={q:.2} dB", vp9_frame.len());
+        assert!(q > 32.0, "VP9 CQP frame {i}: {q:.2} dB");
+    }
+
+    // 2. Standalone VP9 HuC CBR round-trip through Vp9Decoder.
+    let total = 45usize;
+    let mut enc = Vp9Encoder::new(device(), width as u32, height as u32).unwrap();
+    enc.set_rate_control(RateControl::cbr(400_000), (30, 1), 30).unwrap();
+    let mut dec = Vp9Decoder::new(device()).unwrap();
+    let mut total_bytes = 0usize;
+    let mut psnr_sum = 0.0f64;
+    for i in 0..total {
+        let orig = frames[i % frames.len()];
+        let vp9_frame = enc.encode(orig).unwrap();
+        total_bytes += vp9_frame.len();
+        let outs = dec.push(&vp9_frame).unwrap();
+        assert_eq!(outs.len(), 1, "VP9 CBR frame {i} failed to decode");
+        let out = &outs[0];
+        assert_eq!((out.width, out.height), (width as u32, height as u32));
+        psnr_sum += psnr(&out.nv12, orig);
+    }
+    let actual_bps = (total_bytes as f64 * 8.0) / (total as f64 / 30.0);
+    let avg_psnr = psnr_sum / total as f64;
+    eprintln!("VP9 CBR 400k: actual={:.1} kbps, avg_psnr={avg_psnr:.2} dB", actual_bps / 1000.0);
+    assert!(avg_psnr > 28.0, "VP9 CBR PSNR too low: {avg_psnr:.2} dB");
+    assert!((200_000.0..=700_000.0).contains(&actual_bps), "VP9 CBR actual {actual_bps:.0} bps");
+}

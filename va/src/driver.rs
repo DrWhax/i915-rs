@@ -37,6 +37,7 @@ pub fn encodes(profile: ffi::VAProfile) -> bool {
     profile == ffi::VAProfile_VAProfileH264High
         || profile == ffi::VAProfile_VAProfileHEVCMain
         || profile == ffi::VAProfile_VAProfileHEVCMain10
+        || profile == ffi::VAProfile_VAProfileVP9Profile0
 }
 
 /// A VA status code other than success.
@@ -91,6 +92,7 @@ pub struct Buffer {
 enum Encoded {
     H264(i915_vdec::h264enc::Pending),
     Hevc(i915_vdec::hevcenc::Pending),
+    Vp9(i915_vdec::vp9enc::Pending),
 }
 
 impl Encoded {
@@ -98,6 +100,7 @@ impl Encoded {
         match self {
             Encoded::H264(p) => p.waiter(),
             Encoded::Hevc(p) => p.waiter(),
+            Encoded::Vp9(p) => p.waiter(),
         }
     }
 }
@@ -128,6 +131,8 @@ struct Target {
     reconstruction: Option<Rc<i915_vdec::h264enc::Reconstruction>>,
     /// The same for an HEVC frame, with whether it was an intra frame.
     hevc_reconstruction: Option<Rc<(i915_vdec::hevcenc::Reconstruction, bool)>>,
+    /// The same for a VP9 frame.
+    vp9_reconstruction: Option<Rc<i915_vdec::vp9enc::Reconstruction>>,
     /// A linear copy of the picture for other devices to import, kept up to
     /// date after every decode once the surface has been exported. (The
     /// hardware decodes into a tiled layout only this GPU's own drivers read.)
@@ -329,6 +334,7 @@ pub struct Driver {
     /// Made when the first picture to encode arrives, for its size.
     encoder: Option<i915_vdec::h264enc::H264Encoder>,
     hevc_encoder: Option<i915_vdec::hevcenc::HevcEncoder>,
+    vp9_encoder: Option<i915_vdec::vp9enc::Vp9Encoder>,
     contexts: HashMap<u32, Picture>,
     surfaces: HashMap<u32, Target>,
     buffers: HashMap<u32, Buffer>,
@@ -368,6 +374,7 @@ impl Driver {
             encode_configs: HashMap::new(),
             encoder: None,
             hevc_encoder: None,
+            vp9_encoder: None,
             contexts: HashMap::new(),
             surfaces: HashMap::new(),
             buffers: HashMap::new(),
@@ -437,7 +444,7 @@ impl Driver {
         let taken: Vec<u16> = self.surfaces.values().map(|t| t.picture_id).collect();
         let picture_id = (0..0xffffu16).find(|n| !taken.contains(n)).ok_or(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED)?;
         let id = self.id();
-        self.surfaces.insert(id, Target { h264: None, av1: None, vp9: None, hevc: None, upload: None, processed: None, reconstruction: None, hevc_reconstruction: None, export: None, stale: false, rgb, ten_bit, converted: None, picture_id, width, height });
+        self.surfaces.insert(id, Target { h264: None, av1: None, vp9: None, hevc: None, upload: None, processed: None, reconstruction: None, hevc_reconstruction: None, vp9_reconstruction: None, export: None, stale: false, rgb, ten_bit, converted: None, picture_id, width, height });
         Ok(id)
     }
 
@@ -619,6 +626,13 @@ impl Driver {
             && (picture.profile == ffi::VAProfile_VAProfileHEVCMain || picture.profile == ffi::VAProfile_VAProfileHEVCMain10)
         {
             let r = self.encode_hevc(target, &mut picture);
+            if let Some(slot) = self.contexts.get_mut(&context) {
+                slot.encode_size = picture.encode_size;
+                slot.rc = picture.rc;
+            }
+            r
+        } else if picture.encode && picture.profile == ffi::VAProfile_VAProfileVP9Profile0 {
+            let r = self.encode_vp9(target, &mut picture);
             if let Some(slot) = self.contexts.get_mut(&context) {
                 slot.encode_size = picture.encode_size;
                 slot.rc = picture.rc;
@@ -1009,6 +1023,10 @@ impl Driver {
                 let encoder = self.hevc_encoder.as_ref().ok_or(i915_vdec::Error::Invalid("no encoder"))?;
                 encoder.finish_with(job, write)
             }
+            Encoded::Vp9(job) => {
+                let encoder = self.vp9_encoder.as_ref().ok_or(i915_vdec::Error::Invalid("no encoder"))?;
+                encoder.finish_with(job, write)
+            }
         }
     }
 
@@ -1279,6 +1297,95 @@ impl Driver {
             reconstructed: p.reconstructed,
             coded_buffer: p.coded_buffer,
             job: Encoded::Hevc(pending),
+        });
+        Ok(())
+    }
+
+    /// Encodes the picture in surface `source` as a VP9 Profile 0 frame,
+    /// submitting asynchronously into the coded buffer it names.
+    fn encode_vp9(&mut self, source: u32, picture: &mut Picture) -> i915_vdec::Result<()> {
+        use crate::enc;
+        use i915_vdec::vp9enc::{FrameSettings, Vp9Encoder};
+        use i915_vdec::Error::Invalid;
+        let mut parameters = None;
+        for (kind, bytes) in &picture.given {
+            match *kind {
+                ffi::VABufferType_VAEncSequenceParameterBufferType => {
+                    let seq = enc::vp9_sequence(bytes)?;
+                    if seq.max_width > 0 && seq.max_height > 0 {
+                        picture.encode_size = Some((seq.max_width, seq.max_height));
+                    }
+                    if seq.intra_period > 0 {
+                        picture.rc.intra_period = seq.intra_period;
+                    }
+                    if seq.bits_per_second > 0 && picture.rc.bits_per_second == 0 {
+                        picture.rc.bits_per_second = seq.bits_per_second;
+                    }
+                }
+                ffi::VABufferType_VAEncMiscParameterBufferType => {
+                    picture.rc.apply_misc(enc::misc_param(bytes)?);
+                }
+                ffi::VABufferType_VAEncPictureParameterBufferType => parameters = Some(enc::vp9_picture(bytes)?),
+                _ => {}
+            }
+        }
+        let p = parameters.ok_or(Invalid("no VP9 picture parameters"))?;
+        if !self.buffers.get(&p.coded_buffer).is_some_and(|b| b.kind == ffi::VABufferType_VAEncCodedBufferType) {
+            return Err(Invalid("no coded buffer"));
+        }
+        while let Some(i) = self.pending_encodes.iter().position(|j| j.coded_buffer == p.coded_buffer) {
+            let earlier = self.pending_encodes.remove(i);
+            self.finish_encode(earlier)?;
+        }
+        let (width, height) = if p.width > 0 && p.height > 0 {
+            (p.width, p.height)
+        } else {
+            let t = self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?;
+            picture.encode_size.unwrap_or((t.width, t.height))
+        };
+        if self.vp9_encoder.as_ref().is_none_or(|e| e.size() != (width, height)) {
+            while let Some(i) = self.pending_encodes.iter().position(|j| matches!(j.job, Encoded::Vp9(_))) {
+                let earlier = self.pending_encodes.remove(i);
+                self.finish_encode(earlier)?;
+            }
+            self.vp9_encoder = Some(Vp9Encoder::with_context(self.dev.clone(), self.ctx.clone(), width, height)?);
+        }
+        let Some(encoder) = self.vp9_encoder.as_mut() else { return Err(Invalid("no VP9 encoder")) };
+        let q = if p.q_index == 0 { 80 } else { p.q_index };
+        let (rc, fps, keyint) = picture.rc.rate_control(q as u32);
+        encoder.set_rate_control(rc, fps, keyint)?;
+        let (source_bo, source_layout) = Self::encode_source(self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?, 8)?;
+        let mut refs: [Option<&i915_vdec::vp9enc::Reconstruction>; 3] = [None, None, None];
+        if !p.key_frame {
+            for (slot, &idx) in p.ref_frame_idx.iter().enumerate() {
+                let surf_id = p.reference_frames[idx as usize & 7];
+                if surf_id != ffi::VA_INVALID_SURFACE {
+                    refs[slot] = self.surfaces.get(&surf_id).and_then(|t| t.vp9_reconstruction.as_deref());
+                }
+            }
+            if refs[0].is_none() {
+                return Err(Invalid("VP9 reference surface without a picture"));
+            }
+        }
+        let current = encoder.reconstruction()?;
+        let settings = FrameSettings {
+            key_frame: p.key_frame,
+            q_index: q,
+            filter_level: if p.filter_level == 0 { 16 } else { p.filter_level.min(63) },
+            sharpness_level: p.sharpness_level.min(7),
+            refresh_frame_flags: p.refresh_frame_flags,
+            ref_frame_idx: p.ref_frame_idx,
+            ref_frame_sign_bias: p.ref_frame_sign_bias,
+        };
+        let pending = encoder.submit_surface(source_bo, &source_layout, &settings, &current, refs)?;
+        if let Some(t) = self.surfaces.get_mut(&p.reconstructed) {
+            t.vp9_reconstruction = Some(Rc::new(current));
+        }
+        self.pending_encodes.push(PendingEncode {
+            source,
+            reconstructed: p.reconstructed,
+            coded_buffer: p.coded_buffer,
+            job: Encoded::Vp9(pending),
         });
         Ok(())
     }

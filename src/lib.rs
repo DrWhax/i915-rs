@@ -34,6 +34,8 @@ pub mod stateless;
 pub mod surface;
 pub mod vp9;
 pub mod vp9dec;
+pub mod vp9enc;
+mod vp9enc_tables;
 #[allow(unsafe_code)]
 mod sys;
 

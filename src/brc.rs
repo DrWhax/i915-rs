@@ -117,6 +117,49 @@ impl RateControl {
             keyint,
         }))
     }
+
+    /// Like [`RateControl::resolve`], using VP9's `1..=255` quantiser range.
+    pub(crate) fn resolve_vp9(self, frame_rate: (u32, u32), keyint: u32) -> Result<Option<BrcParams>> {
+        if frame_rate.0 == 0 || frame_rate.1 == 0 || keyint == 0 {
+            return Err(Error::Invalid("invalid frame rate or keyint"));
+        }
+        let (is_vbr, bitrate, max_bitrate, buf_size, init_fullness, min_qp, max_qp) = match self {
+            Self::Cqp(qp) => {
+                if !(1..=255).contains(&qp) {
+                    return Err(Error::Invalid("VP9 quantiser out of range"));
+                }
+                return Ok(None);
+            }
+            Self::Cbr { bitrate, buf_size, init_fullness, min_qp, max_qp } => {
+                (false, bitrate, bitrate, buf_size, init_fullness, min_qp, max_qp)
+            }
+            Self::Vbr { bitrate, max_bitrate, buf_size, init_fullness, min_qp, max_qp } => {
+                (true, bitrate, max_bitrate.max(bitrate), buf_size, init_fullness, min_qp, max_qp)
+            }
+        };
+        if bitrate < 10_000 || max_bitrate < bitrate {
+            return Err(Error::Invalid("bitrate out of range"));
+        }
+        let buf_size = if buf_size == 0 { max_bitrate } else { buf_size };
+        let init_fullness = if init_fullness == 0 {
+            (buf_size as u64 * 3 / 4) as u32
+        } else {
+            init_fullness.min(buf_size)
+        };
+        let min_qp = if min_qp == 0 { 1 } else { min_qp };
+        let max_qp = if max_qp == 0 { 255 } else { max_qp.max(min_qp) };
+        Ok(Some(BrcParams {
+            is_vbr,
+            target_bitrate: bitrate,
+            max_bitrate,
+            buf_size,
+            init_fullness,
+            min_qp,
+            max_qp,
+            frame_rate,
+            keyint,
+        }))
+    }
 }
 
 /// HRD buffer deviation thresholds (24 signed bytes: FP neg/pos, PB0 neg/pos,

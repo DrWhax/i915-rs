@@ -171,12 +171,14 @@ unsafe extern "C" fn query_config_entrypoints(
 ) -> VAStatus {
     // SAFETY: libva provides room for `max_entrypoints` (at least one) entries.
     unsafe {
-        with(ctx, |_| {
+        with(ctx, |driver| {
             if !PROFILES.contains(&profile) {
                 return Err(VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
             }
             put(list, entrypoint_of(profile))?;
-            if encodes(profile) {
+            let can_encode = encodes(profile)
+                && (profile != VAProfile_VAProfileVP9Profile0 || driver.huc_ready());
+            if can_encode {
                 put(list.add(1), ENCODE)?;
                 return put(count, 2);
             }
@@ -192,10 +194,11 @@ fn encode_attribute(profile: VAProfile, kind: VAConfigAttribType, huc: bool) -> 
     const PACKED_HEADERS: u32 = 0x1f;
     let hevc = profile == VAProfile_VAProfileHEVCMain || profile == VAProfile_VAProfileHEVCMain10;
     let hevc10 = profile == VAProfile_VAProfileHEVCMain10;
+    let vp9 = profile == VAProfile_VAProfileVP9Profile0;
     match kind {
         // HEVC VDEnc supports up to 3 L0 + 3 L1 references (true bi-directional
         // B-frames and GPB), and is coded with the tools and block sizes iHD
-        // announces for this hardware. H.264 VDEnc LP supports up to 3 L0 refs.
+        // announces for this hardware. H.264/VP9 VDEnc LP support up to 3 L0 refs.
         VAConfigAttribType_VAConfigAttribEncMaxRefFrames if hevc => 3 | (3 << 16),
         VAConfigAttribType_VAConfigAttribPredictionDirection if hevc => {
             VA_PREDICTION_DIRECTION_PREVIOUS | VA_PREDICTION_DIRECTION_FUTURE | VA_PREDICTION_DIRECTION_BI_NOT_EMPTY
@@ -211,6 +214,7 @@ fn encode_attribute(profile: VAProfile, kind: VAConfigAttribType, huc: bool) -> 
                 VA_RC_CQP
             }
         }
+        VAConfigAttribType_VAConfigAttribEncPackedHeaders if vp9 => 0,
         VAConfigAttribType_VAConfigAttribEncPackedHeaders => PACKED_HEADERS,
         VAConfigAttribType_VAConfigAttribEncMaxRefFrames => 3,
         VAConfigAttribType_VAConfigAttribEncMaxSlices => 1,
