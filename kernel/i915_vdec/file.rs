@@ -206,6 +206,7 @@ impl File {
             | uapi::I915_PARAM_HAS_EXEC_HANDLE_LUT
             | uapi::I915_PARAM_HAS_EXEC_SOFTPIN
             | uapi::I915_PARAM_HAS_EXEC_ASYNC
+            | uapi::I915_PARAM_HAS_EXEC_CAPTURE
             | uapi::I915_PARAM_HAS_EXEC_BATCH_FIRST
             | uapi::I915_PARAM_HAS_EXEC_FENCE_ARRAY
             | uapi::I915_PARAM_HAS_EXEC_TIMELINE_FENCES
@@ -235,7 +236,6 @@ impl File {
             | uapi::I915_PARAM_HAS_RESOURCE_STREAMER
             | uapi::I915_PARAM_HAS_POOLED_EU
             | uapi::I915_PARAM_HAS_EXEC_FENCE
-            | uapi::I915_PARAM_HAS_EXEC_CAPTURE
             | uapi::I915_PARAM_HAS_EXEC_SUBMIT_FENCE
             | uapi::I915_PARAM_HAS_USERPTR_PROBE
             | uapi::I915_PARAM_NUM_FENCES_AVAIL
