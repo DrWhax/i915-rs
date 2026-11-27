@@ -36,6 +36,20 @@ impl Shared {
         out
     }
 
+    /// Copies bytes starting at `offset` into `dst` (cut to fit).
+    pub fn read_at(&self, offset: usize, dst: &mut [u8]) {
+        let n = dst.len().min(self.len.saturating_sub(offset));
+        // SAFETY: `offset + n` does not exceed `len`, the size of our live
+        // allocation; `dst` is a distinct allocation of at least `n` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr.add(offset.min(self.len)), dst.as_mut_ptr(), n) };
+    }
+
+    /// Zeroes the entire allocation.
+    pub fn zero(&self) {
+        // SAFETY: `ptr` is our live allocation of `len` bytes.
+        unsafe { std::ptr::write_bytes(self.ptr, 0, self.len) };
+    }
+
     /// Overwrites the contents from `offset` on with `data` (cut to fit).
     pub fn write_at(&self, offset: usize, data: &[u8]) {
         let n = data.len().min(self.len.saturating_sub(offset));

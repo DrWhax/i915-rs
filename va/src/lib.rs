@@ -58,6 +58,55 @@ unsafe fn with(ctx: VADriverContextP, f: impl FnOnce(&mut Driver) -> Outcome<()>
     }
 }
 
+/// Runs `waiter` under the driver lock; if GPU work is pending, releases the
+/// lock while blocking on the GPU so other threads (such as `hwupload`) keep
+/// running, then re-acquires the lock to run `finish`.
+///
+/// # Safety
+/// `ctx` must be the driver context libva passes to a driver function.
+unsafe fn with_wait(
+    ctx: VADriverContextP,
+    timeout_ns: i64,
+    waiter: impl FnOnce(&Driver) -> Outcome<Option<i915_vdec::drm::Waiter>>,
+    finish: impl FnOnce(&mut Driver) -> Outcome<()>,
+) -> VAStatus {
+    // SAFETY: per the contract, `ctx` is libva's live context, whose driver
+    // data we set in `init` to a leaked `Box<State>` (or left null).
+    let state = unsafe { ctx.as_ref().and_then(|c| c.pDriverData.cast::<State>().as_ref()) };
+    let Some(state) = state else { return VA_STATUS_ERROR_INVALID_DISPLAY as VAStatus };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let pending = {
+            let driver = state.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            waiter(&driver)?
+        };
+        if let Some(w) = pending {
+            match w.wait(timeout_ns) {
+                Ok(true) => {}
+                Ok(false) => return Err(VA_STATUS_ERROR_TIMEDOUT),
+                Err(_) => return Err(VA_STATUS_ERROR_OPERATION_FAILED),
+            }
+        }
+        let mut driver = state.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        finish(&mut driver)
+    }));
+    match outcome {
+        Ok(Ok(())) => VA_STATUS_SUCCESS as VAStatus,
+        Ok(Err(status)) => status as VAStatus,
+        Err(_) => VA_STATUS_ERROR_OPERATION_FAILED as VAStatus,
+    }
+}
+
+/// Default GPU wait timeout (5 seconds) for blocking VA sync/map calls.
+const WAIT_TIMEOUT_NS: i64 = 5_000_000_000;
+
+fn clamp_timeout(timeout_ns: u64) -> i64 {
+    if timeout_ns == VA_TIMEOUT_INFINITE as u64 || timeout_ns > WAIT_TIMEOUT_NS as u64 {
+        WAIT_TIMEOUT_NS
+    } else {
+        timeout_ns as i64
+    }
+}
+
 /// Stores `value` through a pointer from libva, if there is one.
 ///
 /// # Safety
@@ -413,7 +462,19 @@ unsafe extern "C" fn buffer_set_num_elements(ctx: VADriverContextP, buffer: VABu
 unsafe extern "C" fn map_buffer(ctx: VADriverContextP, buffer: VABufferID, out: *mut *mut c_void) -> VAStatus {
     // SAFETY: `out` is an out pointer. The memory handed out stays allocated
     // for as long as the application may use the pointer (see `Driver::bury`).
-    unsafe { with(ctx, |driver| put(out, driver.map_buffer(buffer)?.cast::<c_void>())) }
+    // If this is a coded buffer with an async encode in flight, wait unlocked
+    // and populate it before returning the pointer.
+    unsafe {
+        with_wait(
+            ctx,
+            WAIT_TIMEOUT_NS,
+            |driver| driver.waiter_for_buffer(buffer),
+            |driver| {
+                driver.finish_buffer(buffer)?;
+                put(out, driver.map_buffer(buffer)?.cast::<c_void>())
+            },
+        )
+    }
 }
 
 unsafe extern "C" fn map_buffer2(ctx: VADriverContextP, buffer: VABufferID, out: *mut *mut c_void, _flags: u32) -> VAStatus {
@@ -496,17 +557,40 @@ unsafe extern "C" fn end_picture(ctx: VADriverContextP, context: VAContextID) ->
     unsafe { with(ctx, |driver| driver.end_picture(context)) }
 }
 
-// Decoding is finished when `end_picture` returns, so there is nothing to wait for.
 unsafe extern "C" fn sync_surface(ctx: VADriverContextP, surface: VASurfaceID) -> VAStatus {
     // SAFETY: `ctx` is libva's context.
     unsafe {
-        with(ctx, |driver| if driver.has_surface(surface) { Ok(()) } else { Err(VA_STATUS_ERROR_INVALID_SURFACE) })
+        with_wait(
+            ctx,
+            WAIT_TIMEOUT_NS,
+            |driver| driver.waiter_for_surface(surface),
+            |driver| driver.finish_surface(surface),
+        )
     }
 }
 
-unsafe extern "C" fn sync_surface2(ctx: VADriverContextP, surface: VASurfaceID, _timeout_ns: u64) -> VAStatus {
-    // SAFETY: as for `sync_surface`.
-    unsafe { sync_surface(ctx, surface) }
+unsafe extern "C" fn sync_surface2(ctx: VADriverContextP, surface: VASurfaceID, timeout_ns: u64) -> VAStatus {
+    // SAFETY: `ctx` is libva's context.
+    unsafe {
+        with_wait(
+            ctx,
+            clamp_timeout(timeout_ns),
+            |driver| driver.waiter_for_surface(surface),
+            |driver| driver.finish_surface(surface),
+        )
+    }
+}
+
+unsafe extern "C" fn sync_buffer(ctx: VADriverContextP, buffer: VABufferID, timeout_ns: u64) -> VAStatus {
+    // SAFETY: `ctx` is libva's context.
+    unsafe {
+        with_wait(
+            ctx,
+            clamp_timeout(timeout_ns),
+            |driver| driver.waiter_for_buffer(buffer),
+            |driver| driver.finish_buffer(buffer),
+        )
+    }
 }
 
 unsafe extern "C" fn query_surface_status(ctx: VADriverContextP, surface: VASurfaceID, status: *mut VASurfaceStatus) -> VAStatus {
@@ -618,10 +702,13 @@ unsafe extern "C" fn derive_image(ctx: VADriverContextP, surface: VASurfaceID, i
         with(ctx, |driver| {
             let (width, height) = driver.surface_size(surface)?;
             let fourcc = driver.surface_fourcc(surface)?;
+            let has_picture = driver.has_picture(surface)?;
             let (id, buffer, size) = driver.create_image(fourcc, width, height)?;
-            if let Err(status) = driver.get_image(surface, id) {
-                let _ = driver.destroy_image(id);
-                return Err(status);
+            if has_picture {
+                if let Err(status) = driver.get_image(surface, id) {
+                    let _ = driver.destroy_image(id);
+                    return Err(status);
+                }
             }
             driver.derived(id, surface);
             put(image, describe(fourcc, id, buffer, size, width, height))
@@ -995,6 +1082,7 @@ unsafe fn init(ctx: VADriverContextP) -> VAStatus {
     table.vaEndPicture = Some(end_picture);
     table.vaSyncSurface = Some(sync_surface);
     table.vaSyncSurface2 = Some(sync_surface2);
+    table.vaSyncBuffer = Some(sync_buffer);
     table.vaQuerySurfaceStatus = Some(query_surface_status);
     table.vaQuerySurfaceAttributes = Some(query_surface_attributes);
     table.vaQueryImageFormats = Some(query_image_formats);

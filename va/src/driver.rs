@@ -12,11 +12,11 @@ use crate::ffi;
 use crate::mem::{read, Shared};
 use i915_vdec::av1::frame::FilmGrain;
 use i915_vdec::av1dec::{Av1Decoder, Decoded, StatelessTile};
-use i915_vdec::drm::{Bo, Context, Device};
+use i915_vdec::drm::{Bo, Context, Device, Map, Waiter};
 use i915_vdec::h264::{Pps, ScalingLists, Sps, Structure};
 use i915_vdec::sfc::{self, Output, Scratch};
 use i915_vdec::stateless::{self, H264ListEntry, H264Reference, H264Slice, Surface};
-use i915_vdec::surface::Detile;
+use i915_vdec::surface::{Detile, Nv12Layout, TileWrite};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -79,8 +79,32 @@ pub struct Buffer {
     pub element_size: usize,
     pub elements: usize,
     pub memory: Shared,
-    /// Whether the application holds a pointer to the memory (`vaMapBuffer`).
+    /// Whether the application currently holds a pointer to the memory (`vaMapBuffer`).
     pub mapped: bool,
+    /// Whether the application has ever mapped this buffer (used to skip tiling
+    /// derived images that were only probed and never written).
+    pub was_mapped: bool,
+}
+
+enum Encoded {
+    H264(i915_vdec::h264enc::Pending),
+    Hevc(i915_vdec::hevcenc::Pending),
+}
+
+impl Encoded {
+    fn waiter(&self) -> Option<Waiter> {
+        match self {
+            Encoded::H264(p) => p.waiter(),
+            Encoded::Hevc(p) => p.waiter(),
+        }
+    }
+}
+
+struct PendingEncode {
+    source: u32,
+    reconstructed: u32,
+    coded_buffer: u32,
+    job: Encoded,
 }
 
 struct Target {
@@ -94,8 +118,8 @@ struct Target {
     vp9: Option<i915_vdec::vp9dec::Decoded>,
     /// The HEVC picture this surface shows.
     hevc: Option<i915_vdec::hevcdec::Decoded>,
-    /// A picture the application put into the surface (NV12), to be encoded.
-    raw: Option<Vec<u8>>,
+    /// A picture the application uploaded (Y-tiled NV12 in a GPU buffer), ready to encode.
+    upload: Option<(Bo, Nv12Layout)>,
     /// The reconstruction of the frame encoded into this surface.
     reconstruction: Option<Rc<i915_vdec::h264enc::Reconstruction>>,
     /// The same for an HEVC frame, with whether it was an intra frame.
@@ -209,6 +233,13 @@ pub struct Driver {
     linear_exports: bool,
     /// Working memory for reading pictures back.
     detile: Detile,
+    /// Reusable 32-row band buffer for tiling uploaded images into GPU buffers.
+    tile_scratch: Vec<u8>,
+    /// Large (`>= 64 KiB`) shared buffers kept for reuse so `vaDeriveImage` and
+    /// coded buffers avoid per-frame `mmap`/`munmap` and page faults.
+    spare_shared: Vec<Shared>,
+    /// Asynchronous encode jobs currently in flight on the GPU.
+    pending_encodes: Vec<PendingEncode>,
     /// Memory of buffers that were destroyed while mapped (see `bury`).
     graveyard: Vec<Shared>,
     images: HashMap<u32, Image>,
@@ -238,6 +269,9 @@ impl Driver {
             buffers: HashMap::new(),
             linear_exports: std::env::var_os("VDEC_VA_LINEAR_EXPORT").is_some(),
             detile: Detile::default(),
+            tile_scratch: Vec::new(),
+            spare_shared: Vec::new(),
+            pending_encodes: Vec::new(),
             graveyard: Vec::new(),
             images: HashMap::new(),
             open_top_field: None,
@@ -294,7 +328,7 @@ impl Driver {
         let taken: Vec<u16> = self.surfaces.values().map(|t| t.picture_id).collect();
         let picture_id = (0..0xffffu16).find(|n| !taken.contains(n)).ok_or(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED)?;
         let id = self.id();
-        self.surfaces.insert(id, Target { h264: None, av1: None, vp9: None, hevc: None, raw: None, reconstruction: None, hevc_reconstruction: None, export: None, stale: false, rgb, converted: None, picture_id, width, height });
+        self.surfaces.insert(id, Target { h264: None, av1: None, vp9: None, hevc: None, upload: None, reconstruction: None, hevc_reconstruction: None, export: None, stale: false, rgb, converted: None, picture_id, width, height });
         Ok(id)
     }
 
@@ -304,6 +338,13 @@ impl Driver {
 
     pub fn has_surface(&self, id: u32) -> bool {
         self.surfaces.contains_key(&id)
+    }
+
+    /// True if `surface` holds a decoded or processed picture (so `vaDeriveImage`
+    /// should populate the image from it; otherwise it is an empty or upload surface).
+    pub fn has_picture(&self, id: u32) -> Outcome<bool> {
+        let t = self.surfaces.get(&id).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
+        Ok(t.h264.is_some() || t.av1.is_some() || t.vp9.is_some() || t.hevc.is_some() || t.converted.is_some())
     }
 
     pub fn create_context(&mut self, config: u32) -> Outcome<u32> {
@@ -335,12 +376,24 @@ impl Driver {
         if self.full() {
             return Err(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED);
         }
-        let memory = Shared::new(size);
+        let memory = match self.spare_shared.iter().position(|s| s.len() == size) {
+            Some(i) => {
+                let s = self.spare_shared.swap_remove(i);
+                if initial.is_none()
+                    && kind != ffi::VABufferType_VAImageBufferType
+                    && kind != ffi::VABufferType_VAEncCodedBufferType
+                {
+                    s.zero();
+                }
+                s
+            }
+            None => Shared::new(size),
+        };
         if let Some(initial) = initial {
             memory.fill(initial);
         }
         let id = self.id();
-        self.buffers.insert(id, Buffer { kind, element_size, elements, memory, mapped: false });
+        self.buffers.insert(id, Buffer { kind, element_size, elements, memory, mapped: false, was_mapped: false });
         Ok(id)
     }
 
@@ -362,6 +415,7 @@ impl Driver {
         if self.images.values().any(|image| image.buffer == id) {
             return Err(ffi::VA_STATUS_ERROR_INVALID_BUFFER); // goes with its image
         }
+        self.pending_encodes.retain(|p| p.coded_buffer != id);
         let buffer = self.buffers.remove(&id).ok_or(ffi::VA_STATUS_ERROR_INVALID_BUFFER)?;
         self.bury(buffer);
         Ok(())
@@ -373,6 +427,8 @@ impl Driver {
     fn bury(&mut self, buffer: Buffer) {
         if buffer.mapped {
             self.graveyard.push(buffer.memory);
+        } else if buffer.memory.len() >= 65536 && self.spare_shared.len() < 16 {
+            self.spare_shared.push(buffer.memory);
         }
     }
 
@@ -380,6 +436,7 @@ impl Driver {
     pub fn map_buffer(&mut self, id: u32) -> Outcome<*mut u8> {
         let buffer = self.buffers.get_mut(&id).ok_or(ffi::VA_STATUS_ERROR_INVALID_BUFFER)?;
         buffer.mapped = true;
+        buffer.was_mapped = true;
         Ok(buffer.memory.as_ptr())
     }
 
@@ -590,8 +647,152 @@ impl Driver {
         Ok(())
     }
 
-    /// Encodes the picture the application put into surface `source`,
-    /// with the headers it packed, into the coded buffer it names.
+    /// Returns the GPU buffer and Y-tiled layout of a surface suitable for
+    /// 8-bit NV12 encoding (uploaded directly, decoded, or video-processed).
+    fn encode_source(t: &Target) -> i915_vdec::Result<(&Bo, Nv12Layout)> {
+        use i915_vdec::Error::{Invalid, Unsupported};
+        if let Some((bo, layout)) = &t.upload {
+            return Ok((bo, *layout));
+        }
+        if let Some(surface) = &t.h264 {
+            return Ok((surface.picture(), surface.layout));
+        }
+        if let Some(decoded) = &t.vp9 {
+            let (bo, layout) = decoded.surface();
+            return Ok((bo, *layout));
+        }
+        if let Some(decoded) = &t.hevc {
+            if decoded.bit_depth() > 8 {
+                return Err(Unsupported("encoding from 10-bit surface"));
+            }
+            let (bo, layout) = decoded.surface();
+            return Ok((bo, *layout));
+        }
+        if let Some((decoded, grain)) = &t.av1 {
+            if decoded.bit_depth() > 8 || grain.is_some() {
+                return Err(Unsupported("encoding from 10-bit or film-grain AV1 surface"));
+            }
+            let (bo, layout) = decoded.surface();
+            return Ok((bo, *layout));
+        }
+        Err(Invalid("source surface without a picture"))
+    }
+
+    /// Tiles an NV12 image buffer straight into a pooled Y-tiled GPU buffer
+    /// attached to `surface`.
+    fn upload_nv12(&mut self, surface: u32, image_buffer: u32) -> Outcome<()> {
+        let (width, height) = self.surfaces.get(&surface).map(|t| (t.width, t.height)).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
+        if width % 2 != 0 || height % 2 != 0 {
+            return Err(ffi::VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
+        }
+        let layout = Nv12Layout::new(width.next_multiple_of(16), height.next_multiple_of(16));
+        let bo = self.dev.create_bo(layout.size()).map_err(|e| {
+            log("upload surface", &e);
+            ffi::VA_STATUS_ERROR_ALLOCATION_FAILED
+        })?;
+        let mem = &self.buffers.get(&image_buffer).ok_or(ffi::VA_STATUS_ERROR_INVALID_BUFFER)?.memory;
+        let expected = width as usize * height as usize * 3 / 2;
+        if mem.len() < expected {
+            return Err(ffi::VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
+        }
+        let mut map = bo.map().map_err(|e| {
+            log("upload surface map", &e);
+            ffi::VA_STATUS_ERROR_OPERATION_FAILED
+        })?;
+        let ok = layout
+            .tile_nv12_from(
+                width,
+                height,
+                |off, dst| mem.read_at(off, dst),
+                &mut self.tile_scratch,
+                None,
+                |op| match op {
+                    TileWrite::Gather(band, src) => map.gather(band, src),
+                    TileWrite::Raw(off, bytes) => map.write(off, bytes),
+                },
+            )
+            .map_err(|e| {
+                log("upload surface tile", &e);
+                ffi::VA_STATUS_ERROR_OPERATION_FAILED
+            })?;
+        drop(map);
+        if !ok {
+            return Err(ffi::VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
+        }
+        if let Some(target) = self.surfaces.get_mut(&surface) {
+            target.upload = Some((bo, layout));
+        }
+        Ok(())
+    }
+
+    /// Returns a `Send` waiter if `buffer` has an encode job still running on the GPU.
+    pub fn waiter_for_buffer(&self, id: u32) -> Outcome<Option<Waiter>> {
+        if !self.buffers.contains_key(&id) {
+            return Err(ffi::VA_STATUS_ERROR_INVALID_BUFFER);
+        }
+        Ok(self.pending_encodes.iter().rfind(|p| p.coded_buffer == id).and_then(|p| p.job.waiter()))
+    }
+
+    /// Returns a `Send` waiter if `surface` has an encode job still running on the GPU.
+    pub fn waiter_for_surface(&self, id: u32) -> Outcome<Option<Waiter>> {
+        if !self.surfaces.contains_key(&id) {
+            return Err(ffi::VA_STATUS_ERROR_INVALID_SURFACE);
+        }
+        Ok(self
+            .pending_encodes
+            .iter()
+            .rfind(|p| p.source == id || p.reconstructed == id)
+            .and_then(|p| p.job.waiter()))
+    }
+
+    /// Completes any pending encode job targeting `coded_buffer`.
+    pub fn finish_buffer(&mut self, id: u32) -> Outcome<()> {
+        if !self.buffers.contains_key(&id) {
+            return Err(ffi::VA_STATUS_ERROR_INVALID_BUFFER);
+        }
+        while let Some(i) = self.pending_encodes.iter().position(|p| p.coded_buffer == id) {
+            let pending = self.pending_encodes.remove(i);
+            self.finish_encode(pending).map_err(|e| {
+                log("encode finish", &e);
+                ffi::VA_STATUS_ERROR_OPERATION_FAILED
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Completes any pending encode jobs referencing `surface`.
+    pub fn finish_surface(&mut self, id: u32) -> Outcome<()> {
+        if !self.surfaces.contains_key(&id) {
+            return Err(ffi::VA_STATUS_ERROR_INVALID_SURFACE);
+        }
+        while let Some(i) = self.pending_encodes.iter().position(|p| p.source == id || p.reconstructed == id) {
+            let pending = self.pending_encodes.remove(i);
+            self.finish_encode(pending).map_err(|e| {
+                log("encode finish", &e);
+                ffi::VA_STATUS_ERROR_OPERATION_FAILED
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Waits for a submitted encode job and writes its bitstream straight from
+    /// the GPU output buffer into the VA coded buffer.
+    fn finish_encode(&self, pending: PendingEncode) -> i915_vdec::Result<()> {
+        let write = |map: &Map, count: usize| self.fill_coded_buffer_from_map(pending.coded_buffer, map, count);
+        match pending.job {
+            Encoded::H264(job) => {
+                let encoder = self.encoder.as_ref().ok_or(i915_vdec::Error::Invalid("no encoder"))?;
+                encoder.finish_with(job, write)
+            }
+            Encoded::Hevc(job) => {
+                let encoder = self.hevc_encoder.as_ref().ok_or(i915_vdec::Error::Invalid("no encoder"))?;
+                encoder.finish_with(job, write)
+            }
+        }
+    }
+
+    /// Encodes the picture in surface `source`, with the headers packed by the
+    /// application, submitting asynchronously into the coded buffer it names.
     fn encode_h264(&mut self, source: u32, picture: &Picture) -> i915_vdec::Result<()> {
         use crate::enc;
         use i915_vdec::h264enc::{FrameSettings, H264Encoder, Header};
@@ -634,9 +835,17 @@ impl Driver {
             0 => false,
             _ => return Err(Unsupported("H.264 encoding of B slices")),
         };
-        let (width, height, raw) = {
+        if !self.buffers.get(&p.coded_buffer).is_some_and(|b| b.kind == ffi::VABufferType_VAEncCodedBufferType) {
+            return Err(Invalid("no coded buffer"));
+        }
+        // If an earlier job is still targeting the same coded buffer, finish it first.
+        while let Some(i) = self.pending_encodes.iter().position(|j| j.coded_buffer == p.coded_buffer) {
+            let earlier = self.pending_encodes.remove(i);
+            self.finish_encode(earlier)?;
+        }
+        let (width, height) = {
             let t = self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?;
-            (t.width, t.height, t.raw.clone().ok_or(Invalid("source surface without a picture"))?)
+            (t.width, t.height)
         };
         if s.first_macroblock != 0 || s.macroblocks != width.div_ceil(16) * height.div_ceil(16) {
             return Err(Unsupported("H.264 encoding with more than one slice"));
@@ -644,43 +853,67 @@ impl Driver {
         let qp = (p.pic_init_qp + s.qp_delta).clamp(1, 51) as u32;
 
         if self.encoder.as_ref().is_none_or(|e| e.size() != (width, height)) {
+            // Drain any pending H.264 encodes before replacing the encoder.
+            while let Some(i) = self.pending_encodes.iter().position(|j| matches!(j.job, Encoded::H264(_))) {
+                let earlier = self.pending_encodes.remove(i);
+                self.finish_encode(earlier)?;
+            }
             self.encoder = Some(H264Encoder::new(self.dev.clone(), width, height, qp, 1, (30, 1))?);
         }
-        let Some(encoder) = self.encoder.as_mut() else { return Err(Invalid("no encoder")) };
+        let Some(encoder) = self.encoder.as_ref() else { return Err(Invalid("no encoder")) };
+        let (source_bo, source_layout) = Self::encode_source(self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?)?;
         let previous = match intra {
             true => None,
-            false => Some(self.surfaces.get(&s.reference).and_then(|t| t.reconstruction.clone()).ok_or(Invalid("reference surface without a picture"))?),
+            false => Some(
+                self.surfaces
+                    .get(&s.reference)
+                    .and_then(|t| t.reconstruction.as_deref())
+                    .ok_or(Invalid("reference surface without a picture"))?,
+            ),
         };
         let current = encoder.reconstruction()?;
         let settings = FrameSettings { intra, qp, headers: &headers };
-        let stream = encoder.encode_stateless(&raw, &settings, &current, previous.as_deref())?;
+        let pending = encoder.submit_surface(source_bo, &source_layout, &settings, &current, previous)?;
         if let Some(t) = self.surfaces.get_mut(&p.reconstructed) {
             t.reconstruction = Some(Rc::new(current));
         }
-
-        self.fill_coded_buffer(p.coded_buffer, &stream)
+        self.pending_encodes.push(PendingEncode {
+            source,
+            reconstructed: p.reconstructed,
+            coded_buffer: p.coded_buffer,
+            job: Encoded::H264(pending),
+        });
+        Ok(())
     }
 
-    /// Puts a frame's stream into a coded buffer: a segment header that
-    /// points at the stream behind it.
-    fn fill_coded_buffer(&self, id: u32, stream: &[u8]) -> i915_vdec::Result<()> {
+    /// Copies an encoded stream directly from a mapped GPU output buffer into
+    /// a VA coded buffer, writing the `VACodedBufferSegment` header in front.
+    fn fill_coded_buffer_from_map(&self, id: u32, map: &Map, count: usize) -> i915_vdec::Result<()> {
         use crate::enc;
         let coded = self.buffers.get(&id).filter(|b| b.kind == ffi::VABufferType_VAEncCodedBufferType);
         let coded = coded.ok_or(i915_vdec::Error::Invalid("no coded buffer"))?;
         let room = coded.memory.len().saturating_sub(enc::SEGMENT_DATA);
         const OVERFLOW: u32 = 0x1000;
-        let (kept, status) = if stream.len() > room { (room, OVERFLOW) } else { (stream.len(), 0) };
+        let (kept, status) = if count > room { (room, OVERFLOW) } else { (count, 0) };
         let mut segment = [0u8; enc::SEGMENT_SIZE];
         segment[0..4].copy_from_slice(&(kept as u32).to_ne_bytes());
         segment[8..12].copy_from_slice(&status.to_ne_bytes());
         let data = coded.memory.as_ptr().wrapping_add(enc::SEGMENT_DATA) as usize;
         segment[16..16 + std::mem::size_of::<usize>()].copy_from_slice(&data.to_ne_bytes());
         coded.memory.write_at(0, &segment);
-        coded.memory.write_at(enc::SEGMENT_DATA, &stream[..kept]);
+        let mut chunk = [0u8; 32768];
+        let mut off = 0;
+        while off < kept {
+            let n = (kept - off).min(chunk.len());
+            map.read(off, &mut chunk[..n])?;
+            coded.memory.write_at(enc::SEGMENT_DATA + off, &chunk[..n]);
+            off += n;
+        }
         Ok(())
     }
 
-    /// Encodes the picture in surface `source` as an HEVC frame.
+    /// Encodes the picture in surface `source` as an HEVC frame, submitting
+    /// asynchronously into the coded buffer it names.
     fn encode_hevc(&mut self, source: u32, picture: &Picture) -> i915_vdec::Result<()> {
         use crate::enc;
         use i915_vdec::hevcenc::{FrameSettings, Header, HevcEncoder};
@@ -727,9 +960,16 @@ impl Driver {
             0 => false,
             _ => return Err(Unsupported("HEVC encoding of P slices")),
         };
-        let (width, height, raw) = {
+        if !self.buffers.get(&p.coded_buffer).is_some_and(|b| b.kind == ffi::VABufferType_VAEncCodedBufferType) {
+            return Err(Invalid("no coded buffer"));
+        }
+        while let Some(i) = self.pending_encodes.iter().position(|j| j.coded_buffer == p.coded_buffer) {
+            let earlier = self.pending_encodes.remove(i);
+            self.finish_encode(earlier)?;
+        }
+        let (width, height) = {
             let t = self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?;
-            (t.width, t.height, t.raw.clone().ok_or(Invalid("source surface without a picture"))?)
+            (t.width, t.height)
         };
         let blocks = width.next_multiple_of(8).div_ceil(64) * height.next_multiple_of(8).div_ceil(64);
         if s.first_block != 0 || s.blocks != blocks {
@@ -737,12 +977,22 @@ impl Driver {
         }
         let qp = (p.pic_init_qp + s.qp_delta).clamp(1, 51) as u32;
         if self.hevc_encoder.as_ref().is_none_or(|e| e.size() != (width, height)) {
+            while let Some(i) = self.pending_encodes.iter().position(|j| matches!(j.job, Encoded::Hevc(_))) {
+                let earlier = self.pending_encodes.remove(i);
+                self.finish_encode(earlier)?;
+            }
             self.hevc_encoder = Some(HevcEncoder::new(self.dev.clone(), width, height)?);
         }
-        let Some(encoder) = self.hevc_encoder.as_mut() else { return Err(Invalid("no encoder")) };
+        let Some(encoder) = self.hevc_encoder.as_ref() else { return Err(Invalid("no encoder")) };
+        let (source_bo, source_layout) = Self::encode_source(self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?)?;
         let previous = match intra {
             true => None,
-            false => Some(self.surfaces.get(&s.reference).and_then(|t| t.hevc_reconstruction.clone()).ok_or(Invalid("reference surface without a picture"))?),
+            false => Some(
+                self.surfaces
+                    .get(&s.reference)
+                    .and_then(|t| t.hevc_reconstruction.as_deref())
+                    .ok_or(Invalid("reference surface without a picture"))?,
+            ),
         };
         let current = encoder.reconstruction()?;
         let settings = FrameSettings {
@@ -751,14 +1001,20 @@ impl Driver {
             poc: p.poc,
             reference_poc: s.reference_poc,
             temporal_mvp: s.temporal_mvp,
-            reference_intra: previous.as_ref().is_some_and(|r| r.1),
+            reference_intra: previous.is_some_and(|r| r.1),
             headers: &headers,
         };
-        let stream = encoder.encode_stateless(&raw, &settings, &current, previous.as_ref().map(|r| &r.0))?;
+        let pending = encoder.submit_surface(source_bo, &source_layout, &settings, &current, previous.map(|r| &r.0))?;
         if let Some(t) = self.surfaces.get_mut(&p.reconstructed) {
             t.hevc_reconstruction = Some(Rc::new((current, intra)));
         }
-        self.fill_coded_buffer(p.coded_buffer, &stream)
+        self.pending_encodes.push(PendingEncode {
+            source,
+            reconstructed: p.reconstructed,
+            coded_buffer: p.coded_buffer,
+            job: Encoded::Hevc(pending),
+        });
+        Ok(())
     }
 
     /// Takes the picture in `image` as the picture of `surface` (NV12 of
@@ -769,11 +1025,8 @@ impl Driver {
         if image.fourcc != ffi::VA_FOURCC_NV12 || (image.width, image.height) != (target.width, target.height) {
             return Err(ffi::VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
         }
-        let bytes = self.buffers.get(&image.buffer).ok_or(ffi::VA_STATUS_ERROR_INVALID_BUFFER)?.memory.snapshot();
-        if let Some(target) = self.surfaces.get_mut(&surface) {
-            target.raw = Some(bytes);
-        }
-        Ok(())
+        let image_buf = image.buffer;
+        self.upload_nv12(surface, image_buf)
     }
 
     /// Notes that `image` was derived from `surface`.
@@ -1180,15 +1433,25 @@ impl Driver {
     pub fn destroy_image(&mut self, id: u32) -> Outcome<()> {
         let image = self.images.remove(&id).ok_or(ffi::VA_STATUS_ERROR_INVALID_IMAGE)?;
         // An image derived from a surface that holds no decoded picture is
-        // how an application fills the surface: what it wrote becomes the
-        // surface's picture.
+        // how an application fills the surface: tile what it wrote straight
+        // into the surface's GPU buffer. Skip probes that never mapped it.
         if let (Some(surface), ffi::VA_FOURCC_NV12) = (image.derived, image.fourcc) {
-            let bytes = self.buffers.get(&image.buffer).map(|b| b.memory.snapshot());
-            if let (Some(target), Some(bytes)) = (self.surfaces.get_mut(&surface), bytes) {
-                let empty = target.h264.is_none() && target.av1.is_none() && target.vp9.is_none() && target.hevc.is_none() && !target.rgb;
-                if empty && (image.width, image.height) == (target.width, target.height) {
-                    target.raw = Some(bytes);
+            let was_mapped = self.buffers.get(&image.buffer).is_some_and(|b| b.was_mapped);
+            let should_upload = was_mapped
+                && self.surfaces.get(&surface).is_some_and(|target| {
+                    target.h264.is_none()
+                        && target.av1.is_none()
+                        && target.vp9.is_none()
+                        && target.hevc.is_none()
+                        && !target.rgb
+                        && (image.width, image.height) == (target.width, target.height)
+                });
+            if should_upload {
+                let res = self.upload_nv12(surface, image.buffer);
+                if let Some(buffer) = self.buffers.remove(&image.buffer) {
+                    self.bury(buffer);
                 }
+                return res;
             }
         }
         if let Some(buffer) = self.buffers.remove(&image.buffer) {
@@ -1235,8 +1498,19 @@ impl Driver {
                 let pixels = picture.read_nv12(w, h).map_err(failed)?.ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
                 (pixels, w as usize, h as usize, 1)
             }
-            (None, None) => match &target.raw {
-                Some(raw) => (raw.clone(), target.width as usize, target.height as usize, 1),
+            (None, None) => match &target.upload {
+                Some((bo, layout)) => {
+                    let (w, h) = (target.width.min(layout.width), target.height.min(layout.height));
+                    let map = bo.map().map_err(|e| failed(e.into()))?;
+                    let crop = [0, layout.width - w, 0, layout.height - h];
+                    let mut pixels = Vec::new();
+                    let read = |at: usize, into: &mut [u8]| map.read(at, into);
+                    let done = layout.detile(bo.size(), read, crop, 1, &mut self.detile, &mut pixels).map_err(|e| failed(e.into()))?;
+                    if !done {
+                        return Err(ffi::VA_STATUS_ERROR_OPERATION_FAILED);
+                    }
+                    (pixels, w as usize, h as usize, 1)
+                }
                 None => (Vec::new(), 0, 0, 1),
             },
         })
@@ -1297,6 +1571,10 @@ impl Driver {
                 let (w, h) = (target.width.min(picture.layout.width), target.height.min(picture.layout.height));
                 Some((picture.picture(), &picture.layout, w, h, 1))
             }
+            (None, None) => target.upload.as_ref().map(|(bo, layout)| {
+                let (w, h) = (target.width.min(layout.width), target.height.min(layout.height));
+                (bo, layout, w, h, 1)
+            }),
             _ => None,
         };
         if let Some((picture, layout, w, h, sample)) = decoded {
@@ -1403,7 +1681,7 @@ impl Driver {
             }
             (Some(_), _) => None,
             (None, Some(picture)) => Some((picture.picture(), &picture.layout, target.width, target.height)),
-            (None, None) => None,
+            (None, None) => target.upload.as_ref().map(|(bo, layout)| (bo, layout, target.width, target.height)),
         };
         if let Some((buffer, layout, width, height)) = decoded {
             let fd = buffer.export_dmabuf().map_err(|e| {
