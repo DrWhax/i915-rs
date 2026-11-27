@@ -10,9 +10,9 @@ config DRM_I915_VDEC
 	default n
 	help
 	  Drives the render, video decode and video enhancement engines of
-	  Intel Gen12 integrated graphics (Alder Lake-N), without GPU
-	  firmware. It offers user space the part of i915's interface that
-	  Mesa and video decoders use; it has no display support and does
-	  not coexist with i915 on the same device.
+	  Intel Gen12 integrated graphics (Tiger Lake, Alder Lake-N). It offers
+	  user space the part of i915's interface that Mesa and video decoders
+	  use; it has no display support yet and does not coexist with i915 on
+	  the same device.
 
 	  If M is selected, the module will be called i915_vdec.

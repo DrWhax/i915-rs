@@ -64,17 +64,19 @@ pub(crate) const GFX_TLB_INV_CR: usize = 0xced8;
 pub(crate) const VD_TLB_INV_CR: usize = 0xcedc;
 pub(crate) const VE_TLB_INV_CR: usize = 0xcee0;
 
-/// Memory object control table for this generation, as i915 programs it:
-/// (index, value); every other entry gets the value of index 2. Batches
-/// select an entry per buffer through the "attribute" words of their commands.
-pub(crate) const MOCS: [(usize, u32); 30] = [
+/// Memory object control table for Gen12 (Tiger Lake / Alder Lake-N), as i915
+/// programs it: `(index, value)`. Unused entries get `MOCS_UNUSED_TGL` (`0x00`,
+/// `I915_MOCS_PTE`) on Tiger Lake and `MOCS_UNUSED` (`0x37`, index 2) on ADL-N.
+pub(crate) const MOCS: [(usize, u32); 28] = [
     (2, 0x37), (3, 0x05), (4, 0x05), (5, 0x37), (6, 0x17), (7, 0x17), (8, 0x27), (9, 0x27),
     (10, 0x77), (11, 0x77), (12, 0x57), (13, 0x57), (14, 0x67), (15, 0x67), (16, 0x4005),
     (17, 0x4005), (18, 0x60037), (19, 0x737), (20, 0x337), (21, 0x137), (22, 0x3b7), (23, 0x7b7),
-    (48, 0x37), (49, 0x05), (50, 0x37), (51, 0x05), (60, 0x37), (61, 0x05), (62, 0x37), (63, 0x37),
+    (48, 0x37), (49, 0x05), (50, 0x37), (51, 0x05), (60, 0x37), (61, 0x05),
 ];
-/// The value of MOCS index 2, used for every index not listed.
+/// Unused MOCS fill value on Alder Lake-N (index 2: WB L3+LLC).
 pub(crate) const MOCS_UNUSED: u32 = 0x37;
+/// Unused MOCS fill value on Tiger Lake (index 1: I915_MOCS_PTE).
+pub(crate) const MOCS_UNUSED_TGL: u32 = 0x00;
 
 /// Page attribute table as i915 programs it for this generation.
 pub(crate) const PAT: [u32; 8] = [3, 1, 2, 0, 3, 3, 3, 3];

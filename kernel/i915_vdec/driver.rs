@@ -91,11 +91,22 @@ pub(crate) struct VdecData<'bound> {
 kernel::pci_device_table!(
     PCI_TABLE,
     <VdecPciDriver as pci::Driver>::IdInfo,
-    // Alder Lake-N (N95, N97, N100, N200, N305).
+    // Alder Lake-N (N95, N97, N100, N200, N305) and Tiger Lake (Gen12 Iris Xe / UHD).
     [
         (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x46d0), ()),
         (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x46d1), ()),
-        (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x46d2), ())
+        (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x46d2), ()),
+        (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x9a40), ()),
+        (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x9a49), ()),
+        (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x9a59), ()),
+        (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x9a60), ()),
+        (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x9a68), ()),
+        (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x9a70), ()),
+        (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x9a78), ()),
+        (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x9ac0), ()),
+        (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x9ac9), ()),
+        (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x9ad9), ()),
+        (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x9af8), ())
     ]
 );
 

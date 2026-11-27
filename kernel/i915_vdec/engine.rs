@@ -791,6 +791,10 @@ impl<'bound> Engine<'bound> {
         i32::from(self.uc.as_ref().is_some_and(Uc::huc_authenticated))
     }
 
+    fn is_tigerlake(&self) -> bool {
+        (self.pdev.device_id() & 0xff00) == 0x9a00
+    }
+
     fn rd(&self, reg: usize) -> Result<u32> {
         self.bar.try_read32(reg)
     }
@@ -928,8 +932,9 @@ impl<'bound> Engine<'bound> {
         for (i, attribute) in PAT.into_iter().enumerate() {
             self.wr(PAT_INDEX + 4 * i, attribute)?;
         }
+        let mocs_unused = if self.is_tigerlake() { MOCS_UNUSED_TGL } else { MOCS_UNUSED };
         for i in 0..64 {
-            let value = MOCS.iter().find(|&&(index, _)| index == i).map_or(MOCS_UNUSED, |&(_, v)| v);
+            let value = MOCS.iter().find(|&&(index, _)| index == i).map_or(mocs_unused, |&(_, v)| v);
             self.wr(GLOBAL_MOCS + 4 * i, value)?;
         }
 
@@ -2148,25 +2153,25 @@ impl<'bound> Engine<'bound> {
         self.wr(0x20e0, masked_enable(1 << 14))?;
 
         // How surfaces use the L3 cache, by the cache-policy index that a
-        // surface names (two indices per register): i915's table for this
-        // generation. Left at the reset values, most indices bypass the cache.
+        // surface names (two indices per register): i915's table for Gen12.
+        // Unused entries default to WB on ADL-N and UC (I915_MOCS_PTE) on TGL.
         const WB: u32 = 0x30;
         const UC: u32 = 0x10;
-        const L3_POLICIES: [(u32, u32); 32] = {
-            let mut table = [(WB, WB); 32];
-            table[1] = (WB, UC);
-            table[2] = (WB, UC);
-            let mut i = 3;
-            while i < 9 {
-                table[i] = (UC, WB);
-                i += 1;
-            }
-            table[25] = (UC, UC);
-            table[30] = (UC, WB);
-            table[31] = (UC, UC);
-            table
-        };
-        for (i, (even, odd)) in L3_POLICIES.into_iter().enumerate() {
+        let unused = if self.is_tigerlake() { UC } else { WB };
+        let mut table = [(unused, unused); 32];
+        table[1] = (WB, UC);
+        table[2] = (WB, UC);
+        for entry in &mut table[3..9] {
+            *entry = (UC, WB);
+        }
+        for entry in &mut table[9..12] {
+            *entry = (WB, WB);
+        }
+        table[24] = (WB, WB);
+        table[25] = (UC, UC);
+        table[30] = (UC, WB);
+        table[31] = (UC, UC);
+        for (i, (even, odd)) in table.into_iter().enumerate() {
             self.wr(L3_CACHE_POLICY + 4 * i, even | odd << 16)?;
         }
 
