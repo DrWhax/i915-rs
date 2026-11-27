@@ -81,6 +81,58 @@ pub fn packed_header(buffer: &[u8]) -> Result<PackedHeader, Error> {
     Ok(PackedHeader { kind: u32_at(buffer, 0)?, bits: u32_at(buffer, 4)? as usize, escaped: u8_at(buffer, 8)? != 0 })
 }
 
+/// VAEncPictureParameterBufferHEVC, VAEncSliceParameterBufferHEVC and (if
+/// the picture came with one) VAEncSequenceParameterBufferHEVC, as far as
+/// the encoder needs them (`va/va_enc_hevc.h`).
+pub struct HevcPicture {
+    pub reconstructed: u32,
+    pub poc: i32,
+    pub coded_buffer: u32,
+    pub pic_init_qp: i32,
+    pub tiles: bool,
+}
+
+pub fn hevc_picture(buffer: &[u8]) -> Result<HevcPicture, Error> {
+    Ok(HevcPicture {
+        reconstructed: u32_at(buffer, 0)?,
+        poc: u32_at(buffer, 4)? as i32,
+        coded_buffer: u32_at(buffer, 448)?,
+        pic_init_qp: u8_at(buffer, 454)? as i32,
+        tiles: u32_at(buffer, 508)? >> 13 & 1 != 0,
+    })
+}
+
+pub struct HevcSlice {
+    pub first_block: u32,
+    pub blocks: u32,
+    /// 0 B, 1 P, 2 I.
+    pub slice_type: u8,
+    /// Surface and order count of the first entry of reference list 0.
+    pub reference: u32,
+    pub reference_poc: i32,
+    pub qp_delta: i32,
+    pub temporal_mvp: bool,
+}
+
+pub fn hevc_slice(buffer: &[u8]) -> Result<HevcSlice, Error> {
+    Ok(HevcSlice {
+        first_block: u32_at(buffer, 0)?,
+        blocks: u32_at(buffer, 4)?,
+        slice_type: u8_at(buffer, 8)?,
+        reference: u32_at(buffer, 12)?,
+        reference_poc: u32_at(buffer, 16)? as i32,
+        qp_delta: u8_at(buffer, 1035)? as i8 as i32,
+        temporal_mvp: u32_at(buffer, 1040)? >> 4 & 1 != 0,
+    })
+}
+
+/// The block sizes a sequence is coded with, as base-two logarithms less
+/// their minimum: coding blocks from 8x8 to 64x64, transforms from 4x4 to
+/// 32x32 is what the encoder is set up for.
+pub fn hevc_block_sizes_fit(sequence: &[u8]) -> Result<bool, Error> {
+    Ok(bytes::<4>(sequence, 28)? == [0, 3, 0, 3])
+}
+
 /// Puts emulation prevention bytes into a NAL unit that has none: behind
 /// its start code and header byte, wherever two zero bytes are followed by
 /// a byte of three or less.
@@ -104,6 +156,21 @@ pub fn escape(data: &[u8], bits: usize) -> (Vec<u8>, usize) {
         out.push(byte);
     }
     (out, bits + 8 * added)
+}
+
+/// The same for an HEVC NAL unit, whose header is two bytes.
+pub fn escape_hevc(data: &[u8], bits: usize) -> (Vec<u8>, usize) {
+    let start = match data {
+        [0, 0, 0, 1, ..] => 6,
+        [0, 0, 1, ..] => 5,
+        _ => 0,
+    };
+    let used = bits.div_ceil(8).min(data.len());
+    let head = start.min(used);
+    let (tail, tail_bits) = escape(&data[head..used], (used - head) * 8);
+    let mut out = data[..head].to_vec();
+    out.extend(tail);
+    (out, bits + tail_bits - (used - head) * 8)
 }
 
 #[cfg(test)]

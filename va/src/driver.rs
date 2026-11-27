@@ -34,7 +34,7 @@ pub fn entrypoint_of(profile: ffi::VAProfile) -> ffi::VAEntrypoint {
 pub const ENCODE: ffi::VAEntrypoint = ffi::VAEntrypoint_VAEntrypointEncSliceLP;
 
 pub fn encodes(profile: ffi::VAProfile) -> bool {
-    profile == ffi::VAProfile_VAProfileH264High
+    profile == ffi::VAProfile_VAProfileH264High || profile == ffi::VAProfile_VAProfileHEVCMain
 }
 
 /// A VA status code other than success.
@@ -98,6 +98,8 @@ struct Target {
     raw: Option<Vec<u8>>,
     /// The reconstruction of the frame encoded into this surface.
     reconstruction: Option<Rc<i915_vdec::h264enc::Reconstruction>>,
+    /// The same for an HEVC frame, with whether it was an intra frame.
+    hevc_reconstruction: Option<Rc<(i915_vdec::hevcenc::Reconstruction, bool)>>,
     /// A linear copy of the picture for other devices to import, kept up to
     /// date after every decode once the surface has been exported. (The
     /// hardware decodes into a tiled layout only this GPU's own drivers read.)
@@ -198,6 +200,7 @@ pub struct Driver {
     encode_configs: HashSet<u32>,
     /// Made when the first picture to encode arrives, for its size.
     encoder: Option<i915_vdec::h264enc::H264Encoder>,
+    hevc_encoder: Option<i915_vdec::hevcenc::HevcEncoder>,
     contexts: HashMap<u32, Picture>,
     surfaces: HashMap<u32, Target>,
     buffers: HashMap<u32, Buffer>,
@@ -229,6 +232,7 @@ impl Driver {
             configs: HashMap::new(),
             encode_configs: HashSet::new(),
             encoder: None,
+            hevc_encoder: None,
             contexts: HashMap::new(),
             surfaces: HashMap::new(),
             buffers: HashMap::new(),
@@ -290,7 +294,7 @@ impl Driver {
         let taken: Vec<u16> = self.surfaces.values().map(|t| t.picture_id).collect();
         let picture_id = (0..0xffffu16).find(|n| !taken.contains(n)).ok_or(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED)?;
         let id = self.id();
-        self.surfaces.insert(id, Target { h264: None, av1: None, vp9: None, hevc: None, raw: None, reconstruction: None, export: None, stale: false, rgb, converted: None, picture_id, width, height });
+        self.surfaces.insert(id, Target { h264: None, av1: None, vp9: None, hevc: None, raw: None, reconstruction: None, hevc_reconstruction: None, export: None, stale: false, rgb, converted: None, picture_id, width, height });
         Ok(id)
     }
 
@@ -439,7 +443,9 @@ impl Driver {
         let slot = self.contexts.get_mut(&context).ok_or(ffi::VA_STATUS_ERROR_INVALID_CONTEXT)?;
         let picture = std::mem::replace(slot, Picture { profile: slot.profile, encode: slot.encode, ..Picture::default() });
         let target = picture.target.ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
-        let decoded = if picture.encode {
+        let decoded = if picture.encode && picture.profile == ffi::VAProfile_VAProfileHEVCMain {
+            self.encode_hevc(target, &picture)
+        } else if picture.encode {
             self.encode_h264(target, &picture)
         } else if picture.profile == PROCESSING {
             self.process(target, &picture)
@@ -652,9 +658,15 @@ impl Driver {
             t.reconstruction = Some(Rc::new(current));
         }
 
-        // The coded buffer: a segment header that points at the stream behind it.
-        let coded = self.buffers.get(&p.coded_buffer).filter(|b| b.kind == ffi::VABufferType_VAEncCodedBufferType);
-        let coded = coded.ok_or(Invalid("no coded buffer"))?;
+        self.fill_coded_buffer(p.coded_buffer, &stream)
+    }
+
+    /// Puts a frame's stream into a coded buffer: a segment header that
+    /// points at the stream behind it.
+    fn fill_coded_buffer(&self, id: u32, stream: &[u8]) -> i915_vdec::Result<()> {
+        use crate::enc;
+        let coded = self.buffers.get(&id).filter(|b| b.kind == ffi::VABufferType_VAEncCodedBufferType);
+        let coded = coded.ok_or(i915_vdec::Error::Invalid("no coded buffer"))?;
         let room = coded.memory.len().saturating_sub(enc::SEGMENT_DATA);
         const OVERFLOW: u32 = 0x1000;
         let (kept, status) = if stream.len() > room { (room, OVERFLOW) } else { (stream.len(), 0) };
@@ -666,6 +678,87 @@ impl Driver {
         coded.memory.write_at(0, &segment);
         coded.memory.write_at(enc::SEGMENT_DATA, &stream[..kept]);
         Ok(())
+    }
+
+    /// Encodes the picture in surface `source` as an HEVC frame.
+    fn encode_hevc(&mut self, source: u32, picture: &Picture) -> i915_vdec::Result<()> {
+        use crate::enc;
+        use i915_vdec::hevcenc::{FrameSettings, Header, HevcEncoder};
+        use i915_vdec::Error::{Invalid, Unsupported};
+        let mut parameters = None;
+        let mut slice = None;
+        let mut headers: Vec<Header> = Vec::new();
+        let mut packed: Option<enc::PackedHeader> = None;
+        for (kind, bytes) in &picture.given {
+            match *kind {
+                ffi::VABufferType_VAEncSequenceParameterBufferType => {
+                    if !enc::hevc_block_sizes_fit(bytes)? {
+                        return Err(Unsupported("HEVC encoding with these block sizes"));
+                    }
+                }
+                ffi::VABufferType_VAEncPictureParameterBufferType => parameters = Some(enc::hevc_picture(bytes)?),
+                ffi::VABufferType_VAEncSliceParameterBufferType => {
+                    if slice.is_some() {
+                        return Err(Unsupported("HEVC encoding with more than one slice"));
+                    }
+                    slice = Some(enc::hevc_slice(bytes)?);
+                }
+                ffi::VABufferType_VAEncPackedHeaderParameterBufferType => packed = Some(enc::packed_header(bytes)?),
+                ffi::VABufferType_VAEncPackedHeaderDataBufferType => {
+                    let p = packed.take().ok_or(Invalid("packed header data without its parameters"))?;
+                    if p.bits == 0 || p.bits > bytes.len() * 8 {
+                        return Err(Invalid("packed header length"));
+                    }
+                    let (data, bits) = if p.escaped { (bytes[..p.bits.div_ceil(8)].to_vec(), p.bits) } else { enc::escape_hevc(bytes, p.bits) };
+                    headers.push(Header { data, bits, slice: p.kind == enc::PACKED_SLICE });
+                }
+                _ => {}
+            }
+        }
+        let p = parameters.ok_or(Invalid("no picture parameters"))?;
+        let s = slice.ok_or(Invalid("no slice parameters"))?;
+        if p.tiles {
+            return Err(Unsupported("HEVC encoding with tiles"));
+        }
+        // Predicted frames are B slices with the one reference in both
+        // lists, as the hardware has them.
+        let intra = match s.slice_type {
+            2 => true,
+            0 => false,
+            _ => return Err(Unsupported("HEVC encoding of P slices")),
+        };
+        let (width, height, raw) = {
+            let t = self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?;
+            (t.width, t.height, t.raw.clone().ok_or(Invalid("source surface without a picture"))?)
+        };
+        let blocks = width.next_multiple_of(8).div_ceil(64) * height.next_multiple_of(8).div_ceil(64);
+        if s.first_block != 0 || s.blocks != blocks {
+            return Err(Unsupported("HEVC encoding with more than one slice"));
+        }
+        let qp = (p.pic_init_qp + s.qp_delta).clamp(1, 51) as u32;
+        if self.hevc_encoder.as_ref().is_none_or(|e| e.size() != (width, height)) {
+            self.hevc_encoder = Some(HevcEncoder::new(self.dev.clone(), width, height)?);
+        }
+        let Some(encoder) = self.hevc_encoder.as_mut() else { return Err(Invalid("no encoder")) };
+        let previous = match intra {
+            true => None,
+            false => Some(self.surfaces.get(&s.reference).and_then(|t| t.hevc_reconstruction.clone()).ok_or(Invalid("reference surface without a picture"))?),
+        };
+        let current = encoder.reconstruction()?;
+        let settings = FrameSettings {
+            intra,
+            qp,
+            poc: p.poc,
+            reference_poc: s.reference_poc,
+            temporal_mvp: s.temporal_mvp,
+            reference_intra: previous.as_ref().is_some_and(|r| r.1),
+            headers: &headers,
+        };
+        let stream = encoder.encode_stateless(&raw, &settings, &current, previous.as_ref().map(|r| &r.0))?;
+        if let Some(t) = self.surfaces.get_mut(&p.reconstructed) {
+            t.hevc_reconstruction = Some(Rc::new((current, intra)));
+        }
+        self.fill_coded_buffer(p.coded_buffer, &stream)
     }
 
     /// Takes the picture in `image` as the picture of `surface` (NV12 of

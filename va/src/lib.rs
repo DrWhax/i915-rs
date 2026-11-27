@@ -139,9 +139,17 @@ unsafe extern "C" fn query_config_entrypoints(
 /// The value of a configuration attribute for encoding, or "not supported":
 /// 8-bit 4:2:0, a constant quantiser, headers packed by the application,
 /// one reference frame, one slice.
-fn encode_attribute(kind: VAConfigAttribType) -> u32 {
+fn encode_attribute(profile: VAProfile, kind: VAConfigAttribType) -> u32 {
     const PACKED_HEADERS: u32 = 0x1f;
+    let hevc = profile == VAProfile_VAProfileHEVCMain;
     match kind {
+        // HEVC frames predict from the frame before through both of a B
+        // slice's lists (which then hold the same picture), and are coded
+        // with the tools and block sizes iHD announces for this hardware.
+        VAConfigAttribType_VAConfigAttribEncMaxRefFrames if hevc => 1 | 1 << 16,
+        VAConfigAttribType_VAConfigAttribPredictionDirection if hevc => VA_PREDICTION_DIRECTION_PREVIOUS | VA_PREDICTION_DIRECTION_BI_NOT_EMPTY,
+        VAConfigAttribType_VAConfigAttribEncHEVCFeatures if hevc => 0x0190_0464,
+        VAConfigAttribType_VAConfigAttribEncHEVCBlockSizes if hevc => 0x88cf,
         VAConfigAttribType_VAConfigAttribRTFormat => VA_RT_FORMAT_YUV420,
         VAConfigAttribType_VAConfigAttribRateControl => VA_RC_CQP,
         VAConfigAttribType_VAConfigAttribEncPackedHeaders => PACKED_HEADERS,
@@ -184,7 +192,7 @@ unsafe extern "C" fn get_config_attributes(
             for i in 0..count.clamp(0, 1 << 10) as usize {
                 let entry = list.add(i);
                 (*entry).value = if entrypoint == ENCODE && encodes(profile) {
-                    encode_attribute((*entry).type_)
+                    encode_attribute(profile, (*entry).type_)
                 } else {
                     attribute(profile, (*entry).type_)
                 };

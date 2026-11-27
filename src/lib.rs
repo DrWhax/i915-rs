@@ -21,6 +21,8 @@ pub mod h264enc;
 pub mod hcp;
 pub mod hevc;
 pub mod hevcdec;
+pub mod hevcenc;
+mod hevcenc_tables;
 pub mod hevcstream;
 pub mod mfx;
 pub mod native;
