@@ -106,6 +106,37 @@ pub fn decode_h264(
     references: &[H264Reference],
     slices: &[H264Slice],
 ) -> Result<()> {
+    decode_h264_inner(dev, ctx, sps, pps, target, poc, references, slices, false)
+}
+
+/// Like [`decode_h264`], but returns as soon as the batch is queued on the
+/// video engine without waiting for it to finish.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_h264_async(
+    dev: &Device,
+    ctx: &Context,
+    sps: &Sps,
+    pps: &Pps,
+    target: &Surface,
+    poc: [i32; 2],
+    references: &[H264Reference],
+    slices: &[H264Slice],
+) -> Result<()> {
+    decode_h264_inner(dev, ctx, sps, pps, target, poc, references, slices, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_h264_inner(
+    dev: &Device,
+    ctx: &Context,
+    sps: &Sps,
+    pps: &Pps,
+    target: &Surface,
+    poc: [i32; 2],
+    references: &[H264Reference],
+    slices: &[H264Slice],
+    pipelined: bool,
+) -> Result<()> {
     let layout = Nv12Layout::new(sps.width_mbs * 16, sps.height_mbs() * 16);
     if target.layout != layout || references.iter().any(|r| r.surface.layout != layout) {
         return Err(Error::Invalid("a surface does not have the size of the picture"));
@@ -177,5 +208,9 @@ pub fn decode_h264(
     avc::build_picture(&mut batch, sps, pps, poc, &refs, &built, &bufs, &layout)?;
     mfx::flush(&mut batch, 0);
     mfx::flush(&mut batch, mfx::FLUSH_VIDEO_PIPELINE_CACHE_INVALIDATE);
-    batch.run(dev, ctx, TIMEOUT_NS)
+    if pipelined {
+        batch.submit(dev, ctx)
+    } else {
+        batch.run(dev, ctx, TIMEOUT_NS)
+    }
 }

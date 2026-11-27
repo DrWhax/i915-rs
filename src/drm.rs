@@ -390,7 +390,7 @@ impl Device {
             // The native driver has a single context, made at start-up.
             Backend::Native(_) => None,
         };
-        Ok(Context { dev: self.clone(), id, hung: Cell::new(0) })
+        Ok(Context(Rc::new(ContextInner { dev: self.clone(), id, hung: Cell::new(0) })))
     }
 }
 
@@ -664,13 +664,16 @@ pub enum Access<'a> {
     Write(&'a Bo),
 }
 
-pub struct Context {
+struct ContextInner {
     dev: Device,
     /// The kernel's context id (i915 backend).
     id: Option<u32>,
     /// Batches of this context that the kernel is known to have stopped.
     hung: Cell<u32>,
 }
+
+#[derive(Clone)]
+pub struct Context(Rc<ContextInner>);
 
 /// The engines of the GPU's media block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -708,9 +711,9 @@ impl Context {
     /// Fails if a batch of this context had to be stopped since the last
     /// call (our own kernel driver tells; i915 does its own recovery).
     pub fn check(&self) -> io::Result<()> {
-        if let (Backend::I915 { file, own: true, .. }, Some(id)) = (&self.dev.0.backend, self.id) {
+        if let (Backend::I915 { file, own: true, .. }, Some(id)) = (&self.0.dev.0.backend, self.0.id) {
             let hung = sys::hung_batches(file.as_fd(), id)?;
-            if hung != self.hung.replace(hung) {
+            if hung != self.0.hung.replace(hung) {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "the GPU did not finish the batch"));
             }
         }
@@ -721,7 +724,7 @@ impl Context {
         if batch_len == 0 || !batch_len.is_multiple_of(8) || batch_len as u64 > batch.size {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad batch length"));
         }
-        match (&self.dev.0.backend, self.id) {
+        match (&self.0.dev.0.backend, self.0.id) {
             (Backend::I915 { file, own, .. }, Some(id)) => {
                 let handle = |bo: &Bo| match bo.storage.as_ref().expect("live buffer") {
                     Storage::I915 { handle, .. } => *handle,
@@ -745,10 +748,10 @@ impl Context {
                 };
                 sys::execbuffer2(file.as_fd(), id, ring, &objects, batch_len)?;
                 // From here until the batch is done its buffers are the GPU's.
-                let mut submitted = self.dev.0.submitted.get();
+                let mut submitted = self.0.dev.0.submitted.get();
                 submitted[lane] += 1;
-                self.dev.0.submitted.set(submitted);
-                self.dev.0.flying.borrow_mut().push((lane, submitted[lane], handle(batch)));
+                self.0.dev.0.submitted.set(submitted);
+                self.0.dev.0.flying.borrow_mut().push((lane, submitted[lane], handle(batch)));
                 let users = buffers.iter().map(|a| match a {
                     Access::Read(bo) => (*bo, false),
                     Access::Write(bo) => (*bo, true),
@@ -783,7 +786,7 @@ impl Context {
     }
 }
 
-impl Drop for Context {
+impl Drop for ContextInner {
     fn drop(&mut self) {
         if let (Backend::I915 { file, .. }, Some(id)) = (&self.dev.0.backend, self.id) {
             let _ = sys::context_destroy(file.as_fd(), id);

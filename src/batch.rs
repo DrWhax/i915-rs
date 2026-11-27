@@ -85,7 +85,10 @@ impl<'a> Batch<'a> {
         if self.words.len() % 2 == 1 {
             self.words.push(MI_NOOP);
         }
-        let bytes: Vec<u8> = self.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut bytes = Vec::with_capacity(self.words.len() * 4);
+        for &w in &self.words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
         let bo = dev.create_bo(bytes.len() as u64)?;
         bo.map()?.write(0, &bytes)?;
         let access = self.buffers.iter().map(|&(b, w)| if w { Access::Write(b) } else { Access::Read(b) }).collect();

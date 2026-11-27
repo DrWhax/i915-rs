@@ -107,6 +107,13 @@ impl H264Encoder {
     /// An encoder for frames of `width` x `height` at quantiser `qp` (1 to
     /// 51; lower is better and larger), with an IDR frame every `keyint` frames.
     pub fn new(dev: Device, width: u32, height: u32, qp: u32, keyint: u32, frame_rate: (u32, u32)) -> Result<Self> {
+        let ctx = dev.create_context()?;
+        Self::with_context(dev, ctx, width, height, qp, keyint, frame_rate)
+    }
+
+    /// Like [`H264Encoder::new`], submitting onto a caller-owned `ctx` (to
+    /// share the engine ring with a decoder without context switches).
+    pub fn with_context(dev: Device, ctx: Context, width: u32, height: u32, qp: u32, keyint: u32, frame_rate: (u32, u32)) -> Result<Self> {
         if !(MIN_SIZE..=MAX_WIDTH).contains(&width) || !(MIN_SIZE..=MAX_HEIGHT).contains(&height) || width % 2 != 0 || height % 2 != 0 {
             return Err(Error::Unsupported("H.264 encoding of this frame size"));
         }
@@ -117,7 +124,6 @@ impl H264Encoder {
         let layout = Nv12Layout::new(mbs.0 * 16, mbs.1 * 16);
         // A quarter each way, in whole macroblocks, with rows to a multiple of 64.
         let quarter = Nv12Layout::new((mbs.0 * 4).next_multiple_of(16), (mbs.1 * 4).next_multiple_of(64));
-        let ctx = dev.create_context()?;
         let small = || dev.create_bo(16384);
         Ok(Self {
             stream: Stream { width, height, level_idc: level_for(mbs.0 * mbs.1).0, frame_rate },
@@ -271,7 +277,7 @@ impl H264Encoder {
         if settings.headers.iter().any(|h| h.bits == 0 || h.bits > h.data.len() * 8 || h.data.len() > 1 << 16) {
             return Err(Error::Invalid("header length"));
         }
-        if source_layout.width < self.stream.width || source_layout.height < self.stream.height || source.size() < source_layout.size() {
+        if source_layout.pitch < self.layout.width || source_layout.aligned_height < self.layout.height || source.size() < source_layout.size() {
             return Err(Error::Invalid("source surface too small"));
         }
         // (Twice the picture's size, as iHD allows for.)

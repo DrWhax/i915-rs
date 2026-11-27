@@ -123,7 +123,11 @@ fn invalid<T>(what: &'static str) -> Result<T> {
 impl HevcDecoder {
     pub fn new(dev: Device) -> Result<Self> {
         let ctx = dev.create_context()?;
-        Ok(Self { dev, ctx, scratch: None, detile: Detile::default(), spare: Vec::new(), pipelined: false })
+        Ok(Self::with_context(dev, ctx))
+    }
+
+    pub fn with_context(dev: Device, ctx: Context) -> Self {
+        Self { dev, ctx, scratch: None, detile: Detile::default(), spare: Vec::new(), pipelined: false }
     }
 
     /// Has [`HevcDecoder::decode_stateless`] return once a picture is handed

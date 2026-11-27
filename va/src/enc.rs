@@ -13,6 +13,10 @@ fn u32_at(buffer: &[u8], at: usize) -> Result<u32, Error> {
     bytes(buffer, at).map(u32::from_ne_bytes)
 }
 
+fn u16_at(buffer: &[u8], at: usize) -> Result<u16, Error> {
+    bytes(buffer, at).map(u16::from_ne_bytes)
+}
+
 fn u8_at(buffer: &[u8], at: usize) -> Result<u8, Error> {
     bytes::<1>(buffer, at).map(|b| b[0])
 }
@@ -126,11 +130,14 @@ pub fn hevc_slice(buffer: &[u8]) -> Result<HevcSlice, Error> {
     })
 }
 
-/// The block sizes a sequence is coded with, as base-two logarithms less
-/// their minimum: coding blocks from 8x8 to 64x64, transforms from 4x4 to
-/// 32x32 is what the encoder is set up for.
-pub fn hevc_block_sizes_fit(sequence: &[u8]) -> Result<bool, Error> {
-    Ok(bytes::<4>(sequence, 28)? == [0, 3, 0, 3])
+/// Picture dimensions (in luma samples) and whether the block sizes in a
+/// `VAEncSequenceParameterBufferHEVC` fit the encoder (8x8..64x64 coding
+/// blocks, 4x4..32x32 transforms).
+pub fn hevc_sequence(sequence: &[u8]) -> Result<(u32, u32, bool), Error> {
+    let width = u16_at(sequence, 20)? as u32;
+    let height = u16_at(sequence, 22)? as u32;
+    let fits = bytes::<4>(sequence, 28)? == [0, 3, 0, 3];
+    Ok((width, height, fits))
 }
 
 /// Puts emulation prevention bytes into a NAL unit that has none: behind

@@ -416,15 +416,15 @@ unsafe extern "C" fn destroy_surfaces(ctx: VADriverContextP, list: *mut VASurfac
 unsafe extern "C" fn create_context(
     ctx: VADriverContextP,
     config: VAConfigID,
-    _width: c_int,
-    _height: c_int,
+    width: c_int,
+    height: c_int,
     _flag: c_int,
     _targets: *mut VASurfaceID,
     _target_count: c_int,
     context: *mut VAContextID,
 ) -> VAStatus {
     // SAFETY: `context` is an out pointer.
-    unsafe { with(ctx, |driver| put(context, driver.create_context(config)?)) }
+    unsafe { with(ctx, |driver| put(context, driver.create_context(config, width.max(0) as u32, height.max(0) as u32)?)) }
 }
 
 unsafe extern "C" fn destroy_context(ctx: VADriverContextP, context: VAContextID) -> VAStatus {

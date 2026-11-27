@@ -95,6 +95,12 @@ pub struct HevcEncoder {
 
 impl HevcEncoder {
     pub fn new(dev: Device, width: u32, height: u32) -> Result<Self> {
+        let ctx = dev.create_context()?;
+        Self::with_context(dev, ctx, width, height)
+    }
+
+    /// Like [`HevcEncoder::new`], submitting onto a caller-owned `ctx`.
+    pub fn with_context(dev: Device, ctx: Context, width: u32, height: u32) -> Result<Self> {
         if !(MIN_SIZE..=MAX_SIZE).contains(&width) || !(MIN_SIZE..=MAX_SIZE).contains(&height) || width % 2 != 0 || height % 2 != 0 {
             return Err(Error::Unsupported("HEVC encoding of this frame size"));
         }
@@ -105,7 +111,6 @@ impl HevcEncoder {
         // (An eighth of the width; described with the rows of the quarter size.)
         let eighth = Nv12Layout::new((w / 8).next_multiple_of(8), quarter.height);
         let ctbs = (w.div_ceil(64) * h.div_ceil(64)) as u64;
-        let ctx = dev.create_context()?;
         let rows = || dev.create_bo(w.next_multiple_of(64) as u64 * 128 + 16384);
         let columns = || dev.create_bo(h.next_multiple_of(64) as u64 * 160 + 16384);
         Ok(Self {
@@ -212,7 +217,7 @@ impl HevcEncoder {
         if settings.headers.iter().any(|h| h.bits == 0 || h.bits > h.data.len() * 8 || h.data.len() > 1 << 16) {
             return Err(Error::Invalid("header length"));
         }
-        if source_layout.width < self.size.0 || source_layout.height < self.size.1 || source.size() < source_layout.size() {
+        if source_layout.pitch < self.layout.width || source_layout.aligned_height < self.layout.height || source.size() < source_layout.size() {
             return Err(Error::Invalid("source surface too small"));
         }
         let output = self.dev.create_bo(2 * self.layout.size() + RECORDS_START)?;

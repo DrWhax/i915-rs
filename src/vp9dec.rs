@@ -149,6 +149,11 @@ pub struct Vp9Decoder {
 impl Vp9Decoder {
     pub fn new(dev: Device) -> Result<Self> {
         let ctx = dev.create_context()?;
+        Self::with_context(dev, ctx)
+    }
+
+    /// Like [`Vp9Decoder::new`], submitting onto a caller-owned `ctx`.
+    pub fn with_context(dev: Device, ctx: Context) -> Result<Self> {
         let mut contexts = Vec::new();
         for _ in 0..CONTEXTS {
             contexts.push(ProbContext {

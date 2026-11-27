@@ -220,6 +220,11 @@ fn superres_steps(h: &FrameHeader, sb_log2_mi: u32, chroma: bool) -> (u32, Vec<u
 impl Av1Decoder {
     pub fn new(dev: Device) -> Result<Self> {
         let ctx = dev.create_context()?;
+        Self::with_context(dev, ctx)
+    }
+
+    /// Like [`Av1Decoder::new`], submitting onto a caller-owned `ctx`.
+    pub fn with_context(dev: Device, ctx: Context) -> Result<Self> {
         let mut default_cdfs = Vec::new();
         for table in DEFAULT_CDFS {
             let bo = dev.create_bo(CDF_SIZE)?;
