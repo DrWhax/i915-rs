@@ -17,7 +17,8 @@ use i915_vdec::h264::{Pps, ScalingLists, Sps, Structure};
 use i915_vdec::sfc::{self, Output, Scratch};
 use i915_vdec::stateless::{self, H264ListEntry, H264Reference, H264Slice, Surface};
 use i915_vdec::surface::Detile;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// The one entry point each profile has: decoding, or processing.
 pub fn entrypoint_of(profile: ffi::VAProfile) -> ffi::VAEntrypoint {
@@ -26,6 +27,14 @@ pub fn entrypoint_of(profile: ffi::VAProfile) -> ffi::VAEntrypoint {
     } else {
         ffi::VAEntrypoint_VAEntrypointVLD
     }
+}
+
+/// The entry point for encoding (on the fixed-function encoder), for the
+/// profiles that have one.
+pub const ENCODE: ffi::VAEntrypoint = ffi::VAEntrypoint_VAEntrypointEncSliceLP;
+
+pub fn encodes(profile: ffi::VAProfile) -> bool {
+    profile == ffi::VAProfile_VAProfileH264High
 }
 
 /// A VA status code other than success.
@@ -85,6 +94,10 @@ struct Target {
     vp9: Option<i915_vdec::vp9dec::Decoded>,
     /// The HEVC picture this surface shows.
     hevc: Option<i915_vdec::hevcdec::Decoded>,
+    /// A picture the application put into the surface (NV12), to be encoded.
+    raw: Option<Vec<u8>>,
+    /// The reconstruction of the frame encoded into this surface.
+    reconstruction: Option<Rc<i915_vdec::h264enc::Reconstruction>>,
     /// A linear copy of the picture for other devices to import, kept up to
     /// date after every decode once the surface has been exported. (The
     /// hardware decodes into a tiled layout only this GPU's own drivers read.)
@@ -131,6 +144,9 @@ pub struct Exported {
 
 pub struct Image {
     pub buffer: u32,
+    /// The surface the image was derived from, if it was: what the
+    /// application writes into it is that surface's picture.
+    pub derived: Option<u32>,
     /// NV12, or P010 for 10-bit pictures.
     pub fourcc: u32,
     pub width: u32,
@@ -160,6 +176,9 @@ struct Picture {
     parameters: Option<Vec<u8>>,
     matrices: Option<Vec<u8>>,
     slices: Vec<SliceBatch>,
+    /// For encoding: the buffers of the picture in the order given, by kind.
+    encode: bool,
+    given: Vec<(ffi::VABufferType, Vec<u8>)>,
 }
 
 pub struct Driver {
@@ -175,6 +194,10 @@ pub struct Driver {
     scratch: Option<Scratch>,
     next_id: u32,
     configs: HashMap<u32, ffi::VAProfile>,
+    /// The configurations that are for encoding.
+    encode_configs: HashSet<u32>,
+    /// Made when the first picture to encode arrives, for its size.
+    encoder: Option<i915_vdec::h264enc::H264Encoder>,
     contexts: HashMap<u32, Picture>,
     surfaces: HashMap<u32, Target>,
     buffers: HashMap<u32, Buffer>,
@@ -204,6 +227,8 @@ impl Driver {
             scratch: None,
             next_id: 1,
             configs: HashMap::new(),
+            encode_configs: HashSet::new(),
+            encoder: None,
             contexts: HashMap::new(),
             surfaces: HashMap::new(),
             buffers: HashMap::new(),
@@ -231,7 +256,8 @@ impl Driver {
         if !PROFILES.contains(&profile) {
             return Err(ffi::VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
         }
-        if entrypoint != entrypoint_of(profile) {
+        let encode = entrypoint == ENCODE && encodes(profile);
+        if entrypoint != entrypoint_of(profile) && !encode {
             return Err(ffi::VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT);
         }
         if self.full() {
@@ -239,6 +265,9 @@ impl Driver {
         }
         let id = self.id();
         self.configs.insert(id, profile);
+        if encode {
+            self.encode_configs.insert(id);
+        }
         Ok(id)
     }
 
@@ -247,6 +276,7 @@ impl Driver {
     }
 
     pub fn destroy_config(&mut self, id: u32) -> Outcome<()> {
+        self.encode_configs.remove(&id);
         self.configs.remove(&id).map(|_| ()).ok_or(ffi::VA_STATUS_ERROR_INVALID_CONFIG)
     }
 
@@ -260,7 +290,7 @@ impl Driver {
         let taken: Vec<u16> = self.surfaces.values().map(|t| t.picture_id).collect();
         let picture_id = (0..0xffffu16).find(|n| !taken.contains(n)).ok_or(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED)?;
         let id = self.id();
-        self.surfaces.insert(id, Target { h264: None, av1: None, vp9: None, hevc: None, export: None, stale: false, rgb, converted: None, picture_id, width, height });
+        self.surfaces.insert(id, Target { h264: None, av1: None, vp9: None, hevc: None, raw: None, reconstruction: None, export: None, stale: false, rgb, converted: None, picture_id, width, height });
         Ok(id)
     }
 
@@ -278,7 +308,8 @@ impl Driver {
             return Err(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED);
         }
         let id = self.id();
-        self.contexts.insert(id, Picture { profile, ..Picture::default() });
+        let encode = self.encode_configs.contains(&config);
+        self.contexts.insert(id, Picture { profile, encode, ..Picture::default() });
         Ok(id)
     }
 
@@ -358,7 +389,7 @@ impl Driver {
             return Err(ffi::VA_STATUS_ERROR_INVALID_SURFACE);
         }
         let picture = self.contexts.get_mut(&context).ok_or(ffi::VA_STATUS_ERROR_INVALID_CONTEXT)?;
-        *picture = Picture { profile: picture.profile, target: Some(target), ..Picture::default() };
+        *picture = Picture { profile: picture.profile, encode: picture.encode, target: Some(target), ..Picture::default() };
         Ok(())
     }
 
@@ -372,6 +403,14 @@ impl Driver {
             let picture = self.contexts.get_mut(&context).ok_or(ffi::VA_STATUS_ERROR_INVALID_CONTEXT)?;
             if picture.target.is_none() {
                 return Err(ffi::VA_STATUS_ERROR_OPERATION_FAILED);
+            }
+            if picture.encode {
+                // Kept in order: a packed header's data follows its parameters.
+                if picture.given.len() >= MAX_SLICES {
+                    return Err(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED);
+                }
+                picture.given.push((kind, bytes));
+                continue;
             }
             match kind {
                 ffi::VABufferType_VAPictureParameterBufferType => picture.parameters = Some(bytes),
@@ -398,9 +437,11 @@ impl Driver {
     /// Decodes the picture collected since `begin_picture`.
     pub fn end_picture(&mut self, context: u32) -> Outcome<()> {
         let slot = self.contexts.get_mut(&context).ok_or(ffi::VA_STATUS_ERROR_INVALID_CONTEXT)?;
-        let picture = std::mem::replace(slot, Picture { profile: slot.profile, ..Picture::default() });
+        let picture = std::mem::replace(slot, Picture { profile: slot.profile, encode: slot.encode, ..Picture::default() });
         let target = picture.target.ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
-        let decoded = if picture.profile == PROCESSING {
+        let decoded = if picture.encode {
+            self.encode_h264(target, &picture)
+        } else if picture.profile == PROCESSING {
             self.process(target, &picture)
         } else if picture.profile == ffi::VAProfile_VAProfileAV1Profile0 {
             self.decode_av1(target, &picture)
@@ -541,6 +582,112 @@ impl Driver {
             }
         }
         Ok(())
+    }
+
+    /// Encodes the picture the application put into surface `source`,
+    /// with the headers it packed, into the coded buffer it names.
+    fn encode_h264(&mut self, source: u32, picture: &Picture) -> i915_vdec::Result<()> {
+        use crate::enc;
+        use i915_vdec::h264enc::{FrameSettings, H264Encoder, Header};
+        use i915_vdec::Error::{Invalid, Unsupported};
+        let mut parameters = None;
+        let mut slice = None;
+        let mut headers: Vec<Header> = Vec::new();
+        let mut packed: Option<enc::PackedHeader> = None;
+        for (kind, bytes) in &picture.given {
+            match *kind {
+                ffi::VABufferType_VAEncPictureParameterBufferType => parameters = Some(enc::picture(bytes)?),
+                ffi::VABufferType_VAEncSliceParameterBufferType => {
+                    if slice.is_some() || bytes.len() > enc::SLICE_SIZE {
+                        return Err(Unsupported("H.264 encoding with more than one slice"));
+                    }
+                    slice = Some(enc::slice(bytes)?);
+                }
+                ffi::VABufferType_VAEncPackedHeaderParameterBufferType => packed = Some(enc::packed_header(bytes)?),
+                ffi::VABufferType_VAEncPackedHeaderDataBufferType => {
+                    let p = packed.take().ok_or(Invalid("packed header data without its parameters"))?;
+                    if p.bits == 0 || p.bits > bytes.len() * 8 {
+                        return Err(Invalid("packed header length"));
+                    }
+                    let (data, bits) = if p.escaped { (bytes[..p.bits.div_ceil(8)].to_vec(), p.bits) } else { enc::escape(bytes, p.bits) };
+                    headers.push(Header { data, bits, slice: p.kind == enc::PACKED_SLICE });
+                }
+                // Sequence parameters, rate control and the like: what
+                // matters of them is in the headers the application packed.
+                _ => {}
+            }
+        }
+        let p = parameters.ok_or(Invalid("no picture parameters"))?;
+        let s = slice.ok_or(Invalid("no slice parameters"))?;
+        // The one configuration the encoder is set up for.
+        if !p.entropy_coding || !p.transform_8x8 || p.deblocking_control {
+            return Err(Unsupported("H.264 encoding other than High profile with CABAC and 8x8 transforms"));
+        }
+        let intra = match s.slice_type {
+            2 => true,
+            0 => false,
+            _ => return Err(Unsupported("H.264 encoding of B slices")),
+        };
+        let (width, height, raw) = {
+            let t = self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?;
+            (t.width, t.height, t.raw.clone().ok_or(Invalid("source surface without a picture"))?)
+        };
+        if s.first_macroblock != 0 || s.macroblocks != width.div_ceil(16) * height.div_ceil(16) {
+            return Err(Unsupported("H.264 encoding with more than one slice"));
+        }
+        let qp = (p.pic_init_qp + s.qp_delta).clamp(1, 51) as u32;
+
+        if self.encoder.as_ref().is_none_or(|e| e.size() != (width, height)) {
+            self.encoder = Some(H264Encoder::new(self.dev.clone(), width, height, qp, 1, (30, 1))?);
+        }
+        let Some(encoder) = self.encoder.as_mut() else { return Err(Invalid("no encoder")) };
+        let previous = match intra {
+            true => None,
+            false => Some(self.surfaces.get(&s.reference).and_then(|t| t.reconstruction.clone()).ok_or(Invalid("reference surface without a picture"))?),
+        };
+        let current = encoder.reconstruction()?;
+        let settings = FrameSettings { intra, qp, headers: &headers };
+        let stream = encoder.encode_stateless(&raw, &settings, &current, previous.as_deref())?;
+        if let Some(t) = self.surfaces.get_mut(&p.reconstructed) {
+            t.reconstruction = Some(Rc::new(current));
+        }
+
+        // The coded buffer: a segment header that points at the stream behind it.
+        let coded = self.buffers.get(&p.coded_buffer).filter(|b| b.kind == ffi::VABufferType_VAEncCodedBufferType);
+        let coded = coded.ok_or(Invalid("no coded buffer"))?;
+        let room = coded.memory.len().saturating_sub(enc::SEGMENT_DATA);
+        const OVERFLOW: u32 = 0x1000;
+        let (kept, status) = if stream.len() > room { (room, OVERFLOW) } else { (stream.len(), 0) };
+        let mut segment = [0u8; enc::SEGMENT_SIZE];
+        segment[0..4].copy_from_slice(&(kept as u32).to_ne_bytes());
+        segment[8..12].copy_from_slice(&status.to_ne_bytes());
+        let data = coded.memory.as_ptr().wrapping_add(enc::SEGMENT_DATA) as usize;
+        segment[16..16 + std::mem::size_of::<usize>()].copy_from_slice(&data.to_ne_bytes());
+        coded.memory.write_at(0, &segment);
+        coded.memory.write_at(enc::SEGMENT_DATA, &stream[..kept]);
+        Ok(())
+    }
+
+    /// Takes the picture in `image` as the picture of `surface` (NV12 of
+    /// the surface's size), for encoding.
+    pub fn put_image(&mut self, surface: u32, image: u32) -> Outcome<()> {
+        let image = self.images.get(&image).ok_or(ffi::VA_STATUS_ERROR_INVALID_IMAGE)?;
+        let target = self.surfaces.get(&surface).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
+        if image.fourcc != ffi::VA_FOURCC_NV12 || (image.width, image.height) != (target.width, target.height) {
+            return Err(ffi::VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
+        }
+        let bytes = self.buffers.get(&image.buffer).ok_or(ffi::VA_STATUS_ERROR_INVALID_BUFFER)?.memory.snapshot();
+        if let Some(target) = self.surfaces.get_mut(&surface) {
+            target.raw = Some(bytes);
+        }
+        Ok(())
+    }
+
+    /// Notes that `image` was derived from `surface`.
+    pub fn derived(&mut self, image: u32, surface: u32) {
+        if let Some(image) = self.images.get_mut(&image) {
+            image.derived = Some(surface);
+        }
     }
 
     /// Decodes an HEVC picture into the target surface.
@@ -922,7 +1069,7 @@ impl Driver {
         };
         let buffer = self.create_buffer(ffi::VABufferType_VAImageBufferType, size, 1, None)?;
         let id = self.id();
-        self.images.insert(id, Image { buffer, fourcc, width, height });
+        self.images.insert(id, Image { buffer, derived: None, fourcc, width, height });
         Ok((id, buffer, size))
     }
 
@@ -939,6 +1086,18 @@ impl Driver {
 
     pub fn destroy_image(&mut self, id: u32) -> Outcome<()> {
         let image = self.images.remove(&id).ok_or(ffi::VA_STATUS_ERROR_INVALID_IMAGE)?;
+        // An image derived from a surface that holds no decoded picture is
+        // how an application fills the surface: what it wrote becomes the
+        // surface's picture.
+        if let (Some(surface), ffi::VA_FOURCC_NV12) = (image.derived, image.fourcc) {
+            let bytes = self.buffers.get(&image.buffer).map(|b| b.memory.snapshot());
+            if let (Some(target), Some(bytes)) = (self.surfaces.get_mut(&surface), bytes) {
+                let empty = target.h264.is_none() && target.av1.is_none() && target.vp9.is_none() && target.hevc.is_none() && !target.rgb;
+                if empty && (image.width, image.height) == (target.width, target.height) {
+                    target.raw = Some(bytes);
+                }
+            }
+        }
         if let Some(buffer) = self.buffers.remove(&image.buffer) {
             self.bury(buffer);
         }
@@ -983,7 +1142,10 @@ impl Driver {
                 let pixels = picture.read_nv12(w, h).map_err(failed)?.ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
                 (pixels, w as usize, h as usize, 1)
             }
-            (None, None) => (Vec::new(), 0, 0, 1),
+            (None, None) => match &target.raw {
+                Some(raw) => (raw.clone(), target.width as usize, target.height as usize, 1),
+                None => (Vec::new(), 0, 0, 1),
+            },
         })
     }
 

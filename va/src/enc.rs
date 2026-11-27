@@ -1,0 +1,121 @@
+//! VA-API's H.264 encoding parameters, read from the buffers an
+//! application passes. Only the fields the encoder needs are read, at the
+//! places C puts them (`va/va_enc_h264.h`); a buffer too short for a field
+//! is an error.
+
+use i915_vdec::Error::{self, Invalid};
+
+fn bytes<const N: usize>(buffer: &[u8], at: usize) -> Result<[u8; N], Error> {
+    buffer.get(at..at + N).and_then(|b| b.try_into().ok()).ok_or(Invalid("parameter buffer too small"))
+}
+
+fn u32_at(buffer: &[u8], at: usize) -> Result<u32, Error> {
+    bytes(buffer, at).map(u32::from_ne_bytes)
+}
+
+fn u8_at(buffer: &[u8], at: usize) -> Result<u8, Error> {
+    bytes::<1>(buffer, at).map(|b| b[0])
+}
+
+pub const SLICE_SIZE: usize = 3140;
+/// VACodedBufferSegment, and where in a coded buffer the stream is put.
+pub const SEGMENT_SIZE: usize = 48;
+pub const SEGMENT_DATA: usize = 64;
+
+/// VAEncPictureParameterBufferH264.
+pub struct Picture {
+    /// The surface the reconstructed picture goes to.
+    pub reconstructed: u32,
+    pub coded_buffer: u32,
+    pub pic_init_qp: i32,
+    pub entropy_coding: bool,
+    pub transform_8x8: bool,
+    pub deblocking_control: bool,
+}
+
+pub fn picture(buffer: &[u8]) -> Result<Picture, Error> {
+    let fields = u32_at(buffer, 628)?;
+    Ok(Picture {
+        reconstructed: u32_at(buffer, 0)?,
+        coded_buffer: u32_at(buffer, 612)?,
+        pic_init_qp: u8_at(buffer, 622)? as i32,
+        entropy_coding: fields >> 3 & 1 != 0,
+        transform_8x8: fields >> 8 & 1 != 0,
+        deblocking_control: fields >> 9 & 1 != 0,
+    })
+}
+
+/// VAEncSliceParameterBufferH264.
+pub struct Slice {
+    pub first_macroblock: u32,
+    pub macroblocks: u32,
+    /// 0 P, 1 B, 2 I (as in the standard, less 5 for "all slices").
+    pub slice_type: u8,
+    /// The surface of the first entry of reference list 0.
+    pub reference: u32,
+    pub qp_delta: i32,
+}
+
+pub fn slice(buffer: &[u8]) -> Result<Slice, Error> {
+    Ok(Slice {
+        first_macroblock: u32_at(buffer, 0)?,
+        macroblocks: u32_at(buffer, 4)?,
+        slice_type: u8_at(buffer, 12)? % 5,
+        reference: u32_at(buffer, 36)?,
+        qp_delta: u8_at(buffer, 3119)? as i8 as i32,
+    })
+}
+
+/// VAEncPackedHeaderParameterBuffer: the kind of header, how many bits of
+/// the data that follows count, and whether start codes inside it are
+/// escaped already.
+pub struct PackedHeader {
+    pub kind: u32,
+    pub bits: usize,
+    pub escaped: bool,
+}
+
+pub const PACKED_SLICE: u32 = 3;
+
+pub fn packed_header(buffer: &[u8]) -> Result<PackedHeader, Error> {
+    Ok(PackedHeader { kind: u32_at(buffer, 0)?, bits: u32_at(buffer, 4)? as usize, escaped: u8_at(buffer, 8)? != 0 })
+}
+
+/// Puts emulation prevention bytes into a NAL unit that has none: behind
+/// its start code and header byte, wherever two zero bytes are followed by
+/// a byte of three or less.
+pub fn escape(data: &[u8], bits: usize) -> (Vec<u8>, usize) {
+    let start = match data {
+        [0, 0, 0, 1, ..] => 5,
+        [0, 0, 1, ..] => 4,
+        _ => 0,
+    };
+    let used = bits.div_ceil(8).min(data.len());
+    let mut out = data[..start.min(used)].to_vec();
+    let mut zeros = 0;
+    let mut added = 0;
+    for &byte in &data[start.min(used)..used] {
+        if zeros >= 2 && byte <= 3 {
+            out.push(3);
+            zeros = 0;
+            added += 1;
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+        out.push(byte);
+    }
+    (out, bits + 8 * added)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers_are_escaped_behind_the_nal_header() {
+        let (out, bits) = escape(&[0, 0, 0, 1, 0x67, 0, 0, 1, 9], 72);
+        assert_eq!(out, vec![0, 0, 0, 1, 0x67, 0, 0, 3, 1, 9]);
+        assert_eq!(bits, 80);
+        let (out, bits) = escape(&[0, 0, 1, 0x65, 0x88, 0x80], 45);
+        assert_eq!((out, bits), (vec![0, 0, 1, 0x65, 0x88, 0x80], 45));
+    }
+}

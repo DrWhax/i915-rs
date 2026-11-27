@@ -33,9 +33,28 @@ pub const MAX_HEIGHT: u32 = 4096;
 
 /// One picture's buffers: the reconstruction that the next frame predicts
 /// from, and the quarter-size copy the motion search starts from.
-struct Reconstruction {
+pub struct Reconstruction {
     full: Bo,
     quarter: Bo,
+}
+
+/// A piece of stream that goes in front of what the hardware encodes.
+pub struct Header {
+    pub data: Vec<u8>,
+    /// How many bits of `data` count.
+    pub bits: usize,
+    /// A slice header: the slice data follows it directly. (Else a whole
+    /// NAL unit: a parameter set, a message.) Either comes with its start
+    /// code and with emulation prevention bytes where it needs them.
+    pub slice: bool,
+}
+
+/// What one frame is to be: for [`H264Encoder::encode_stateless`].
+pub struct FrameSettings<'a> {
+    /// Without reference to another frame (an I slice).
+    pub intra: bool,
+    pub qp: u32,
+    pub headers: &'a [Header],
 }
 
 pub struct H264Encoder {
@@ -50,8 +69,8 @@ pub struct H264Encoder {
     quarter: Nv12Layout,
     source: Bo,
     /// The frame being written and the one before it; they swap each frame.
-    current: Reconstruction,
-    previous: Reconstruction,
+    current: Option<Reconstruction>,
+    previous: Option<Reconstruction>,
     /// Small buffers the hardware reports into.
     scratch: [Bo; 4],
     output: Bo,
@@ -98,8 +117,8 @@ impl H264Encoder {
             keyint,
             mbs,
             source: dev.create_bo(layout.size())?,
-            current: reconstruction()?,
-            previous: reconstruction()?,
+            current: Some(reconstruction()?),
+            previous: Some(reconstruction()?),
             scratch: [small()?, small()?, small()?, small()?],
             // (Twice the picture's size, as iHD allows for.)
             output: dev.create_bo(2 * layout.size())?,
@@ -112,6 +131,17 @@ impl H264Encoder {
             ctx,
             dev,
         })
+    }
+
+    /// Buffers for one frame's reconstruction, to pass to
+    /// [`H264Encoder::encode_stateless`].
+    pub fn reconstruction(&self) -> Result<Reconstruction> {
+        Ok(Reconstruction { full: self.dev.create_bo(self.layout.size())?, quarter: self.dev.create_bo(self.quarter.size())? })
+    }
+
+    /// The frame size the encoder was made for.
+    pub fn size(&self) -> (u32, u32) {
+        (self.stream.width, self.stream.height)
     }
 
     /// Asks for the next frame to be an IDR frame.
@@ -157,11 +187,58 @@ impl H264Encoder {
     /// rows) and returns its part of the stream: an access unit in Annex B
     /// form, with the parameter sets in front of every IDR frame.
     pub fn encode(&mut self, nv12: &[u8]) -> Result<Vec<u8>> {
-        self.upload(nv12)?;
         let idr = self.since_idr == 0;
-        let qp = self.qp as usize;
+        let mut headers = Vec::new();
+        if idr {
+            let mut sets = headers::sps(&self.stream);
+            sets.extend(headers::pps());
+            headers.push(Header { bits: sets.len() * 8, data: sets, slice: false });
+        }
+        let slice = headers::slice_header(idr.then_some(self.idr_count & 0xffff), self.since_idr, self.qp as i32);
+        headers.push(Header { bits: slice.len() * 8, data: slice, slice: true });
+        let settings = FrameSettings { intra: idr, qp: self.qp, headers: &headers };
+        // (Taken out for the call, which borrows the encoder as a whole.)
+        let current = std::mem::replace(&mut self.current, None).ok_or(Error::Invalid("encoder state"))?;
+        let previous = std::mem::replace(&mut self.previous, None).ok_or(Error::Invalid("encoder state"))?;
+        let stream = self.encode_stateless(nv12, &settings, &current, (!idr).then_some(&previous));
+        // The frame just written is the next one's reference.
+        self.current = Some(previous);
+        self.previous = Some(current);
+        let stream = stream?;
+        self.since_idr += 1;
+        if idr {
+            self.idr_count += 1;
+        }
+        if self.since_idr >= self.keyint {
+            self.since_idr = 0;
+        }
+        Ok(stream)
+    }
+
+    /// Encodes one frame as `settings` say, with the headers given put in
+    /// front: into `current`, predicting from `previous` (which an intra
+    /// frame does not need). Returns the stream written.
+    pub fn encode_stateless(&mut self, nv12: &[u8], settings: &FrameSettings, current: &Reconstruction, previous: Option<&Reconstruction>) -> Result<Vec<u8>> {
+        if !(1..=51).contains(&settings.qp) {
+            return Err(Error::Invalid("H.264 quantiser"));
+        }
+        let idr = settings.intra;
+        let previous = match (idr, previous) {
+            (true, _) => None,
+            (false, Some(previous)) => Some(previous),
+            (false, None) => return Err(Error::Invalid("predicted frame without a reference")),
+        };
+        if settings.headers.iter().filter(|h| h.slice).count() != 1 || !settings.headers.last().is_some_and(|h| h.slice) {
+            return Err(Error::Invalid("a frame is one slice, with its header last"));
+        }
+        if settings.headers.iter().any(|h| h.bits == 0 || h.bits > h.data.len() * 8 || h.data.len() > 1 << 16) {
+            return Err(Error::Invalid("header length"));
+        }
+        self.upload(nv12)?;
+        let qp = settings.qp as usize;
         let (mbs_wide, mbs_high) = self.mbs;
         let (l, q) = (self.layout, self.quarter);
+        let (current, previous) = (current, previous);
         let dims = |width: u32, height: u32| (height - 1) << 18 | (width - 1) << 4;
         let pitch_bits = |pitch: u32| (pitch - 1) << 3 | 3;
 
@@ -186,18 +263,18 @@ impl H264Encoder {
             }
             Ok(())
         }
-        put(b, &mut w, 1, &self.current.full, true, Some(ATTR_SURFACE))?;
-        put(b, &mut w, 4, &self.current.full, true, Some(ATTR_SURFACE))?;
+        put(b, &mut w, 1, &current.full, true, Some(ATTR_SURFACE))?;
+        put(b, &mut w, 4, &current.full, true, Some(ATTR_SURFACE))?;
         put(b, &mut w, 7, &self.source, false, Some(ATTR_SURFACE))?;
         put(b, &mut w, 10, &self.scratch[0], true, Some(ATTR_SURFACE))?;
         (w[13], w[15]) = (0x8000, ROWSTORE_CACHE);
         (w[16], w[18]) = (0xc000, ROWSTORE_CACHE);
-        if !idr {
-            put(b, &mut w, 19, &self.previous.full, false, None)?;
+        if let Some(previous) = previous {
+            put(b, &mut w, 19, &previous.full, false, None)?;
         }
         w[51] = ATTR_REFERENCE;
         put(b, &mut w, 52, &self.scratch[1], true, Some(ATTR_SURFACE))?;
-        put(b, &mut w, 62, &self.current.quarter, true, Some(0x4))?;
+        put(b, &mut w, 62, &current.quarter, true, Some(0x4))?;
         put(b, &mut w, 65, &self.scratch[2], true, Some(0xc))?;
         b.emit(&w);
 
@@ -219,9 +296,9 @@ impl H264Encoder {
         // VDENC_PIPE_BUF_ADDR_STATE.
         let mut w = [0u32; 71];
         w[0] = header(0x7084_0000, 71);
-        if !idr {
-            put(b, &mut w, 1, &self.previous.quarter, false, Some(ATTR_REFERENCE))?;
-            put(b, &mut w, 22, &self.previous.full, false, Some(ATTR_REFERENCE))?;
+        if let Some(previous) = previous {
+            put(b, &mut w, 1, &previous.quarter, false, Some(ATTR_REFERENCE))?;
+            put(b, &mut w, 22, &previous.full, false, Some(ATTR_REFERENCE))?;
         }
         put(b, &mut w, 10, &self.source, false, Some(ATTR_SURFACE))?;
         (w[16], w[18]) = (0x14000, ROWSTORE_CACHE);
@@ -291,30 +368,29 @@ impl H264Encoder {
         }
         // MFX_AVC_SLICE_STATE: one slice for the whole picture.
         let (slice_type, references) = if idr { (2, 0) } else { (0, 1 << 16) };
-        b.emit(&[header(0x7103_0000, 11), slice_type, references, (self.qp) << 16, 0, mbs_high << 16, 0xb3000, 0, 0, slice_rounding, 0]);
+        b.emit(&[header(0x7103_0000, 11), slice_type, references, settings.qp << 16, 0, mbs_high << 16, 0xb3000, 0, 0, slice_rounding, 0]);
 
-        // The headers, which the hardware puts in front of what it encodes:
-        // parameter sets as they are, the slice header with start codes
-        // inside it escaped as the standard wants.
-        let mut front = Vec::new();
-        if idr {
-            front.extend(headers::sps(&self.stream));
-            front.extend(headers::pps());
-        }
+        // The headers, which the hardware puts in front of what it encodes.
+        // They are escaped already: in a slice header the hardware is to
+        // start looking for start codes to escape only behind it. (The
+        // leading zero byte of a slice header's start code goes in by
+        // itself, as iHD has it.)
         const KEEP_AS_IS: u32 = 1 << 15;
         const LAST_HEADER: u32 = 1 << 2;
         const ESCAPE: u32 = 1 << 3;
         const SLICE_HEADER: u32 = 1 << 14;
-        if !front.is_empty() {
-            insert(b, &front, front.len() * 8, KEEP_AS_IS);
+        for h in settings.headers {
+            if !h.slice {
+                insert(b, &h.data, h.bits, KEEP_AS_IS);
+                continue;
+            }
+            let (data, bits) = match h.data.strip_prefix(&[0, 0, 0, 1]) {
+                Some(_) => (&h.data[1..], h.bits - 8),
+                None => (&h.data[..], h.bits),
+            };
+            insert(b, &[0], 8, 0);
+            insert(b, data, bits, LAST_HEADER | ESCAPE | SLICE_HEADER | (bits.div_ceil(8) as u32 + 1).min(15) << 4);
         }
-        let frame_num = self.since_idr;
-        let slice = headers::slice_header(idr.then_some(self.idr_count & 0xffff), frame_num, self.qp as i32);
-        // (The start code's leading zero byte goes in by itself, as iHD has
-        // it. The header is escaped already: the hardware is to start
-        // looking for start codes to escape only behind it.)
-        insert(b, &[0], 8, 0);
-        insert(b, &slice, slice.len() * 8, LAST_HEADER | ESCAPE | SLICE_HEADER | (slice.len() as u32 + 1).min(15) << 4);
 
         // VDENC_WEIGHTSOFFSETS_STATE, VDENC_WALKER_STATE, and go.
         b.emit(&[header(0x7088_0000, 3), 0x1_0001, 1]);
@@ -340,14 +416,6 @@ impl H264Encoder {
         let mut stream = vec![0u8; count];
         self.output.map()?.read(0, &mut stream)?;
 
-        std::mem::swap(&mut self.current, &mut self.previous);
-        self.since_idr += 1;
-        if idr {
-            self.idr_count += 1;
-        }
-        if self.since_idr >= self.keyint {
-            self.since_idr = 0;
-        }
         Ok(stream)
     }
 }

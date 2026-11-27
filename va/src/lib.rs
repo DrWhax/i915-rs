@@ -14,12 +14,13 @@
 mod ffi;
 
 mod av1;
+mod enc;
 mod hevc;
 mod vp9;
 mod driver;
 mod mem;
 
-use driver::{entrypoint_of, Driver, Outcome, Pipeline, MAX_SIZE, PROCESSING, PROFILES};
+use driver::{encodes, entrypoint_of, Driver, Outcome, Pipeline, ENCODE, MAX_SIZE, PROCESSING, PROFILES};
 use ffi::*;
 use std::ffi::{c_int, c_uint, c_void};
 use std::sync::Mutex;
@@ -126,8 +127,27 @@ unsafe extern "C" fn query_config_entrypoints(
                 return Err(VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
             }
             put(list, entrypoint_of(profile))?;
+            if encodes(profile) {
+                put(list.add(1), ENCODE)?;
+                return put(count, 2);
+            }
             put(count, 1)
         })
+    }
+}
+
+/// The value of a configuration attribute for encoding, or "not supported":
+/// 8-bit 4:2:0, a constant quantiser, headers packed by the application,
+/// one reference frame, one slice.
+fn encode_attribute(kind: VAConfigAttribType) -> u32 {
+    const PACKED_HEADERS: u32 = 0x1f;
+    match kind {
+        VAConfigAttribType_VAConfigAttribRTFormat => VA_RT_FORMAT_YUV420,
+        VAConfigAttribType_VAConfigAttribRateControl => VA_RC_CQP,
+        VAConfigAttribType_VAConfigAttribEncPackedHeaders => PACKED_HEADERS,
+        VAConfigAttribType_VAConfigAttribEncMaxRefFrames => 1,
+        VAConfigAttribType_VAConfigAttribEncMaxSlices => 1,
+        _ => VA_ATTRIB_NOT_SUPPORTED,
     }
 }
 
@@ -148,7 +168,7 @@ fn attribute(profile: VAProfile, kind: VAConfigAttribType) -> u32 {
 unsafe extern "C" fn get_config_attributes(
     ctx: VADriverContextP,
     profile: VAProfile,
-    _entrypoint: VAEntrypoint,
+    entrypoint: VAEntrypoint,
     list: *mut VAConfigAttrib,
     count: c_int,
 ) -> VAStatus {
@@ -163,7 +183,11 @@ unsafe extern "C" fn get_config_attributes(
             }
             for i in 0..count.clamp(0, 1 << 10) as usize {
                 let entry = list.add(i);
-                (*entry).value = attribute(profile, (*entry).type_);
+                (*entry).value = if entrypoint == ENCODE && encodes(profile) {
+                    encode_attribute((*entry).type_)
+                } else {
+                    attribute(profile, (*entry).type_)
+                };
             }
             Ok(())
         })
@@ -183,6 +207,10 @@ unsafe extern "C" fn create_config(
         let wanted = take(attributes.cast_const(), count.max(0) as usize);
         with(ctx, |driver| {
             for a in &wanted {
+                let encode = entrypoint == ENCODE && encodes(profile);
+                if a.type_ == VAConfigAttribType_VAConfigAttribRateControl && encode && a.value & VA_RC_CQP == 0 {
+                    return Err(VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+                }
                 if a.type_ == VAConfigAttribType_VAConfigAttribRTFormat && a.value & attribute(profile, a.type_) == 0 {
                     return Err(VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
                 }
@@ -587,6 +615,7 @@ unsafe extern "C" fn derive_image(ctx: VADriverContextP, surface: VASurfaceID, i
                 let _ = driver.destroy_image(id);
                 return Err(status);
             }
+            driver.derived(id, surface);
             put(image, describe(fourcc, id, buffer, size, width, height))
         })
     }
@@ -821,10 +850,19 @@ unsafe extern "C" fn set_image_palette(_: VADriverContextP, _: VAImageID, _: *mu
     UNIMPLEMENTED
 }
 unsafe extern "C" fn put_image(
-    _: VADriverContextP, _: VASurfaceID, _: VAImageID, _: c_int, _: c_int, _: c_uint, _: c_uint, _: c_int, _: c_int,
-    _: c_uint, _: c_uint,
+    ctx: VADriverContextP, surface: VASurfaceID, image: VAImageID, source_x: c_int, source_y: c_int, _: c_uint, _: c_uint, x: c_int,
+    y: c_int, _: c_uint, _: c_uint,
 ) -> VAStatus {
-    UNIMPLEMENTED
+    // SAFETY: `ctx` is libva's context.
+    unsafe {
+        with(ctx, |driver| {
+            // The whole image onto the whole surface, or nothing.
+            if (source_x, source_y, x, y) != (0, 0, 0, 0) {
+                return Err(VA_STATUS_ERROR_INVALID_PARAMETER);
+            }
+            driver.put_image(surface, image)
+        })
+    }
 }
 unsafe extern "C" fn query_subpicture_formats(
     _: VADriverContextP, _: *mut VAImageFormat, _: *mut c_uint, count: *mut c_uint,
@@ -918,7 +956,7 @@ unsafe fn init(ctx: VADriverContextP) -> VAStatus {
     c.version_major = VA_MAJOR_VERSION as c_int;
     c.version_minor = VA_MINOR_VERSION as c_int;
     c.max_profiles = PROFILES.len() as c_int;
-    c.max_entrypoints = 1;
+    c.max_entrypoints = 2;
     c.max_attributes = 2;
     c.max_image_formats = IMAGE_FORMATS.len() as c_int;
     c.max_subpic_formats = 1;
