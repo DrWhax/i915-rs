@@ -256,6 +256,10 @@ pub(crate) struct Job {
     pub(crate) after: [u64; 3],
     /// The priority of the job's context: higher goes first.
     pub(crate) priority: i32,
+    /// Process (TGID) that submitted this job, for per-client fairness across FDs.
+    pub(crate) tgid: i32,
+    /// Number of same-TGID jobs already queued/flying when submitted (for fair interleaving).
+    pub(crate) depth: u32,
     /// Set once the fence has been signalled (by the interrupt handler,
     /// ahead of the rest of the job's completion).
     pub(crate) signalled: bool,
@@ -300,25 +304,77 @@ struct Lane {
     used: bool,
 }
 
-/// What the interrupt handler needs to tell those who wait for a job that
-/// it is done, the moment the GPU says so and without taking the engines'
-/// lock (which may be held across sleeps): per engine its status page, and
-/// the fences of the jobs in flight with the markers the engine leaves
-/// there, oldest first. Everything else that completing a job involves
-/// follows in the handler's thread (see `Engine::complete`).
-#[pin_data]
-pub(crate) struct Signals {
-    pages: [Arc<Coherent<[u32]>>; 3],
-    #[pin]
-    waiting: SpinLockIrq<[[Option<(u32, Fence)>; MAX_FLYING]; 3]>,
+/// State shared with the hard-IRQ handler under a `SpinLockIrq`.
+struct SignalState {
+    waiting: [[Option<(u32, Fence)>; MAX_FLYING]; 3],
+    /// Non-completion events (`WATCHDOG | COMMAND_ERROR`) raised in hard-IRQ,
+    /// drained by the threaded handler.
+    raised: [u32; 3],
+    /// True while any lane has queued jobs, untold ring updates, or pending VM reaps.
+    needs_pump: bool,
+    /// True while GPU interrupts are armed (cleared before suspend/shutdown).
+    irq_enabled: bool,
 }
 
-impl Signals {
-    fn new(pages: [Arc<Coherent<[u32]>>; 3]) -> Result<Arc<Self>> {
+/// Clears what the GPU has raised so that it can interrupt again, and
+/// returns the events each engine reported. Safe to call in hard-IRQ context.
+fn ack_irq(bar: &Bar0<'_>) -> Result<[u32; 3]> {
+    let mut raised = [0; 3];
+    bar.try_write32(0, GFX_MSTR_IRQ)?;
+    for group in 0..2 {
+        let pending = bar.try_read32(GT_INTR_DW + 4 * group)?;
+        for bit in (0..32).filter(|bit| pending >> bit & 1 == 1) {
+            // Each source has to be selected, read and written back.
+            bar.try_write32(1 << bit, IIR_REG_SELECTOR + 4 * group)?;
+            let identity = read_poll_timeout_atomic(
+                || bar.try_read32(INTR_IDENTITY_REG + 4 * group),
+                |identity| identity >> 31 == 1,
+                Delta::from_micros(1),
+                100,
+            );
+            if let Ok(identity) = identity {
+                // The low half says what happened, bits 16 to 18 on
+                // which class of engine.
+                let class = (identity >> 16 & 7) as u64;
+                if let Some(lane) = LAYOUTS.iter().position(|layout| layout.class == class) {
+                    raised[lane] |= identity & 0xffff;
+                }
+                bar.try_write32(identity, INTR_IDENTITY_REG + 4 * group)?;
+            }
+        }
+        if pending != 0 {
+            bar.try_write32(pending, GT_INTR_DW + 4 * group)?;
+        }
+    }
+    bar.try_write32(1 << 31, GFX_MSTR_IRQ)?;
+    Ok(raised)
+}
+
+/// What the hard-IRQ handler needs to acknowledge interrupts and signal
+/// completed fences immediately without taking the engines' mutex (which may
+/// be held across sleeps). When more pipelined jobs remain in flight on the
+/// same context and no queued waiters or errors exist, hard-IRQ handles the
+/// interrupt completely without waking the IRQ thread.
+#[pin_data]
+pub(crate) struct Signals<'bound> {
+    bar: Arc<Bar0<'bound>>,
+    pages: [Arc<Coherent<[u32]>>; 3],
+    #[pin]
+    state: SpinLockIrq<SignalState>,
+}
+
+impl<'bound> Signals<'bound> {
+    fn new(bar: Arc<Bar0<'bound>>, pages: [Arc<Coherent<[u32]>>; 3]) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
+                bar,
                 pages,
-                waiting <- new_spinlock_irq!(core::array::from_fn(|_| core::array::from_fn(|_| None))),
+                state <- new_spinlock_irq!(SignalState {
+                    waiting: core::array::from_fn(|_| core::array::from_fn(|_| None)),
+                    raised: [0; 3],
+                    needs_pump: false,
+                    irq_enabled: false,
+                }),
             }),
             GFP_KERNEL,
         )
@@ -329,8 +385,8 @@ impl Signals {
     /// with the rest of the job's completion).
     fn expect(&self, lane: usize, seqno: u32, fence: &Fence) -> bool {
         let fence = fence.clone();
-        let mut waiting = self.waiting.lock();
-        match waiting[lane].iter_mut().find(|place| place.is_none()) {
+        let mut st = self.state.lock();
+        match st.waiting[lane].iter_mut().find(|place| place.is_none()) {
             Some(place) => {
                 *place = Some((seqno, fence));
                 true
@@ -342,28 +398,87 @@ impl Signals {
     /// A job is no longer in flight. True if its fence was still waiting
     /// here, false if the interrupt handler has signalled it.
     fn forget(&self, lane: usize, seqno: u32) -> bool {
-        let mut waiting = self.waiting.lock();
-        let Some(index) = waiting[lane].iter().position(|place| place.as_ref().is_some_and(|(s, _)| *s == seqno)) else {
+        let mut st = self.state.lock();
+        let Some(index) = st.waiting[lane].iter().position(|place| place.as_ref().is_some_and(|(s, _)| *s == seqno)) else {
             return false;
         };
-        waiting[lane][index] = None;
-        waiting[lane][index..].rotate_left(1);
+        st.waiting[lane][index] = None;
+        st.waiting[lane][index..].rotate_left(1);
         true
     }
 
-    /// Signals the jobs the engines are done with. Called with interrupts off.
-    pub(crate) fn fire(&self) {
-        let mut waiting = self.waiting.lock();
-        for lane in 0..self.pages.len() {
-            let page = &*self.pages[lane];
-            let Ok(reached) = (|| -> Result<u32> { Ok(io_read!(page, [try: HWSP_SEQNO])) })() else { continue };
-            while waiting[lane][0].as_ref().is_some_and(|(seqno, _)| (reached.wrapping_sub(*seqno) as i32) >= 0) {
-                if let Some((_, fence)) = waiting[lane][0].take() {
-                    fence.signal(None);
+    /// Updates whether the threaded handler must wake to advance queued work.
+    fn set_needs_pump(&self, needs: bool) {
+        self.state.lock().needs_pump = needs;
+    }
+
+    /// Arms interrupts and acknowledges any stale pending bits atomically.
+    fn arm(&self) -> Result {
+        let mut st = self.state.lock();
+        st.irq_enabled = true;
+        st.raised = [0; 3];
+        ack_irq(&self.bar).map(|_| ())
+    }
+
+    /// Disarms GPU interrupts so hard-IRQ will not re-enable `GFX_MSTR_IRQ`.
+    fn disarm(&self) -> Result {
+        let mut st = self.state.lock();
+        st.irq_enabled = false;
+        self.bar.try_write32(0, GFX_MSTR_IRQ)
+    }
+
+    /// Consumes raised error/watchdog events; if `poll_hw` is true (fallback
+    /// from `wait_idle` / `suspend`), also acknowledges hardware interrupts.
+    fn take_raised(&self, poll_hw: bool) -> [u32; 3] {
+        let mut st = self.state.lock();
+        if poll_hw && st.irq_enabled {
+            if let Ok(hw) = ack_irq(&self.bar) {
+                for lane in 0..3 {
+                    st.raised[lane] |= hw[lane];
                 }
-                waiting[lane].rotate_left(1);
             }
         }
+        let raised = st.raised;
+        st.raised = [0; 3];
+        raised
+    }
+
+    /// Hard-IRQ entry point: acknowledges GPU interrupts and signals finished
+    /// fences immediately. Returns `true` if the IRQ thread must wake up.
+    pub(crate) fn on_irq(&self) -> bool {
+        let mut st = self.state.lock();
+        if !st.irq_enabled {
+            return false;
+        }
+        let raised = ack_irq(&self.bar).unwrap_or([0; 3]);
+        let mut wake = st.needs_pump;
+        let mut any_signalled = false;
+        for lane in 0..self.pages.len() {
+            if raised[lane] & (WATCHDOG | COMMAND_ERROR) != 0 {
+                st.raised[lane] |= raised[lane];
+                wake = true;
+            }
+            let had_waiting = st.waiting[lane][0].is_some();
+            let page = &*self.pages[lane];
+            let Ok(reached) = (|| -> Result<u32> { Ok(io_read!(page, [try: HWSP_SEQNO])) })() else { continue };
+            while st.waiting[lane][0].as_ref().is_some_and(|(seqno, _)| (reached.wrapping_sub(*seqno) as i32) >= 0) {
+                if let Some((_, fence)) = st.waiting[lane][0].take() {
+                    fence.signal(None);
+                    any_signalled = true;
+                }
+                st.waiting[lane].rotate_left(1);
+            }
+            // If the lane just drained its last in-flight job, wake the thread
+            // so it releases buffers and drops forcewake for C6 residency.
+            if had_waiting && st.waiting[lane][0].is_none() {
+                wake = true;
+            }
+        }
+        // Wake on any unexpected/untracked completion so nothing can ever stall.
+        if !any_signalled {
+            wake = true;
+        }
+        wake
     }
 }
 
@@ -372,8 +487,11 @@ impl Signals {
 static NUMBER: Atomic<i64> = Atomic::new(0);
 
 /// Most jobs given to the hardware ahead of time, and the room in the ring
-/// a job may need.
+/// a job may need. Low-priority contexts chain fewer jobs so they yield
+/// promptly when normal or high-priority work arrives.
 const MAX_FLYING: usize = 16;
+const MAX_FLYING_LOW_PRIO: usize = 4;
+const PREALLOC_JOBS: usize = 64;
 const JOB_WORDS: usize = 64;
 /// Words of the ring that jobs may fill before it must drain.
 const RING_WORDS: usize = RING_PAGES * PAGE / 4 - 2 * JOB_WORDS;
@@ -383,7 +501,7 @@ const BATCH_TIMEOUT: Delta = Delta::from_millis(2_000);
 
 pub(crate) struct Engine<'bound> {
     pdev: &'bound pci::Device<Bound>,
-    bar: Bar0<'bound>,
+    bar: Arc<Bar0<'bound>>,
     rings: [Ring; 3],
     /// What every global GTT entry other than ours points at.
     ggtt_scratch: Coherent<[u32]>,
@@ -396,6 +514,9 @@ pub(crate) struct Engine<'bound> {
     /// Address spaces with enough given-up buffers that the engines are
     /// brought to a halt to release them (see `Engine::reap`).
     reap: KVec<Arc<Mutex<Vm>>>,
+    /// Completed jobs waiting to be dropped outside the engine lock (so
+    /// releasing the last reference to a GEM shmem BO never stalls the engine).
+    retired_jobs: KVec<Job>,
     /// Whether the engines are to raise interrupts (set once a handler listens).
     interrupts: bool,
     /// Whether the power wells are being held awake.
@@ -409,7 +530,7 @@ pub(crate) struct Engine<'bound> {
     units: u16,
     /// Loaded GuC and HuC firmware (if installed).
     uc: Option<Uc>,
-    signals: Arc<Signals>,
+    signals: Arc<Signals<'bound>>,
 }
 
 /// Stops whatever the GPU is doing. For the start of a binding, before the
@@ -439,18 +560,21 @@ impl<'bound> Engine<'bound> {
                 seqno: 0,
             })
         };
-        let lane = || Lane {
-            queue: KVec::new(),
-            flying: KVec::new(),
-            tail: 0,
-            parked: None,
-            told: None,
-            untold: false,
-            used: true,
-            started: Instant::now(),
+        let lane = || -> Result<Lane> {
+            Ok(Lane {
+                queue: KVec::with_capacity(PREALLOC_JOBS, GFP_KERNEL)?,
+                flying: KVec::with_capacity(PREALLOC_JOBS, GFP_KERNEL)?,
+                tail: 0,
+                parked: None,
+                told: None,
+                untold: false,
+                used: true,
+                started: Instant::now(),
+            })
         };
+        let bar = Arc::new(bar, GFP_KERNEL)?;
         let rings = [ring(0)?, ring(1)?, ring(2)?];
-        let signals = Signals::new([rings[0].hwsp.clone(), rings[1].hwsp.clone(), rings[2].hwsp.clone()])?;
+        let signals = Signals::new(bar.clone(), [rings[0].hwsp.clone(), rings[1].hwsp.clone(), rings[2].hwsp.clone()])?;
         let uc = match Uc::new(pdev) {
             Ok(uc) => uc,
             Err(e) => {
@@ -458,8 +582,25 @@ impl<'bound> Engine<'bound> {
                 None
             }
         };
-        let mut engine =
-            Self { pdev, bar, rings, signals, ggtt_scratch: words(1)?, hangs: 0, dead: false, defaults: [None, None, None], lanes: [lane(), lane(), lane()], reap: KVec::new(), interrupts: false, woken: false, asleep: false, subslices: 0, units: 0, uc };
+        let mut engine = Self {
+            pdev,
+            bar,
+            rings,
+            signals,
+            ggtt_scratch: words(1)?,
+            hangs: 0,
+            dead: false,
+            defaults: [None, None, None],
+            lanes: [lane()?, lane()?, lane()?],
+            reap: KVec::with_capacity(PREALLOC_JOBS, GFP_KERNEL)?,
+            retired_jobs: KVec::with_capacity(PREALLOC_JOBS, GFP_KERNEL)?,
+            interrupts: false,
+            woken: false,
+            asleep: false,
+            subslices: 0,
+            units: 0,
+            uc,
+        };
         engine.start()?;
         engine.rest();
         // The GPU has just been reset and answers: whatever an earlier
@@ -789,7 +930,33 @@ impl<'bound> Engine<'bound> {
         let jobs = lane.queue.len() + lane.flying.len();
         lane.queue.reserve(jobs + 1 - lane.queue.len(), GFP_KERNEL)?;
         lane.flying.reserve(jobs + 1 - lane.flying.len(), GFP_KERNEL)?;
+        self.retired_jobs.reserve(1, GFP_KERNEL)?;
         Ok(())
+    }
+
+    /// Pending jobs for `tgid` across all engines, and total pending jobs globally.
+    pub(crate) fn pending_counts(&self, tgid: i32) -> (usize, usize) {
+        let mut by_tgid = 0usize;
+        let mut total = 0usize;
+        for lane in &self.lanes {
+            total += lane.queue.len() + lane.flying.len();
+            by_tgid += lane.queue.iter().filter(|j| j.tgid == tgid).count();
+            by_tgid += lane.flying.iter().filter(|f| f.job.tgid == tgid).count();
+        }
+        (by_tgid, total)
+    }
+
+    /// Moves up to `out.len()` retired jobs into `out` so the caller can drop
+    /// them (and any last GEM BO references) after releasing `engine.lock()`.
+    /// Returns `true` if more retired jobs remain to be drained.
+    pub(crate) fn take_retired(&mut self, out: &mut [Option<Job>]) -> bool {
+        for slot in out.iter_mut() {
+            *slot = self.retired_jobs.pop();
+            if slot.is_none() {
+                break;
+            }
+        }
+        !self.retired_jobs.is_empty()
     }
 
     /// A number and a fence for the next job of the context whose image
@@ -801,28 +968,31 @@ impl<'bound> Engine<'bound> {
     }
 
     /// What the interrupt handler signals finished jobs with.
-    pub(crate) fn signals(&self) -> Arc<Signals> {
+    pub(crate) fn signals(&self) -> Arc<Signals<'bound>> {
         self.signals.clone()
     }
 
     /// Accepts a job (after [`Engine::reserve`]). Its fence signals when it
     /// is done.
     ///
-    /// It goes behind the jobs waiting for the engine, but ahead of those
-    /// at the end that are of lower priority, as far as it can go without
-    /// passing a job it may depend on: one of its own address space (whose
-    /// jobs stay in order), or one no older than the newest job it is to
-    /// follow on any engine. (That last rule is wider than strictly needed.
-    /// It is what rules out two jobs waiting for each other: everything the
-    /// new job follows, and everything those jobs follow in turn, is older
-    /// than every job it passes, and so never waits behind one of them.)
-    pub(crate) fn submit(&mut self, which: Which, job: Job) {
-        let queue = &mut self.lanes[which as usize].queue;
+    /// Higher-priority jobs always move ahead of lower-priority ones; at equal
+    /// priority, jobs are interleaved fairly by process (`tgid`) based on how
+    /// many jobs that process already has queued/flying on the lane, preventing
+    /// a multi-FD flood from starving other processes. Dependencies (`after`
+    /// and same-VM ordering) are always preserved.
+    pub(crate) fn submit(&mut self, which: Which, mut job: Job) {
+        let lane = &mut self.lanes[which as usize];
+        let depth = lane.queue.iter().filter(|j| j.tgid == job.tgid).count()
+            + lane.flying.iter().filter(|f| f.job.tgid == job.tgid).count();
+        job.depth = depth as u32;
+        let queue = &mut lane.queue;
         let follows = job.after.iter().copied().max().unwrap_or(0);
         let mut at = queue.len();
         while at > 0 {
             let ahead = &queue[at - 1];
-            if ahead.priority >= job.priority || Arc::ptr_eq(&ahead.vm, &job.vm) || ahead.number <= follows {
+            let higher = job.priority > ahead.priority
+                || (job.priority == ahead.priority && job.depth < ahead.depth);
+            if !higher || Arc::ptr_eq(&ahead.vm, &job.vm) || ahead.number <= follows {
                 break;
             }
             at -= 1;
@@ -858,6 +1028,9 @@ impl<'bound> Engine<'bound> {
                 progress |= self.feed(lane);
             }
             if !progress {
+                let needs = !self.reap.is_empty()
+                    || self.lanes.iter().any(|l| !l.queue.is_empty() || l.untold);
+                self.signals.set_needs_pump(needs);
                 return;
             }
         }
@@ -937,7 +1110,8 @@ impl<'bound> Engine<'bound> {
         // The engine is at work. A job of the same context can follow in
         // the ring: the engine then goes from one to the next by itself.
         let same = self.lanes[lane].flying.last().is_some_and(|last| Arc::ptr_eq(&last.job.image, &job.image));
-        let room = self.lanes[lane].tail + JOB_WORDS <= RING_WORDS && self.lanes[lane].flying.len() < MAX_FLYING;
+        let max_flying = if job.priority < 0 { MAX_FLYING_LOW_PRIO } else { MAX_FLYING };
+        let room = self.lanes[lane].tail + JOB_WORDS <= RING_WORDS && self.lanes[lane].flying.len() < max_flying;
         if !same || !room {
             return false;
         }
@@ -1046,14 +1220,16 @@ impl<'bound> Engine<'bound> {
         if !job.signalled {
             job.fence.signal(Some(error));
         }
-        Self::discard(job);
+        self.discard(job);
     }
 
-    /// Lets go of a job's memory, unless a GPU that could not be reset may
-    /// still be using it.
-    fn discard(job: Job) {
+    /// Defers releasing a job's buffers until after `engine.lock()` is dropped,
+    /// unless a GPU that could not be reset may still be using them.
+    fn discard(&mut self, job: Job) {
         if crate::vm::wedged() {
             core::mem::forget(job);
+        } else if let Err(job) = self.retired_jobs.push_within_capacity(job) {
+            drop(job);
         }
     }
 
@@ -1086,7 +1262,7 @@ impl<'bound> Engine<'bound> {
             vm.job_done();
             vm.wants_reap()
         };
-        if crowded && self.reap.push(job.vm.clone(), GFP_KERNEL).is_err() {
+        if crowded && self.reap.push_within_capacity(job.vm.clone()).is_err() {
             // (Then its buffers wait for a moment when everything is idle.)
             job.vm.lock().reaped();
         }
@@ -1095,7 +1271,7 @@ impl<'bound> Engine<'bound> {
         if !job.signalled {
             job.fence.signal(error);
         }
-        Self::discard(job);
+        self.discard(job);
     }
 
     /// Has every engine that has run anything since it last did so forget
@@ -1272,15 +1448,16 @@ impl<'bound> Engine<'bound> {
         // one, or before a reset) goes unanswered, and the GPU signals only
         // when something is newly raised: clear it, or no interrupt ever
         // comes. This also switches interrupts on.
-        self.acknowledge().map(|_| ())
+        self.signals.arm()
     }
 
-    /// The GPU interrupted: acknowledge, and move the work along.
-    pub(crate) fn interrupt(&mut self) {
+    /// Moves the work along after a GPU interrupt (or fallback poll if `poll_hw`
+    /// is true, e.g. from `wait_idle` / `suspend`).
+    pub(crate) fn interrupt(&mut self, poll_hw: bool) {
         if self.dead {
             return;
         }
-        let raised = self.acknowledge().unwrap_or([0; 3]);
+        let raised = self.signals.take_raised(poll_hw);
         // Complete what is done before looking at the rest: a watchdog may
         // have gone off for a job that then finished, and must not be held
         // against the job after it.
@@ -1303,40 +1480,6 @@ impl<'bound> Engine<'bound> {
         if stopped {
             self.pump();
         }
-    }
-
-    /// Clears what the GPU has raised so that it can interrupt again, and
-    /// returns the events each engine reported.
-    fn acknowledge(&self) -> Result<[u32; 3]> {
-        let mut raised = [0; 3];
-        self.wr(GFX_MSTR_IRQ, 0)?;
-        for group in 0..2 {
-            let pending = self.rd(GT_INTR_DW + 4 * group)?;
-            for bit in (0..32).filter(|bit| pending >> bit & 1 == 1) {
-                // Each source has to be selected, read and written back.
-                self.wr(IIR_REG_SELECTOR + 4 * group, 1 << bit)?;
-                let identity = read_poll_timeout_atomic(
-                    || self.rd(INTR_IDENTITY_REG + 4 * group),
-                    |identity| identity >> 31 == 1,
-                    Delta::from_micros(1),
-                    100,
-                );
-                if let Ok(identity) = identity {
-                    // The low half says what happened, bits 16 to 18 on
-                    // which class of engine.
-                    let class = (identity >> 16 & 7) as u64;
-                    if let Some(lane) = LAYOUTS.iter().position(|layout| layout.class == class) {
-                        raised[lane] |= identity & 0xffff;
-                    }
-                    self.wr(INTR_IDENTITY_REG + 4 * group, identity)?;
-                }
-            }
-            if pending != 0 {
-                self.wr(GT_INTR_DW + 4 * group, pending)?;
-            }
-        }
-        self.wr(GFX_MSTR_IRQ, 1 << 31)?;
-        Ok(raised)
     }
 
     /// Records the state new contexts of an engine start from: that of a
@@ -1713,7 +1856,7 @@ impl<'bound> Engine<'bound> {
         loop {
             // (As the interrupt handler would: its thread waits for the
             // lock that is held here.)
-            self.interrupt();
+            self.interrupt(true);
             if self.dead || self.lanes.iter().all(|lane| lane.flying.is_empty()) {
                 break;
             }
@@ -1729,7 +1872,7 @@ impl<'bound> Engine<'bound> {
         }
         let stopped = (|| -> Result {
             self.forcewake(None)?;
-            self.wr(GFX_MSTR_IRQ, 0)?;
+            self.signals.disarm()?;
             self.wr(RC_CONTROL, 0)?;
             self.wr(PG_ENABLE, 0)?;
             self.wr(GDRST, GRDOM_FULL)?;
@@ -1768,6 +1911,7 @@ impl<'bound> Engine<'bound> {
         self.dead = true;
         let stopped = (|| -> Result {
             self.forcewake(None)?;
+            let _ = self.signals.disarm();
             self.wr(RC_CONTROL, 0)?;
             self.wr(PG_ENABLE, 0)?;
             self.wr(GDRST, GRDOM_FULL)?;
@@ -1798,4 +1942,26 @@ impl Drop for Engine<'_> {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Runs `f` with `engine` locked, then drops any completed jobs (and their
+/// last GEM buffer references) outside the engine mutex.
+pub(crate) fn with_engine<R>(mutex: &Mutex<Engine<'_>>, f: impl FnOnce(&mut Engine<'_>) -> R) -> R {
+    let mut retired = [const { None }; 16];
+    let (res, mut more) = {
+        let mut engine = mutex.lock();
+        let res = f(&mut engine);
+        let more = engine.take_retired(&mut retired);
+        (res, more)
+    };
+    for slot in &mut retired {
+        drop(slot.take());
+    }
+    while more {
+        more = mutex.lock().take_retired(&mut retired);
+        for slot in &mut retired {
+            drop(slot.take());
+        }
+    }
+    res
 }

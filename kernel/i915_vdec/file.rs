@@ -61,8 +61,11 @@ use crate::{
     },
 };
 
-/// Most jobs a client can have pending; it waits when it submits more.
+/// Most jobs a client (FD) or process (TGID across all its FDs) can have
+/// pending, and the global queue bound; excess submitters wait.
 const MAX_PENDING: u64 = 64;
+const MAX_TGID_PENDING: usize = 64;
+const MAX_GLOBAL_PENDING: usize = 256;
 const MAX_OBJECTS: usize = 1 << 14;
 const MAX_FENCES: usize = 1 << 10;
 const MAX_CONTEXTS: usize = 1 << 10;
@@ -103,6 +106,8 @@ struct State {
 /// One open file: a client.
 #[pin_data(PinnedDrop)]
 pub(crate) struct File {
+    /// Process (TGID) that opened this file, for cross-FD fairness and quotas.
+    tgid: i32,
     #[pin]
     state: Mutex<State>,
 }
@@ -113,11 +118,13 @@ impl drm::file::DriverFile for File {
     type Driver = VdecDrmDriver;
 
     fn open(_dev: &VdecDevice) -> Result<Pin<KBox<Self>>> {
+        let tgid = kernel::current!().tgid();
         let mut contexts = RBTree::new();
         // Context 0 exists from the start.
         contexts.try_create_and_insert(0, Context::new(), GFP_KERNEL)?;
         KBox::try_pin_init(
             try_pin_init!(Self {
+                tgid,
                 state <- new_mutex!(State { vm: None, contexts, count: 1, next_context: 1 }),
             }),
             GFP_KERNEL,
@@ -611,22 +618,34 @@ impl File {
             }
         }
 
-        // A client that submits faster than the GPU works waits here, so
-        // that what it has pending (and the memory that pins) stays bounded.
-        // (Not for long in one go: the caller is told to try again, which
-        // also lets a signal through.)
+        // A client (or process opening many FDs) that submits faster than the
+        // GPU works waits here, so pending jobs and pinned memory stay bounded.
         let mut waited = 0;
         loop {
-            {
+            let fd_ok = {
                 let vm = vm.lock();
                 if vm.banned() {
                     return Err(EIO);
                 }
-                if vm.pending() < MAX_PENDING {
-                    break;
-                }
+                vm.pending() < MAX_PENDING
+            };
+            let quota_ok = fd_ok
+                && crate::engine::with_engine(&reg.engine, |engine| {
+                    let (by_tgid, total) = engine.pending_counts(this.tgid);
+                    if by_tgid < MAX_TGID_PENDING && total < MAX_GLOBAL_PENDING {
+                        true
+                    } else {
+                        engine.pump();
+                        let (by_tgid, total) = engine.pending_counts(this.tgid);
+                        by_tgid < MAX_TGID_PENDING && total < MAX_GLOBAL_PENDING
+                    }
+                });
+            if quota_ok {
+                break;
             }
-            reg.engine.lock().pump();
+            if !fd_ok {
+                crate::engine::with_engine(&reg.engine, |e| e.pump());
+            }
             waited += 1;
             if waited > 200 {
                 return Err(EAGAIN);
@@ -662,39 +681,56 @@ impl File {
         // (Within the buffer, which `bind` found to lie inside the address space.)
         let batch_address = batch_base + start;
 
-        let mut engine = reg.engine.lock();
-        engine.reserve(which)?;
-        let (fence, number) = engine.new_fence(&image.lock())?;
-        // Whoever waits for one of the buffers, or for a sync object the
-        // client named, from now on waits for this job.
-        let announced = (|| -> Result {
-            for (bo, write) in objects.iter() {
-                fence::attach(&**bo, &fence, *write)?;
-            }
-            for &(handle, what) in fences.iter() {
-                if what & uapi::I915_EXEC_FENCE_SIGNAL != 0 {
-                    syncobj::replace(file, handle, &fence)?;
+        crate::engine::with_engine(&reg.engine, |engine| {
+            engine.reserve(which)?;
+            let (fence, number) = engine.new_fence(&image.lock())?;
+            // Whoever waits for one of the buffers, or for a sync object the
+            // client named, from now on waits for this job.
+            let announced = (|| -> Result {
+                for (bo, write) in objects.iter() {
+                    fence::attach(&**bo, &fence, *write)?;
                 }
+                for &(handle, what) in fences.iter() {
+                    if what & uapi::I915_EXEC_FENCE_SIGNAL != 0 {
+                        syncobj::replace(file, handle, &fence)?;
+                    }
+                }
+                Ok(())
+            })();
+            // If that failed half-way, some already wait for the fence. It must
+            // not signal before the fences of earlier jobs do, so the job goes
+            // into the queue all the same, to fail when its turn comes.
+            // The jobs on other engines that this one has to follow because of
+            // the buffers it shares with them.
+            for (bo, write) in objects.iter() {
+                bo.schedule(lane, number, *write, &mut after);
             }
-            Ok(())
-        })();
-        // If that failed half-way, some already wait for the fence. It must
-        // not signal before the fences of earlier jobs do, so the job goes
-        // into the queue all the same, to fail when its turn comes.
-        // The jobs on other engines that this one has to follow because of
-        // the buffers it shares with them.
-        for (bo, write) in objects.iter() {
-            bo.schedule(lane, number, *write, &mut after);
-        }
-        vm.lock().job_submitted();
-        engine.submit(which, Job { image, vm, batch: batch_address, objects: kept, fence, error: announced.err(), number, after, priority, signalled: false });
-        announced.map(|()| 0)
+            vm.lock().job_submitted();
+            engine.submit(
+                which,
+                Job {
+                    image,
+                    vm,
+                    batch: batch_address,
+                    objects: kept,
+                    fence,
+                    error: announced.err(),
+                    number,
+                    after,
+                    priority,
+                    tgid: this.tgid,
+                    depth: 0,
+                    signalled: false,
+                },
+            );
+            announced.map(|()| 0)
+        })
     }
 
     /// Waits until no job uses `bo`, for at most `millis` (forever if
     /// negative). `ETIME` if the time runs out.
     fn wait_idle(reg: &RegData<'_>, bo: &Bo, millis: i64) -> Result {
-        reg.engine.lock().pump();
+        crate::engine::with_engine(&reg.engine, |e| e.pump());
         if !fence::busy(bo) {
             return Ok(());
         }
@@ -713,7 +749,7 @@ impl File {
             }
             // (As if the GPU had interrupted: should an interrupt ever go
             // missing, this is what gets them going again.)
-            reg.engine.lock().interrupt();
+            crate::engine::with_engine(&reg.engine, |e| e.interrupt(true));
             if !fence::busy(bo) {
                 return Ok(());
             }
@@ -739,7 +775,7 @@ impl File {
         file: &DrmFile,
     ) -> Result<u32> {
         let bo = Bo::lookup_handle(file, req.handle)?;
-        reg.engine.lock().pump();
+        crate::engine::with_engine(&reg.engine, |e| e.pump());
         // (i915 says which engines; clients only ask whether any.)
         req.busy = if fence::busy(&*bo) { 1 << 16 } else { 0 };
         Ok(0)

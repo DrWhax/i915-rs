@@ -46,30 +46,35 @@ pub(crate) struct RegData<'drm> {
     pub(crate) topology: (u8, u16),
 }
 
-/// Called (in a thread of its own) when the GPU interrupts.
+/// Called when the GPU interrupts: hard-IRQ acknowledges the interrupt and
+/// signals completed fences immediately, waking the thread only when the last
+/// in-flight job finishes (to drop forcewake), queued work awaits, or an error
+/// occurred.
 pub(crate) struct Interrupt<'bound> {
     engine: Arc<Mutex<Engine<'bound>>>,
-    signals: Arc<crate::engine::Signals>,
+    signals: Arc<crate::engine::Signals<'bound>>,
 }
 
 impl irq::ThreadedHandler for Interrupt<'_> {
     fn handle(&self) -> irq::ThreadedIrqReturn {
-        // Whoever waits for a job that is done learns of it here and now;
-        // the bookkeeping follows in the thread.
-        self.signals.fire();
-        irq::ThreadedIrqReturn::WakeThread
+        if self.signals.on_irq() {
+            irq::ThreadedIrqReturn::WakeThread
+        } else {
+            irq::ThreadedIrqReturn::Handled
+        }
     }
 
     fn handle_threaded(&self) -> irq::IrqReturn {
-        let mut engine = self.engine.lock();
-        engine.interrupt();
-        // With nothing left to do, the engines are let go at once. (Keeping
-        // them awake for the next job was tried: it saves the wake-up, but
-        // the GPU then runs slower, as it does whenever more of it is held
-        // awake than is at work.)
-        if engine.lingering() {
-            engine.settle();
-        }
+        crate::engine::with_engine(&self.engine, |engine| {
+            engine.interrupt(false);
+            // With nothing left to do, the engines are let go at once. (Keeping
+            // them awake for the next job was tried: it saves the wake-up, but
+            // the GPU then runs slower, as it does whenever more of it is held
+            // awake than is at work.)
+            if engine.lingering() {
+                engine.settle();
+            }
+        });
         irq::IrqReturn::Handled
     }
 }
