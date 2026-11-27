@@ -522,6 +522,134 @@ const RING_WORDS: usize = RING_PAGES * PAGE / 4 - 2 * JOB_WORDS;
 /// Longest a batch may run before the engine is reset under it.
 const BATCH_TIMEOUT: Delta = Delta::from_millis(2_000);
 
+/// Evaluation window for dynamic GPU frequency scaling (RPS).
+const RPS_WINDOW_NS: i64 = 25_000_000;
+/// Idle gap after which the GPU wakes at its efficient frequency (`RPe`)
+/// instead of immediately resuming at previous turbo frequency.
+const RPS_IDLE_RESET_NS: i64 = 100_000_000;
+
+/// Dynamic Render P-State (frequency scaling) controller.
+/// Frequencies are stored in Gen12 hardware units of 50/3 MHz (16.67 MHz).
+struct Rps {
+    min: u32,
+    eff: u32,
+    max: u32,
+    target: u32,
+    requested: u32,
+    window_start: Instant<Monotonic>,
+    busy_ns: i64,
+    active_since: Option<Instant<Monotonic>>,
+    idle_since: Instant<Monotonic>,
+}
+
+impl Rps {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            min: 18,
+            eff: 36,
+            max: 72,
+            target: 36,
+            requested: 0,
+            window_start: now,
+            busy_ns: 0,
+            active_since: None,
+            idle_since: now,
+        }
+    }
+
+    fn configure(&mut self, cap: u32) {
+        let max = (cap & 0xff).max(1) * 3;
+        let min = (((cap >> 16) & 0xff) * 3).clamp(3, max);
+        let raw_eff = ((cap >> 8) & 0xff) * 3;
+        let eff = if raw_eff >= min && raw_eff <= max { raw_eff } else { (min + max) / 2 };
+        let now = Instant::now();
+        self.min = min;
+        self.eff = eff;
+        self.max = max;
+        self.target = eff;
+        self.requested = 0;
+        self.window_start = now;
+        self.busy_ns = 0;
+        self.active_since = None;
+        self.idle_since = now;
+    }
+
+    fn apply(&mut self, bar: &Bar0<'_>, freq: u32) {
+        if self.requested != freq {
+            if bar.try_write32(freq << 23, RPNSWREQ).is_ok() {
+                self.requested = freq;
+            }
+        }
+    }
+
+    /// Called when an engine starts or chains a job while forcewake is held.
+    fn on_busy(&mut self, bar: &Bar0<'_>, depth: usize) {
+        let now = Instant::now();
+        if self.active_since.is_none() {
+            if self.idle_since.elapsed().as_nanos() >= RPS_IDLE_RESET_NS {
+                self.target = self.eff;
+                self.window_start = now;
+                self.busy_ns = 0;
+            }
+            self.active_since = Some(now);
+        }
+        // Pipelined / queued work immediately boosts to max turbo.
+        if depth >= 2 {
+            self.target = self.max;
+        }
+        self.apply(bar, self.target);
+    }
+
+    /// Periodic utilization check while engines stay continuously busy.
+    fn on_tick(&mut self, bar: &Bar0<'_>) {
+        let elapsed = self.window_start.elapsed().as_nanos();
+        if elapsed < RPS_WINDOW_NS {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(since) = self.active_since.replace(now) {
+            self.busy_ns = self.busy_ns.saturating_add(since.elapsed().as_nanos());
+        }
+        self.evaluate(elapsed, now);
+        self.apply(bar, self.target);
+    }
+
+    /// Called when all engines have gone idle, right before dropping forcewake.
+    fn on_idle(&mut self, bar: &Bar0<'_>) {
+        let now = Instant::now();
+        let Some(since) = self.active_since.take() else {
+            // Woken only for a register read (e.g. `frequency()`): park at RPn
+            // if the GT has been idle past the reset horizon.
+            if self.idle_since.elapsed().as_nanos() >= RPS_IDLE_RESET_NS {
+                self.target = self.min;
+                self.apply(bar, self.min);
+            }
+            return;
+        };
+        self.busy_ns = self.busy_ns.saturating_add(since.elapsed().as_nanos());
+        self.idle_since = now;
+        let elapsed = self.window_start.elapsed().as_nanos();
+        if elapsed >= RPS_WINDOW_NS {
+            self.evaluate(elapsed, now);
+            self.apply(bar, self.target);
+        }
+    }
+
+    fn evaluate(&mut self, window_ns: i64, now: Instant<Monotonic>) {
+        let util = (self.busy_ns.saturating_mul(100) / window_ns.max(1)).clamp(0, 100);
+        if util >= 50 {
+            self.target = self.max;
+        } else if util >= 25 {
+            self.target = (self.target + 6).min(self.max);
+        } else if util < 15 {
+            self.target = self.target.saturating_sub(3).max(self.min);
+        }
+        self.window_start = now;
+        self.busy_ns = 0;
+    }
+}
+
 pub(crate) struct Engine<'bound> {
     pdev: &'bound pci::Device<Bound>,
     bar: Arc<Bar0<'bound>>,
@@ -553,6 +681,8 @@ pub(crate) struct Engine<'bound> {
     units: u16,
     /// Loaded GuC and HuC firmware (if installed).
     uc: Option<Uc>,
+    /// Dynamic GPU frequency scaling state.
+    rps: Rps,
     signals: Arc<Signals<'bound>>,
 }
 
@@ -627,6 +757,7 @@ impl<'bound> Engine<'bound> {
             subslices: 0,
             units: 0,
             uc,
+            rps: Rps::new(),
         };
         engine.start()?;
         engine.rest();
@@ -699,6 +830,9 @@ impl<'bound> Engine<'bound> {
             }
         }
         if !busy {
+            if self.woken {
+                self.rps.on_idle(&self.bar);
+            }
             let _ = self.wr(FORCEWAKE_GT, masked_disable(1));
             self.woken = false;
         }
@@ -712,14 +846,15 @@ impl<'bound> Engine<'bound> {
         result
     }
 
-    /// Asks for the highest GT frequency (the capability is in 50 MHz units,
-    /// requests in thirds of that); left alone, the GT idles at its lowest.
-    /// Frequency control is in the mode i915 has it in under load.
-    fn set_frequency(&self) -> Result {
-        let max = self.rd(RP_STATE_CAP)? & 0xff;
+    /// Initialises dynamic GPU frequency scaling (RPS) from `RP_STATE_CAP`:
+    /// parks the GT at `RPn` while idle and scales up to `RP0` under load.
+    fn set_frequency(&mut self) -> Result {
+        let cap = self.rd(RP_STATE_CAP)?;
+        self.rps.configure(cap);
         const NORMAL_MODE: u32 = 2 << 9;
         self.wr(RP_CONTROL, NORMAL_MODE)?;
-        self.wr(RPNSWREQ, (max * 3) << 23)
+        self.rps.apply(&self.bar, self.rps.min);
+        Ok(())
     }
 
     /// Lets the hardware power the GT down when it is idle (render C6) and
@@ -1181,6 +1316,8 @@ impl<'bound> Engine<'bound> {
             };
             let mut image = job.image.lock();
             self.forcewake(Some(which))?;
+            let depth = 1 + self.lanes[lane].queue.len();
+            self.rps.on_busy(&self.bar, depth);
             // A context without state of its own starts from the state
             // recorded when the engine was brought up, not from whatever
             // the context before it left in the engine: clients assume a
@@ -1226,6 +1363,8 @@ impl<'bound> Engine<'bound> {
     /// that the ring has grown.
     fn follow(&mut self, lane: usize, job: &Job) -> Result<u32> {
         let which = LAYOUTS_WHICH[lane];
+        let depth = 1 + self.lanes[lane].flying.len() + self.lanes[lane].queue.len();
+        self.rps.on_busy(&self.bar, depth);
         let vm_key = core::ptr::from_ref(&*job.vm) as usize;
         let tlb_dirty = self.lanes[lane].last_vm != Some((vm_key, job.vm_gen));
         let (words, count, seqno) = self.commands(which, None, Some(job.batch), tlb_dirty)?;
@@ -1290,6 +1429,7 @@ impl<'bound> Engine<'bound> {
             self.lanes[lane].tail = 0;
         } else {
             self.lanes[lane].started = Instant::now();
+            self.rps.on_tick(&self.bar);
         }
         // Buffers the client closed while the job was pending go now, and
         // before anyone learns that the job is done.
@@ -1784,7 +1924,15 @@ impl<'bound> Engine<'bound> {
             return Err(ENODEV);
         }
         // The status register counts in units of 50/3 MHz from bit 23.
-        self.awake(Some(Which::Render), |engine| Ok((engine.rd(RPSTAT)? >> 23) * 50 / 3))
+        self.awake(Some(Which::Render), |engine| {
+            if engine.lanes.iter().all(|l| l.flying.is_empty())
+                && engine.rps.idle_since.elapsed().as_nanos() >= RPS_IDLE_RESET_NS
+            {
+                engine.rps.target = engine.rps.min;
+                engine.rps.apply(&engine.bar, engine.rps.min);
+            }
+            Ok((engine.rd(RPSTAT)? >> 23) * 50 / 3)
+        })
     }
 
     /// Milliseconds the GT has spent powered down (in render C6) since it
