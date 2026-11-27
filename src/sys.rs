@@ -407,6 +407,56 @@ impl Mapping {
         }
         Ok(())
     }
+
+    /// Mirror of [`Mapping::scatter`]: copies pieces of `N` bytes from rows
+    /// in `src` straight into `groups` consecutive groups in the mapping,
+    /// writing sequentially into the tiled layout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather<const N: usize>(
+        &mut self,
+        offset: usize,
+        per_group: usize,
+        first: usize,
+        count: usize,
+        groups: usize,
+        src: &[u8],
+        at: usize,
+        stride: usize,
+        step: usize,
+    ) -> io::Result<()> {
+        let outside = || io::Error::new(io::ErrorKind::InvalidInput, "access outside buffer");
+        let group = per_group.checked_mul(N).ok_or_else(outside)?;
+        self.check(offset, groups.checked_mul(group).ok_or_else(outside)?)?;
+        if first.checked_add(count).is_none_or(|end| end > per_group) {
+            return Err(outside());
+        }
+        if groups == 0 || count == 0 {
+            return Ok(());
+        }
+        let last = (groups - 1)
+            .checked_mul(step)
+            .and_then(|g| Some(g + (count - 1).checked_mul(stride)?))
+            .and_then(|l| l.checked_add(at)?.checked_add(N));
+        if last.is_none_or(|end| end > src.len()) {
+            return Err(outside());
+        }
+        for g in 0..groups {
+            let to = offset + g * group + first * N;
+            let col = at + g * step;
+            for r in 0..count {
+                let from = col + r * stride;
+                // SAFETY: `from + N <= last <= src.len()` and `to + r * N + N
+                // <= offset + groups * group <= self.len` were both checked
+                // above; byte arrays have no alignment requirement and any bit
+                // pattern is valid.
+                unsafe {
+                    let piece = src.as_ptr().add(from).cast::<[u8; N]>().read_unaligned();
+                    self.ptr.add(to + r * N).cast::<[u8; N]>().write_unaligned(piece);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Mapping {

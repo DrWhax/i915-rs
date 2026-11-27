@@ -13,6 +13,7 @@ use std::io;
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 const PAGE: u64 = 4096;
@@ -51,7 +52,7 @@ struct Idle {
 enum Backend {
     /// A kernel driver that speaks the i915 interface: i915 itself, or this
     /// project's own i915-vdec (`own`).
-    I915 { file: File, next_va: Cell<u64>, own: bool },
+    I915 { file: Arc<File>, next_va: Cell<u64>, own: bool },
     Native(Box<RefCell<Gpu>>),
 }
 
@@ -149,7 +150,7 @@ impl Device {
             }
             // Only this project's driver knows the self-check parameter.
             let own = sys::getparam(file.as_fd(), sys::PARAM_SELF_CHECK).is_ok();
-            Backend::I915 { file, next_va: Cell::new(VA_START), own }
+            Backend::I915 { file: Arc::new(file), next_va: Cell::new(VA_START), own }
         };
         Ok(Self::with(backend))
     }
@@ -464,6 +465,45 @@ impl Map<'_> {
             }
         })
     }
+
+    /// Mirror of [`Map::scatter`]: copies rows of pixels from `src` straight
+    /// into part of one row of Y tiles in the buffer (see [`Band`]).
+    pub fn gather(&mut self, band: &Band, src: &[u8]) -> io::Result<()> {
+        const N: usize = Band::COLUMN_W;
+        const ROWS: usize = Band::COLUMN_ROWS;
+        self.bo.access(band.offset, band.columns * N * ROWS, true, |a| match a {
+            Cpu::Mapping(m) => m.gather::<N>(band.offset, ROWS, band.first, band.rows, band.columns, src, band.at, band.stride, N),
+            Cpu::Arena(gpu, base) => {
+                if band.first + band.rows > ROWS {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "access outside buffer"));
+                }
+                let mut column = [0u8; N * ROWS];
+                for c in 0..band.columns {
+                    for r in 0..band.rows {
+                        let from = band.at + c * N + r * band.stride;
+                        let place = src.get(from..from + N).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "access outside buffer"))?;
+                        column[(band.first + r) * N..][..N].copy_from_slice(place);
+                    }
+                    gpu.write(base + band.offset + c * N * ROWS + band.first * N, &column[band.first * N..(band.first + band.rows) * N])?;
+                }
+                Ok(())
+            }
+        })
+    }
+}
+
+/// A `Send` handle that can block until the GPU is done with a buffer without
+/// borrowing the [`Device`] (for example, after dropping a driver mutex).
+pub struct Waiter {
+    file: Arc<File>,
+    handle: u32,
+}
+
+impl Waiter {
+    /// Blocks until the GPU is done with the buffer, or `timeout_ns` elapses.
+    pub fn wait(&self, timeout_ns: i64) -> io::Result<bool> {
+        sys::gem_wait(self.file.as_fd(), self.handle, timeout_ns)
+    }
 }
 
 /// The memory behind a buffer, as the CPU reaches it.
@@ -543,6 +583,18 @@ impl Bo {
                 Ok(fd)
             }
             _ => Err(io::Error::new(io::ErrorKind::Unsupported, "buffers of the native driver cannot be exported")),
+        }
+    }
+
+    /// Returns a [`Waiter`] for this buffer while GPU work is still pending on
+    /// it, or `None` if no wait is needed (native backend or already idle).
+    pub fn waiter(&self) -> Option<Waiter> {
+        if !self.busy() {
+            return None;
+        }
+        match (&self.dev.0.backend, self.storage.as_ref()?) {
+            (Backend::I915 { file, .. }, Storage::I915 { handle, .. }) => Some(Waiter { file: Arc::clone(file), handle: *handle }),
+            _ => None,
         }
     }
 

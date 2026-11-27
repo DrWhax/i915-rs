@@ -10,10 +10,10 @@
 //! streams. A caller with other choices is refused.
 
 use crate::batch::Batch;
-use crate::drm::{Bo, Context, Device, Engine};
+use crate::drm::{Bo, Context, Device, Map, Waiter};
 use crate::error::{Error, Result};
 use crate::hevcenc_tables as tables;
-use crate::surface::Nv12Layout;
+use crate::surface::{Nv12Layout, TileWrite};
 
 const TIMEOUT_NS: i64 = 5_000_000_000;
 const MFX_WAIT: u32 = 0x6800_0100;
@@ -62,6 +62,20 @@ pub struct FrameSettings<'a> {
     pub headers: &'a [Header],
 }
 
+/// An encoded HEVC frame submitted to the GPU, awaiting completion.
+pub struct Pending {
+    output: Bo,
+    status: Bo,
+}
+
+impl Pending {
+    /// A `Send` waiter for the GPU work behind this frame, or `None` if no
+    /// blocking wait is needed.
+    pub fn waiter(&self) -> Option<Waiter> {
+        self.status.waiter()
+    }
+}
+
 pub struct HevcEncoder {
     dev: Device,
     ctx: Context,
@@ -69,7 +83,6 @@ pub struct HevcEncoder {
     layout: Nv12Layout,
     quarter: Nv12Layout,
     eighth: Nv12Layout,
-    source: Bo,
     rows: [Bo; 3],
     columns: [Bo; 3],
     /// Buffers the hardware reports into or passes work through.
@@ -78,9 +91,6 @@ pub struct HevcEncoder {
     records: Bo,
     statistics: Bo,
     small: [Bo; 2],
-    output: Bo,
-    status: Bo,
-    tiled: Vec<u8>,
 }
 
 impl HevcEncoder {
@@ -100,7 +110,6 @@ impl HevcEncoder {
         let columns = || dev.create_bo(h.next_multiple_of(64) as u64 * 160 + 16384);
         Ok(Self {
             size: (width, height),
-            source: dev.create_bo(layout.size())?,
             rows: [rows()?, rows()?, rows()?],
             columns: [columns()?, columns()?, columns()?],
             reports: [dev.create_bo(ctbs * 1100 + 65536)?, dev.create_bo(ctbs * 1100 + 65536)?, dev.create_bo(16384)?, dev.create_bo(ctbs * 256 + 16384)?],
@@ -108,12 +117,9 @@ impl HevcEncoder {
             records: dev.create_bo(ctbs * 6144 + 65536 + RECORDS_START)?,
             statistics: dev.create_bo(ctbs * 512 + 16384)?,
             small: [dev.create_bo(16384)?, dev.create_bo(16384)?],
-            output: dev.create_bo(2 * layout.size() + RECORDS_START)?,
-            status: dev.create_bo(4096)?,
             layout,
             quarter,
             eighth,
-            tiled: Vec::new(),
             ctx,
             dev,
         })
@@ -136,42 +142,61 @@ impl HevcEncoder {
         })
     }
 
-    /// Puts the frame into the source surface, tiled, extended to whole
-    /// 8x8 blocks by repeating its last column and row.
-    fn upload(&mut self, nv12: &[u8]) -> Result<()> {
-        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
-        if nv12.len() != w * h * 3 / 2 {
+    /// Uploads plain NV12 into a pooled Y-tiled GPU buffer.
+    fn upload(&self, nv12: &[u8]) -> Result<Bo> {
+        let bo = self.dev.create_bo(self.layout.size())?;
+        let mut map = bo.map()?;
+        let ok = self.layout.tile_nv12(self.size.0, self.size.1, nv12, |op| match op {
+            TileWrite::Gather(band, src) => map.gather(band, src),
+            TileWrite::Raw(off, bytes) => map.write(off, bytes),
+        })?;
+        if !ok {
             return Err(Error::Invalid("frame of the wrong size"));
         }
-        let l = &self.layout;
-        let (pitch, tiles_per_row) = (l.pitch as usize, l.pitch as usize / 128);
-        self.tiled.clear();
-        self.tiled.resize(l.size() as usize, 0);
-        let mut row = vec![0u8; pitch];
-        let planes = [(0, l.height as usize, 0, h, 0), (l.aligned_height as usize, l.height as usize / 2, w * h, h / 2, 1)];
-        for (first_row, rows, at, have, chroma) in planes {
-            for y in 0..rows {
-                let from = at + y.min(have - 1) * w;
-                row[..w].copy_from_slice(&nv12[from..from + w]);
-                for x in w..l.width as usize {
-                    row[x] = row[x - 1 - chroma];
-                }
-                let surface_row = first_row + y;
-                let band = surface_row / 32 * tiles_per_row * 4096;
-                for (x, chunk) in row[..l.width as usize].chunks(16).enumerate() {
-                    let to = band + x / 8 * 4096 + x % 8 * 512 + surface_row % 32 * 16;
-                    self.tiled[to..to + chunk.len()].copy_from_slice(chunk);
-                }
-            }
+        drop(map);
+        Ok(bo)
+    }
+
+    /// Waits for a submitted frame and hands its bitstream bytes to `read`.
+    pub fn finish_with<R>(&self, pending: Pending, read: impl FnOnce(&Map, usize) -> Result<R>) -> Result<R> {
+        if !pending.status.wait(TIMEOUT_NS)? {
+            self.dev.stop_reuse();
+            return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "GPU did not finish the batch")));
         }
-        self.source.map()?.write(0, &self.tiled)?;
-        Ok(())
+        self.ctx.check()?;
+        let mut count = [0u8; 4];
+        pending.status.map()?.read(0, &mut count)?;
+        let count = u32::from_le_bytes(count) as usize;
+        if count == 0 || count as u64 > pending.output.size() {
+            return Err(Error::Invalid("the encoder wrote no stream"));
+        }
+        let map = pending.output.map()?;
+        read(&map, count)
     }
 
     /// Encodes one frame as `settings` say, with the headers given put in
     /// front: into `current`, predicting from `previous` (which an intra
     /// frame does not need). Returns the stream written.
     pub fn encode_stateless(&mut self, nv12: &[u8], settings: &FrameSettings, current: &Reconstruction, previous: Option<&Reconstruction>) -> Result<Vec<u8>> {
+        let source = self.upload(nv12)?;
+        let pending = self.submit_surface(&source, &self.layout, settings, current, previous)?;
+        self.finish_with(pending, |map, count| {
+            let mut stream = vec![0u8; count];
+            map.read(0, &mut stream)?;
+            Ok(stream)
+        })
+    }
+
+    /// Queues one frame directly from a Y-tiled NV12 GPU buffer `source`
+    /// laid out as `source_layout`, without waiting for the GPU.
+    pub fn submit_surface(
+        &self,
+        source: &Bo,
+        source_layout: &Nv12Layout,
+        settings: &FrameSettings,
+        current: &Reconstruction,
+        previous: Option<&Reconstruction>,
+    ) -> Result<Pending> {
         if !(1..=51).contains(&settings.qp) {
             return Err(Error::Invalid("HEVC quantiser"));
         }
@@ -187,9 +212,13 @@ impl HevcEncoder {
         if settings.headers.iter().any(|h| h.bits == 0 || h.bits > h.data.len() * 8 || h.data.len() > 1 << 16) {
             return Err(Error::Invalid("header length"));
         }
-        self.upload(nv12)?;
+        if source_layout.width < self.size.0 || source_layout.height < self.size.1 || source.size() < source_layout.size() {
+            return Err(Error::Invalid("source surface too small"));
+        }
+        let output = self.dev.create_bo(2 * self.layout.size() + RECORDS_START)?;
+        let status = self.dev.create_bo(4096)?;
         let qp = settings.qp;
-        let (l, q, e) = (self.layout, self.quarter, self.eighth);
+        let (l, q, e, s) = (self.layout, self.quarter, self.eighth, *source_layout);
         let by_qp = if intra { &tables::BY_QP_INTRA[qp as usize] } else { &tables::BY_QP_PREDICTED[qp as usize] };
         let dims = |width: u32, height: u32| (height - 1) << 18 | (width - 1) << 4;
         let pitch_bits = |pitch: u32| (pitch - 1) << 3 | 3;
@@ -211,8 +240,8 @@ impl HevcEncoder {
         b.emit(&[header(0x738a_0000, 3), 1, 0]);
         b.emit(&[MFX_WAIT, header(0x7380_0000, 7), 0x1c05, 0, 0, 0, 0, 0, MFX_WAIT]);
         // HCP_SURFACE_STATE: source, reconstruction, references.
-        for id in [1, 0, 5] {
-            b.emit(&[header(0x7381_0000, 5), id << 28 | (l.pitch - 1), 0x2000_0000 | l.aligned_height, l.aligned_height << 16, 0]);
+        for (id, pitch, chroma_row) in [(1, s.pitch, s.aligned_height), (0, l.pitch, l.aligned_height), (5, l.pitch, l.aligned_height)] {
+            b.emit(&[header(0x7381_0000, 5), id << 28 | (pitch - 1), 0x2000_0000 | chroma_row, chroma_row << 16, 0]);
         }
 
         // HCP_PIPE_BUF_ADDR_STATE.
@@ -234,7 +263,7 @@ impl HevcEncoder {
             put(b, &mut w, 66, &previous.motion, false, None)?;
         }
         w[53] = ATTR_BUFFER;
-        put(b, &mut w, 54, &self.source, false, Some(ATTR_SURFACE))?;
+        put(b, &mut w, 54, source, false, Some(ATTR_SURFACE))?;
         put(b, &mut w, 57, &self.reports[0], true, Some(ATTR_SURFACE))?;
         put(b, &mut w, 60, &self.reports[1], true, Some(ATTR_SURFACE))?;
         put(b, &mut w, 63, &self.reports[2], true, Some(ATTR_SURFACE))?;
@@ -249,8 +278,8 @@ impl HevcEncoder {
         w[0] = header(0x7383_0000, 29);
         let [lo, hi] = b.addr(&self.records, RECORDS_START, true)?;
         (w[6], w[7], w[8]) = (lo, hi, ATTR_SURFACE);
-        put(b, &mut w, 9, &self.output, true, Some(ATTR_BUFFER))?;
-        let [lo, hi] = b.bound(&self.output, self.output.size() - RECORDS_START)?;
+        put(b, &mut w, 9, &output, true, Some(ATTR_BUFFER))?;
+        let [lo, hi] = b.bound(&output, output.size() - RECORDS_START)?;
         (w[12], w[13]) = (lo, hi);
         b.emit(&w);
         for command in tables::FQM.iter() {
@@ -263,7 +292,7 @@ impl HevcEncoder {
         // VDENC_PIPE_MODE_SELECT and its surfaces: source, reference, and
         // the reference at an eighth and a quarter of the size.
         b.emit(&[header(0x7080_0000, 6), 0x0122_8080, 0x002b_030a, 0x0401_0303, 0, 0]);
-        b.emit(&[header(0x7081_0000, 6), 0, dims(l.width, l.height) | 8, 0x2070_0000 | pitch_bits(l.pitch), l.aligned_height, l.aligned_height]);
+        b.emit(&[header(0x7081_0000, 6), 0, dims(l.width, l.height) | 8, 0x2070_0000 | pitch_bits(s.pitch), s.aligned_height, s.aligned_height]);
         b.emit(&[header(0x7082_0000, 6), 0, dims(l.width, l.height), 0x2000_0000 | pitch_bits(l.pitch), l.aligned_height, l.aligned_height]);
         b.emit(&[
             header(0x7083_0000, 10),
@@ -280,7 +309,7 @@ impl HevcEncoder {
         // VDENC_PIPE_BUF_ADDR_STATE.
         let mut w = [0u32; 71];
         w[0] = header(0x7084_0000, 71);
-        put(b, &mut w, 10, &self.source, false, Some(ATTR_SURFACE))?;
+        put(b, &mut w, 10, source, false, Some(ATTR_SURFACE))?;
         (w[16], w[18]) = (0x1c800, ROWSTORE_CACHE);
         match previous {
             Some(previous) => {
@@ -360,19 +389,10 @@ impl HevcEncoder {
         b.emit(&[0x26 << 23 | 0x80 | 2, 0, 0, 0]);
         // How many bytes were written (a register of the engine).
         const STREAM_BYTES: u32 = 0x28a0;
-        let [lo, hi] = b.addr(&self.status, 0, true)?;
+        let [lo, hi] = b.addr(&status, 0, true)?;
         b.emit(&[0x24 << 23 | 1 << 19 | 2, STREAM_BYTES, lo, hi]);
-        batch.run_on(&self.dev, &self.ctx, Engine::Video, TIMEOUT_NS)?;
-
-        let mut count = [0u8; 4];
-        self.status.map()?.read(0, &mut count)?;
-        let count = u32::from_le_bytes(count) as usize;
-        if count == 0 || count as u64 > self.output.size() {
-            return Err(Error::Invalid("the encoder wrote no stream"));
-        }
-        let mut stream = vec![0u8; count];
-        self.output.map()?.read(0, &mut stream)?;
-        Ok(stream)
+        batch.submit(&self.dev, &self.ctx)?;
+        Ok(Pending { output, status })
     }
 }
 

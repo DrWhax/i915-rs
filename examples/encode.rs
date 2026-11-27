@@ -21,9 +21,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let frame_bytes = (width * height * 3 / 2) as usize;
     let started = std::time::Instant::now();
     let mut frames = 0;
+    let mut pending = None;
     for frame in input.chunks_exact(frame_bytes) {
-        out.write_all(&encoder.encode(frame)?)?;
+        let next = encoder.submit(frame)?;
+        if let Some(prev) = pending.replace(next) {
+            out.write_all(&encoder.finish(prev)?)?;
+        }
         frames += 1;
+    }
+    if let Some(last) = pending {
+        out.write_all(&encoder.finish(last)?)?;
     }
     out.flush()?;
     eprintln!("{frames} frames, {:.1} fps", frames as f64 / started.elapsed().as_secs_f64());

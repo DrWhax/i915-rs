@@ -10,9 +10,9 @@ pub mod headers;
 mod tables;
 
 use crate::batch::Batch;
-use crate::drm::{Bo, Context, Device, Engine};
+use crate::drm::{Bo, Context, Device, Map, Waiter};
 use crate::error::{Error, Result};
-use crate::surface::Nv12Layout;
+use crate::surface::{Nv12Layout, TileWrite};
 use headers::Stream;
 
 const TIMEOUT_NS: i64 = 5_000_000_000;
@@ -57,6 +57,20 @@ pub struct FrameSettings<'a> {
     pub headers: &'a [Header],
 }
 
+/// An encoded frame submitted to the GPU, awaiting completion.
+pub struct Pending {
+    output: Bo,
+    status: Bo,
+}
+
+impl Pending {
+    /// A `Send` waiter for the GPU work behind this frame, or `None` if no
+    /// blocking wait is needed.
+    pub fn waiter(&self) -> Option<Waiter> {
+        self.status.waiter()
+    }
+}
+
 pub struct H264Encoder {
     dev: Device,
     ctx: Context,
@@ -67,18 +81,13 @@ pub struct H264Encoder {
     mbs: (u32, u32),
     layout: Nv12Layout,
     quarter: Nv12Layout,
-    source: Bo,
-    /// The frame being written and the one before it; they swap each frame.
-    current: Option<Reconstruction>,
+    /// The last submitted frame's reconstruction, predicted from by the next.
     previous: Option<Reconstruction>,
     /// Small buffers the hardware reports into.
     scratch: [Bo; 4],
-    output: Bo,
-    status: Bo,
     /// Frames since the last IDR frame, and how many of those there were.
     since_idr: u32,
     idr_count: u32,
-    tiled: Vec<u8>,
 }
 
 /// H.264 level for a frame size at up to 30 (for the larger sizes 60)
@@ -109,32 +118,25 @@ impl H264Encoder {
         // A quarter each way, in whole macroblocks, with rows to a multiple of 64.
         let quarter = Nv12Layout::new((mbs.0 * 4).next_multiple_of(16), (mbs.1 * 4).next_multiple_of(64));
         let ctx = dev.create_context()?;
-        let reconstruction = || -> Result<Reconstruction> { Ok(Reconstruction { full: dev.create_bo(layout.size())?, quarter: dev.create_bo(quarter.size())? }) };
         let small = || dev.create_bo(16384);
         Ok(Self {
             stream: Stream { width, height, level_idc: level_for(mbs.0 * mbs.1).0, frame_rate },
             qp,
             keyint,
             mbs,
-            source: dev.create_bo(layout.size())?,
-            current: Some(reconstruction()?),
-            previous: Some(reconstruction()?),
+            previous: None,
             scratch: [small()?, small()?, small()?, small()?],
-            // (Twice the picture's size, as iHD allows for.)
-            output: dev.create_bo(2 * layout.size())?,
-            status: dev.create_bo(4096)?,
             layout,
             quarter,
             since_idr: 0,
             idr_count: 0,
-            tiled: Vec::new(),
             ctx,
             dev,
         })
     }
 
     /// Buffers for one frame's reconstruction, to pass to
-    /// [`H264Encoder::encode_stateless`].
+    /// [`H264Encoder::encode_stateless`] or [`H264Encoder::submit_surface`].
     pub fn reconstruction(&self) -> Result<Reconstruction> {
         Ok(Reconstruction { full: self.dev.create_bo(self.layout.size())?, quarter: self.dev.create_bo(self.quarter.size())? })
     }
@@ -144,49 +146,36 @@ impl H264Encoder {
         (self.stream.width, self.stream.height)
     }
 
+    /// The Y-tiled surface layout the encoder expects.
+    pub fn layout(&self) -> Nv12Layout {
+        self.layout
+    }
+
     /// Asks for the next frame to be an IDR frame.
     pub fn force_idr(&mut self) {
         self.since_idr = 0;
     }
 
-    /// Puts the frame into the source surface, in the tiled layout the
-    /// hardware reads, extended to whole macroblocks by repeating its
-    /// last column and row.
-    fn upload(&mut self, nv12: &[u8]) -> Result<()> {
-        let (w, h) = (self.stream.width as usize, self.stream.height as usize);
-        if nv12.len() != w * h * 3 / 2 {
+    /// Uploads plain NV12 into a pooled Y-tiled GPU buffer.
+    fn upload(&self, nv12: &[u8]) -> Result<Bo> {
+        let bo = self.dev.create_bo(self.layout.size())?;
+        let mut map = bo.map()?;
+        let ok = self.layout.tile_nv12(self.stream.width, self.stream.height, nv12, |op| match op {
+            TileWrite::Gather(band, src) => map.gather(band, src),
+            TileWrite::Raw(off, bytes) => map.write(off, bytes),
+        })?;
+        if !ok {
             return Err(Error::Invalid("frame of the wrong size"));
         }
-        let l = &self.layout;
-        let (pitch, tiles_per_row) = (l.pitch as usize, l.pitch as usize / 128);
-        self.tiled.clear();
-        self.tiled.resize(l.size() as usize, 0);
-        let mut row = vec![0u8; pitch];
-        let planes = [(0, l.height as usize, 0, h, 0), (l.aligned_height as usize, l.height as usize / 2, w * h, h / 2, 1)];
-        for (first_row, rows, at, have, chroma) in planes {
-            for y in 0..rows {
-                let from = at + y.min(have - 1) * w;
-                row[..w].copy_from_slice(&nv12[from..from + w]);
-                // (Chroma is two bytes a sample: repeat the last pair.)
-                for x in w..l.width as usize {
-                    row[x] = row[x - 1 - chroma];
-                }
-                let surface_row = first_row + y;
-                let band = surface_row / 32 * tiles_per_row * 4096;
-                for (x, chunk) in row[..l.width as usize].chunks(16).enumerate() {
-                    let to = band + x / 8 * 4096 + x % 8 * 512 + surface_row % 32 * 16;
-                    self.tiled[to..to + chunk.len()].copy_from_slice(chunk);
-                }
-            }
-        }
-        self.source.map()?.write(0, &self.tiled)?;
-        Ok(())
+        drop(map);
+        Ok(bo)
     }
 
-    /// Encodes one frame (NV12: the luma rows, then the interleaved chroma
-    /// rows) and returns its part of the stream: an access unit in Annex B
-    /// form, with the parameter sets in front of every IDR frame.
-    pub fn encode(&mut self, nv12: &[u8]) -> Result<Vec<u8>> {
+    /// Queues one frame (NV12) on the GPU and returns a [`Pending`] handle;
+    /// collect the stream with [`H264Encoder::finish`]. Multiple frames may
+    /// be in flight at once.
+    pub fn submit(&mut self, nv12: &[u8]) -> Result<Pending> {
+        let source = self.upload(nv12)?;
         let idr = self.since_idr == 0;
         let mut headers = Vec::new();
         if idr {
@@ -197,14 +186,13 @@ impl H264Encoder {
         let slice = headers::slice_header(idr.then_some(self.idr_count & 0xffff), self.since_idr, self.qp as i32);
         headers.push(Header { bits: slice.len() * 8, data: slice, slice: true });
         let settings = FrameSettings { intra: idr, qp: self.qp, headers: &headers };
-        // (Taken out for the call, which borrows the encoder as a whole.)
-        let current = std::mem::replace(&mut self.current, None).ok_or(Error::Invalid("encoder state"))?;
-        let previous = std::mem::replace(&mut self.previous, None).ok_or(Error::Invalid("encoder state"))?;
-        let stream = self.encode_stateless(nv12, &settings, &current, (!idr).then_some(&previous));
-        // The frame just written is the next one's reference.
-        self.current = Some(previous);
+        // Allocate a fresh reconstruction for the new frame (the pool reuses
+        // buffers once no queued frame reads them), keeping `previous` alive
+        // for any batch still reading it.
+        let current = self.reconstruction()?;
+        let previous = self.previous.as_ref();
+        let pending = self.submit_surface(&source, &self.layout, &settings, &current, (!idr).then_some(previous).flatten())?;
         self.previous = Some(current);
-        let stream = stream?;
         self.since_idr += 1;
         if idr {
             self.idr_count += 1;
@@ -212,13 +200,62 @@ impl H264Encoder {
         if self.since_idr >= self.keyint {
             self.since_idr = 0;
         }
-        Ok(stream)
+        Ok(pending)
+    }
+
+    /// Waits for a submitted frame and hands its bitstream bytes to `read`.
+    pub fn finish_with<R>(&self, pending: Pending, read: impl FnOnce(&Map, usize) -> Result<R>) -> Result<R> {
+        if !pending.status.wait(TIMEOUT_NS)? {
+            self.dev.stop_reuse();
+            return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "GPU did not finish the batch")));
+        }
+        self.ctx.check()?;
+        let mut count = [0u8; 4];
+        pending.status.map()?.read(0, &mut count)?;
+        let count = u32::from_le_bytes(count) as usize;
+        if count == 0 || count as u64 > pending.output.size() {
+            return Err(Error::Invalid("the encoder wrote no stream"));
+        }
+        let map = pending.output.map()?;
+        read(&map, count)
+    }
+
+    /// Waits for a submitted frame and returns its Annex B access unit.
+    pub fn finish(&self, pending: Pending) -> Result<Vec<u8>> {
+        self.finish_with(pending, |map, count| {
+            let mut stream = vec![0u8; count];
+            map.read(0, &mut stream)?;
+            Ok(stream)
+        })
+    }
+
+    /// Encodes one frame (NV12: the luma rows, then the interleaved chroma
+    /// rows) and returns its part of the stream: an access unit in Annex B
+    /// form, with the parameter sets in front of every IDR frame.
+    pub fn encode(&mut self, nv12: &[u8]) -> Result<Vec<u8>> {
+        let pending = self.submit(nv12)?;
+        self.finish(pending)
     }
 
     /// Encodes one frame as `settings` say, with the headers given put in
     /// front: into `current`, predicting from `previous` (which an intra
     /// frame does not need). Returns the stream written.
     pub fn encode_stateless(&mut self, nv12: &[u8], settings: &FrameSettings, current: &Reconstruction, previous: Option<&Reconstruction>) -> Result<Vec<u8>> {
+        let source = self.upload(nv12)?;
+        let pending = self.submit_surface(&source, &self.layout, settings, current, previous)?;
+        self.finish(pending)
+    }
+
+    /// Queues one frame directly from a Y-tiled NV12 GPU buffer `source`
+    /// laid out as `source_layout`, without waiting for the GPU.
+    pub fn submit_surface(
+        &self,
+        source: &Bo,
+        source_layout: &Nv12Layout,
+        settings: &FrameSettings,
+        current: &Reconstruction,
+        previous: Option<&Reconstruction>,
+    ) -> Result<Pending> {
         if !(1..=51).contains(&settings.qp) {
             return Err(Error::Invalid("H.264 quantiser"));
         }
@@ -234,11 +271,15 @@ impl H264Encoder {
         if settings.headers.iter().any(|h| h.bits == 0 || h.bits > h.data.len() * 8 || h.data.len() > 1 << 16) {
             return Err(Error::Invalid("header length"));
         }
-        self.upload(nv12)?;
+        if source_layout.width < self.stream.width || source_layout.height < self.stream.height || source.size() < source_layout.size() {
+            return Err(Error::Invalid("source surface too small"));
+        }
+        // (Twice the picture's size, as iHD allows for.)
+        let output = self.dev.create_bo(2 * self.layout.size())?;
+        let status = self.dev.create_bo(4096)?;
         let qp = settings.qp as usize;
         let (mbs_wide, mbs_high) = self.mbs;
-        let (l, q) = (self.layout, self.quarter);
-        let (current, previous) = (current, previous);
+        let (l, q, s) = (self.layout, self.quarter, *source_layout);
         let dims = |width: u32, height: u32| (height - 1) << 18 | (width - 1) << 4;
         let pitch_bits = |pitch: u32| (pitch - 1) << 3 | 3;
 
@@ -249,7 +290,7 @@ impl H264Encoder {
         b.emit(&[MFX_WAIT, header(0x7000_0000, 5), 0x222d2, 0, 0, 0, MFX_WAIT]);
         // MFX_SURFACE_STATE: reconstruction, source, quarter-size reconstruction.
         b.emit(&[header(0x7001_0000, 6), 0, dims(l.width, l.aligned_height), 0x4800_0000 | pitch_bits(l.pitch), l.aligned_height, l.aligned_height]);
-        b.emit(&[header(0x7001_0000, 6), 4, dims(l.width, l.height), 0x4800_0000 | pitch_bits(l.pitch), l.aligned_height, l.aligned_height]);
+        b.emit(&[header(0x7001_0000, 6), 4, dims(l.width, l.height), 0x4800_0000 | pitch_bits(s.pitch), s.aligned_height, s.aligned_height]);
         b.emit(&[header(0x7001_0000, 6), 5, dims(q.width, q.aligned_height), 0x4800_0000 | pitch_bits(q.pitch), q.aligned_height, q.aligned_height]);
 
         // MFX_PIPE_BUF_ADDR_STATE.
@@ -265,7 +306,7 @@ impl H264Encoder {
         }
         put(b, &mut w, 1, &current.full, true, Some(ATTR_SURFACE))?;
         put(b, &mut w, 4, &current.full, true, Some(ATTR_SURFACE))?;
-        put(b, &mut w, 7, &self.source, false, Some(ATTR_SURFACE))?;
+        put(b, &mut w, 7, source, false, Some(ATTR_SURFACE))?;
         put(b, &mut w, 10, &self.scratch[0], true, Some(ATTR_SURFACE))?;
         (w[13], w[15]) = (0x8000, ROWSTORE_CACHE);
         (w[16], w[18]) = (0xc000, ROWSTORE_CACHE);
@@ -281,8 +322,8 @@ impl H264Encoder {
         // MFX_IND_OBJ_BASE_ADDR_STATE: where the stream is written, and how far it may go.
         let mut w = [0u32; 26];
         w[0] = header(0x7003_0000, 26);
-        put(b, &mut w, 21, &self.output, true, Some(ATTR_REFERENCE))?;
-        let [lo, hi] = b.bound(&self.output, self.output.size())?;
+        put(b, &mut w, 21, &output, true, Some(ATTR_REFERENCE))?;
+        let [lo, hi] = b.bound(&output, output.size())?;
         (w[24], w[25]) = (lo, hi);
         b.emit(&w);
         // MFX_BSP_BUF_BASE_ADDR_STATE: both row stores in the cache.
@@ -290,7 +331,7 @@ impl H264Encoder {
 
         // VDENC_PIPE_MODE_SELECT, then its surfaces: source, reference, quarter-size reference.
         b.emit(&[header(0x7080_0000, 6), 0x0122_00a2, 0x002b_030a, 0x0700_0303, 0, 0]);
-        b.emit(&[header(0x7081_0000, 6), 0, dims(l.width, l.height) | 8, 0x2070_0000 | pitch_bits(l.pitch), l.aligned_height, l.aligned_height]);
+        b.emit(&[header(0x7081_0000, 6), 0, dims(l.width, l.height) | 8, 0x2070_0000 | pitch_bits(s.pitch), s.aligned_height, s.aligned_height]);
         b.emit(&[header(0x7082_0000, 6), 0, dims(l.width, l.aligned_height), 0x2000_0000 | pitch_bits(l.pitch), l.aligned_height, l.aligned_height]);
         b.emit(&[header(0x7083_0000, 10), 0, dims(q.width, q.aligned_height), 0x2000_0000 | pitch_bits(q.pitch), q.aligned_height, q.aligned_height, 0, 3, 0, 0]);
         // VDENC_PIPE_BUF_ADDR_STATE.
@@ -300,7 +341,7 @@ impl H264Encoder {
             put(b, &mut w, 1, &previous.quarter, false, Some(ATTR_REFERENCE))?;
             put(b, &mut w, 22, &previous.full, false, Some(ATTR_REFERENCE))?;
         }
-        put(b, &mut w, 10, &self.source, false, Some(ATTR_SURFACE))?;
+        put(b, &mut w, 10, source, false, Some(ATTR_SURFACE))?;
         (w[16], w[18]) = (0x14000, ROWSTORE_CACHE);
         put(b, &mut w, 34, &self.scratch[3], true, Some(ATTR_SURFACE))?;
         w[61] = 0xc0;
@@ -403,20 +444,10 @@ impl H264Encoder {
         // How many bytes were written (a register of the engine, read
         // relative to the engine's own register block).
         const STREAM_BYTES: u32 = 0x8a0;
-        let [lo, hi] = b.addr(&self.status, 0, true)?;
+        let [lo, hi] = b.addr(&status, 0, true)?;
         b.emit(&[0x24 << 23 | 1 << 19 | 2, STREAM_BYTES, lo, hi]);
-        batch.run_on(&self.dev, &self.ctx, Engine::Video, TIMEOUT_NS)?;
-
-        let mut count = [0u8; 4];
-        self.status.map()?.read(0, &mut count)?;
-        let count = u32::from_le_bytes(count) as usize;
-        if count == 0 || count as u64 > self.output.size() {
-            return Err(Error::Invalid("the encoder wrote no stream"));
-        }
-        let mut stream = vec![0u8; count];
-        self.output.map()?.read(0, &mut stream)?;
-
-        Ok(stream)
+        batch.submit(&self.dev, &self.ctx)?;
+        Ok(Pending { output, status })
     }
 }
 
