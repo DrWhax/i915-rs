@@ -92,7 +92,9 @@ Everything hardware-facing was derived the same way: run the reference driver (i
 i915 driver with `tools/ihd-dump` preloaded (`tools/capture.sh` shows how), dump its batches, and
 compare word for word with ours. `LIBVA_TRACE=/tmp/vatrace` shows the VA parameters ffmpeg passes.
 For the encoders, sweeps over quantiser and size showed which words vary; the scripts used are in
-`~/enc` on the VM (`sweep.py`, `sweep_hevc.py`, `full.py`, `cmpenc.py`), not in the repository.
+`tools/capture-analysis/` as they were run (rough, with paths of the VM's `~/enc` in them): `an.py`
+and `full.py` parse a capture, `sweep.py` and `sweep_hevc.py` run the sweeps, `cmpenc.py` compares
+our traced commands with a capture.
 
 ## 4. Verified state
 
