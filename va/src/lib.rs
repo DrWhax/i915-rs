@@ -193,11 +193,13 @@ fn encode_attribute(profile: VAProfile, kind: VAConfigAttribType, huc: bool) -> 
     let hevc = profile == VAProfile_VAProfileHEVCMain || profile == VAProfile_VAProfileHEVCMain10;
     let hevc10 = profile == VAProfile_VAProfileHEVCMain10;
     match kind {
-        // HEVC frames predict from the frame before through both of a B
-        // slice's lists (which then hold the same picture), and are coded
-        // with the tools and block sizes iHD announces for this hardware.
-        VAConfigAttribType_VAConfigAttribEncMaxRefFrames if hevc => 1 | 1 << 16,
-        VAConfigAttribType_VAConfigAttribPredictionDirection if hevc => VA_PREDICTION_DIRECTION_PREVIOUS | VA_PREDICTION_DIRECTION_BI_NOT_EMPTY,
+        // HEVC VDEnc supports up to 3 L0 + 3 L1 references (true bi-directional
+        // B-frames and GPB), and is coded with the tools and block sizes iHD
+        // announces for this hardware. H.264 VDEnc LP supports up to 3 L0 refs.
+        VAConfigAttribType_VAConfigAttribEncMaxRefFrames if hevc => 3 | (3 << 16),
+        VAConfigAttribType_VAConfigAttribPredictionDirection if hevc => {
+            VA_PREDICTION_DIRECTION_PREVIOUS | VA_PREDICTION_DIRECTION_FUTURE | VA_PREDICTION_DIRECTION_BI_NOT_EMPTY
+        }
         VAConfigAttribType_VAConfigAttribEncHEVCFeatures if hevc => 0x0190_0464,
         VAConfigAttribType_VAConfigAttribEncHEVCBlockSizes if hevc => 0x88cf,
         VAConfigAttribType_VAConfigAttribRTFormat if hevc10 => VA_RT_FORMAT_YUV420_10,
@@ -210,7 +212,7 @@ fn encode_attribute(profile: VAProfile, kind: VAConfigAttribType, huc: bool) -> 
             }
         }
         VAConfigAttribType_VAConfigAttribEncPackedHeaders => PACKED_HEADERS,
-        VAConfigAttribType_VAConfigAttribEncMaxRefFrames => 1,
+        VAConfigAttribType_VAConfigAttribEncMaxRefFrames => 3,
         VAConfigAttribType_VAConfigAttribEncMaxSlices => 1,
         _ => VA_ATTRIB_NOT_SUPPORTED,
     }

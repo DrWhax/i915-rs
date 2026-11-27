@@ -209,6 +209,7 @@ struct RcState {
     max_qp: u8,
     frame_rate: (u32, u32),
     intra_period: u32,
+    ip_period: u32,
 }
 
 impl Default for RcState {
@@ -223,6 +224,7 @@ impl Default for RcState {
             max_qp: 0,
             frame_rate: (30, 1),
             intra_period: 30,
+            ip_period: 1,
         }
     }
 }
@@ -231,6 +233,9 @@ impl RcState {
     fn apply_seq(&mut self, seq: crate::enc::SequenceRc) {
         if seq.intra_period > 0 {
             self.intra_period = seq.intra_period;
+        }
+        if seq.ip_period > 0 {
+            self.ip_period = seq.ip_period;
         }
         if seq.bits_per_second > 0 && self.bits_per_second == 0 {
             self.bits_per_second = seq.bits_per_second;
@@ -1062,18 +1067,20 @@ impl Driver {
         let (rc, fps, keyint) = picture.rc.rate_control(qp);
         encoder.set_rate_control(rc, fps, keyint)?;
         let (source_bo, source_layout) = Self::encode_source(self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?, 8)?;
-        let previous = match intra {
-            true => None,
-            false => Some(
-                self.surfaces
-                    .get(&s.reference)
+        let mut refs: Vec<&i915_vdec::h264enc::Reconstruction> = Vec::new();
+        if !intra {
+            for &id in s.references.iter().take(3) {
+                let r = self
+                    .surfaces
+                    .get(&id)
                     .and_then(|t| t.reconstruction.as_deref())
-                    .ok_or(Invalid("reference surface without a picture"))?,
-            ),
-        };
+                    .ok_or(Invalid("reference surface without a picture"))?;
+                refs.push(r);
+            }
+        }
         let current = encoder.reconstruction()?;
         let settings = FrameSettings { intra, qp, headers: &headers };
-        let pending = encoder.submit_surface(source_bo, &source_layout, &settings, &current, previous)?;
+        let pending = encoder.submit_surface_refs(source_bo, &source_layout, &settings, &current, &refs)?;
         if let Some(t) = self.surfaces.get_mut(&p.reconstructed) {
             t.reconstruction = Some(Rc::new(current));
         }
@@ -1199,29 +1206,43 @@ impl Driver {
             self.hevc_encoder = Some(HevcEncoder::with_context_bit_depth(self.dev.clone(), self.ctx.clone(), width, height, bit_depth)?);
         }
         let Some(encoder) = self.hevc_encoder.as_mut() else { return Err(Invalid("no encoder")) };
+        encoder.set_ip_period(picture.rc.ip_period);
         let (rc, fps, keyint) = picture.rc.rate_control(qp);
         encoder.set_rate_control(rc, fps, keyint)?;
         let (source_bo, source_layout) = Self::encode_source(self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?, bit_depth)?;
-        let previous = match intra {
-            true => None,
-            false => Some(
-                self.surfaces
-                    .get(&s.reference)
+        let mut l0_refs: Vec<i915_vdec::hevcenc::Reference> = Vec::new();
+        let mut l1_refs: Vec<i915_vdec::hevcenc::Reference> = Vec::new();
+        if !intra {
+            for &(id, poc) in &s.l0 {
+                let (rec, ref_intra) = self
+                    .surfaces
+                    .get(&id)
                     .and_then(|t| t.hevc_reconstruction.as_deref())
-                    .ok_or(Invalid("reference surface without a picture"))?,
-            ),
-        };
+                    .ok_or(Invalid("reference surface without a picture"))?;
+                l0_refs.push(i915_vdec::hevcenc::Reference { reconstruction: rec, poc, intra: *ref_intra });
+            }
+            for &(id, poc) in &s.l1 {
+                let (rec, ref_intra) = self
+                    .surfaces
+                    .get(&id)
+                    .and_then(|t| t.hevc_reconstruction.as_deref())
+                    .ok_or(Invalid("reference surface without a picture"))?;
+                l1_refs.push(i915_vdec::hevcenc::Reference { reconstruction: rec, poc, intra: *ref_intra });
+            }
+        }
         let current = encoder.reconstruction()?;
+        let first_ref = l0_refs.first().copied();
         let settings = FrameSettings {
             intra,
             qp,
             poc: p.poc,
-            reference_poc: s.reference_poc,
+            reference_poc: first_ref.map_or(0, |r| r.poc),
             temporal_mvp: s.temporal_mvp,
-            reference_intra: previous.is_some_and(|r| r.1),
+            reference_intra: first_ref.is_some_and(|r| r.intra),
+            collocated_from_l0: s.collocated_from_l0,
             headers: &headers,
         };
-        let pending = encoder.submit_surface(source_bo, &source_layout, &settings, &current, previous.map(|r| &r.0))?;
+        let pending = encoder.submit_surface_refs(source_bo, &source_layout, &settings, &current, &l0_refs, &l1_refs)?;
         if let Some(t) = self.surfaces.get_mut(&p.reconstructed) {
             t.hevc_reconstruction = Some(Rc::new((current, intra)));
         }

@@ -55,17 +55,30 @@ pub struct Slice {
     pub macroblocks: u32,
     /// 0 P, 1 B, 2 I (as in the standard, less 5 for "all slices").
     pub slice_type: u8,
-    /// The surface of the first entry of reference list 0.
-    pub reference: u32,
+    /// Active reference surfaces in reference list 0 (up to 3).
+    pub references: Vec<u32>,
     pub qp_delta: i32,
 }
 
 pub fn slice(buffer: &[u8]) -> Result<Slice, Error> {
+    let slice_type = u8_at(buffer, 12)? % 5;
+    let num_l0 = (u8_at(buffer, 34)? as usize + 1).min(32);
+    let mut references = Vec::new();
+    if slice_type != 2 {
+        for i in 0..num_l0 {
+            let base = 36 + i * 36;
+            let id = u32_at(buffer, base)?;
+            let flags = u32_at(buffer, base + 8)?;
+            if id != 0xffff_ffff && flags & 1 == 0 {
+                references.push(id);
+            }
+        }
+    }
     Ok(Slice {
         first_macroblock: u32_at(buffer, 0)?,
         macroblocks: u32_at(buffer, 4)?,
-        slice_type: u8_at(buffer, 12)? % 5,
-        reference: u32_at(buffer, 36)?,
+        slice_type,
+        references,
         qp_delta: u8_at(buffer, 3119)? as i8 as i32,
     })
 }
@@ -111,22 +124,49 @@ pub struct HevcSlice {
     pub blocks: u32,
     /// 0 B, 1 P, 2 I.
     pub slice_type: u8,
-    /// Surface and order count of the first entry of reference list 0.
-    pub reference: u32,
-    pub reference_poc: i32,
+    /// Active `(surface_id, poc)` entries in reference list 0.
+    pub l0: Vec<(u32, i32)>,
+    /// Active `(surface_id, poc)` entries in reference list 1.
+    pub l1: Vec<(u32, i32)>,
     pub qp_delta: i32,
     pub temporal_mvp: bool,
+    pub collocated_from_l0: bool,
 }
 
 pub fn hevc_slice(buffer: &[u8]) -> Result<HevcSlice, Error> {
+    let slice_type = u8_at(buffer, 8)?;
+    let num_l0 = (u8_at(buffer, 10)? as usize + 1).min(15);
+    let num_l1 = (u8_at(buffer, 11)? as usize + 1).min(15);
+    let read_list = |offset: usize, count: usize| -> Result<Vec<(u32, i32)>, Error> {
+        let mut out = Vec::new();
+        for i in 0..count {
+            let base = offset + i * 28;
+            let id = u32_at(buffer, base)?;
+            let poc = u32_at(buffer, base + 4)? as i32;
+            let flags = u32_at(buffer, base + 8)?;
+            if id != 0xffff_ffff && flags & 1 == 0 {
+                out.push((id, poc));
+            }
+        }
+        Ok(out)
+    };
+    let (l0, l1) = if slice_type == 2 {
+        (Vec::new(), Vec::new())
+    } else {
+        let l0 = read_list(12, num_l0)?;
+        let l1 = if slice_type == 0 { read_list(432, num_l1)? } else { Vec::new() };
+        (l0, l1)
+    };
+    let slice_fields = u32_at(buffer, 1040)?;
     Ok(HevcSlice {
         first_block: u32_at(buffer, 0)?,
         blocks: u32_at(buffer, 4)?,
-        slice_type: u8_at(buffer, 8)?,
-        reference: u32_at(buffer, 12)?,
-        reference_poc: u32_at(buffer, 16)? as i32,
+        slice_type,
+        l0,
+        l1,
         qp_delta: u8_at(buffer, 1035)? as i8 as i32,
-        temporal_mvp: u32_at(buffer, 1040)? >> 4 & 1 != 0,
+        temporal_mvp: slice_fields >> 4 & 1 != 0,
+        collocated_from_l0: slice_fields >> 13 & 1 != 0,
     })
 }
 
@@ -144,15 +184,17 @@ pub fn hevc_sequence(sequence: &[u8]) -> Result<(u32, u32, bool), Error> {
 /// (identical offsets for both codecs).
 pub struct SequenceRc {
     pub intra_period: u32,
+    pub ip_period: u32,
     pub bits_per_second: u32,
 }
 
 pub fn sequence_rc(sequence: &[u8]) -> Result<SequenceRc, Error> {
     let intra_period = u32_at(sequence, 4)?;
     let intra_idr_period = u32_at(sequence, 8)?;
+    let ip_period = u32_at(sequence, 12)?;
     let bits_per_second = u32_at(sequence, 16)?;
     let period = if intra_idr_period > 0 { intra_idr_period } else { intra_period };
-    Ok(SequenceRc { intra_period: period, bits_per_second })
+    Ok(SequenceRc { intra_period: period, ip_period, bits_per_second })
 }
 
 /// Decoded `VAEncMiscParameterBuffer` entries relevant to bitrate control.

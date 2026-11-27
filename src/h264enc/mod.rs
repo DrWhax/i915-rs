@@ -338,14 +338,34 @@ impl H264Encoder {
         current: &Reconstruction,
         previous: Option<&Reconstruction>,
     ) -> Result<Pending> {
+        let one = previous.map(|r| [r]);
+        let refs: &[&Reconstruction] = match &one {
+            Some(a) => a,
+            None => &[],
+        };
+        self.submit_surface_refs(source, source_layout, settings, current, refs)
+    }
+
+    /// Queues one frame directly from a Y-tiled NV12 GPU buffer `source` with
+    /// up to 3 L0 reference reconstructions (for multi-reference P frames).
+    pub fn submit_surface_refs(
+        &mut self,
+        source: &Bo,
+        source_layout: &Nv12Layout,
+        settings: &FrameSettings,
+        current: &Reconstruction,
+        references: &[&Reconstruction],
+    ) -> Result<Pending> {
         if !(1..=51).contains(&settings.qp) {
             return Err(Error::Invalid("H.264 quantiser"));
         }
         let idr = settings.intra;
-        let previous = match (idr, previous) {
-            (true, _) => None,
-            (false, Some(previous)) => Some(previous),
-            (false, None) => return Err(Error::Invalid("predicted frame without a reference")),
+        let refs: &[&Reconstruction] = if idr {
+            &[]
+        } else if references.is_empty() {
+            return Err(Error::Invalid("predicted frame without a reference"));
+        } else {
+            &references[..references.len().min(3)]
         };
         if settings.headers.iter().filter(|h| h.slice).count() != 1 || !settings.headers.last().is_some_and(|h| h.slice) {
             return Err(Error::Invalid("a frame is one slice, with its header last"));
@@ -450,7 +470,7 @@ impl H264Encoder {
             slice_rounding: u32,
             source: &'a Bo,
             current: &'a Reconstruction,
-            previous: Option<&'a Reconstruction>,
+            refs: &'a [&'a Reconstruction],
             scratch: &'a [Bo; 4],
             output: &'a Bo,
             status: &'a Bo,
@@ -478,8 +498,8 @@ impl H264Encoder {
             put(b, &mut w, 10, &c.scratch[0], true, Some(ATTR_SURFACE))?;
             (w[13], w[15]) = (0x8000, ROWSTORE_CACHE);
             (w[16], w[18]) = (0xc000, ROWSTORE_CACHE);
-            if let Some(previous) = c.previous {
-                put(b, &mut w, 19, &previous.full, false, None)?;
+            for (i, r) in c.refs.iter().take(3).enumerate() {
+                put(b, &mut w, 19 + 2 * i, &r.full, false, None)?;
             }
             w[51] = ATTR_REFERENCE;
             put(b, &mut w, 52, pak_stats, true, Some(ATTR_SURFACE))?;
@@ -505,9 +525,9 @@ impl H264Encoder {
             // VDENC_PIPE_BUF_ADDR_STATE.
             let mut w = [0u32; 71];
             w[0] = header(0x7084_0000, 71);
-            if let Some(previous) = c.previous {
-                put(b, &mut w, 1, &previous.quarter, false, Some(ATTR_REFERENCE))?;
-                put(b, &mut w, 22, &previous.full, false, Some(ATTR_REFERENCE))?;
+            for (i, r) in c.refs.iter().take(3).enumerate() {
+                put(b, &mut w, 1 + 3 * i, &r.quarter, false, Some(ATTR_REFERENCE))?;
+                put(b, &mut w, 22 + 3 * i, &r.full, false, Some(ATTR_REFERENCE))?;
             }
             put(b, &mut w, 10, c.source, false, Some(ATTR_SURFACE))?;
             (w[16], w[18]) = (0x14000, ROWSTORE_CACHE);
@@ -539,13 +559,17 @@ impl H264Encoder {
                 b.emit(&w);
             }
             if !c.idr {
-                // MFX_AVC_REF_IDX_STATE: list 0 is the frame before.
+                // MFX_AVC_REF_IDX_STATE: list 0 references (up to 3 active slots).
                 let mut w = [0x8080_8080u32; 10];
-                (w[0], w[1], w[2]) = (header(0x7104_0000, 10), 0, 0x8080_8000);
+                let mut entry = 0x8080_8080u32;
+                for i in 0..c.refs.len().min(3) {
+                    entry = (entry & !(0xff << (8 * i))) | ((i as u32) << (8 * i));
+                }
+                (w[0], w[1], w[2]) = (header(0x7104_0000, 10), 0, entry);
                 b.emit(&w);
             }
             // MFX_AVC_SLICE_STATE: one slice for the whole picture.
-            let (slice_type, references) = if c.idr { (2, 0) } else { (0, 1 << 16) };
+            let (slice_type, references) = if c.idr { (2, 0) } else { (0, (c.refs.len().min(3) as u32) << 16) };
             b.emit(&[header(0x7103_0000, 11), slice_type, references, c.qp << 16, 0, c.mbs_high << 16, 0xb3000, 0, 0, c.slice_rounding, 0]);
 
             const KEEP_AS_IS: u32 = 1 << 15;
@@ -588,7 +612,7 @@ impl H264Encoder {
             slice_rounding,
             source,
             current,
-            previous,
+            refs,
             scratch: &self.scratch,
             output: &output,
             status: &status,

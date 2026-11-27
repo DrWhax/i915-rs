@@ -59,16 +59,27 @@ pub struct Header {
     pub slice: bool,
 }
 
+/// One reference picture passed to [`HevcEncoder::submit_surface_refs`].
+#[derive(Clone, Copy)]
+pub struct Reference<'a> {
+    pub reconstruction: &'a Reconstruction,
+    pub poc: i32,
+    pub intra: bool,
+}
+
 pub struct FrameSettings<'a> {
     pub intra: bool,
     pub qp: u32,
-    /// The picture's order count, and the reference's.
+    /// The picture's order count, and the reference's (used by `submit_surface`).
     pub poc: i32,
     pub reference_poc: i32,
     /// Whether the slice header allows motion vectors predicted from the
     /// reference's, and whether the reference has any (is not intra).
     pub temporal_mvp: bool,
     pub reference_intra: bool,
+    /// Whether temporal MVP takes its collocated picture from list 0 (`true`)
+    /// or list 1 (`false`).
+    pub collocated_from_l0: bool,
     pub headers: &'a [Header],
 }
 
@@ -120,6 +131,8 @@ pub struct HevcEncoder {
     small: [Bo; 2],
     /// Optional HuC bitrate control state (CBR / VBR).
     brc: Option<HevcBrc>,
+    /// Distance between anchor frames (`1` = no B-frames, `3` = 2 B-frames between anchors).
+    ip_period: u32,
     /// Standalone encoder state (used by `submit` / `encode`).
     qp: u32,
     keyint: u32,
@@ -179,6 +192,7 @@ impl HevcEncoder {
             statistics: dev.create_bo(ctbs * 512 + 16384)?,
             small: [dev.create_bo(16384)?, dev.create_bo(16384)?],
             brc: None,
+            ip_period: 1,
             qp: 26,
             keyint: 30,
             frame_rate: (30, 1),
@@ -222,6 +236,18 @@ impl HevcEncoder {
     /// Asks for the next standalone frame to be an IDR frame.
     pub fn force_idr(&mut self) {
         self.since_idr = 0;
+    }
+
+    /// Sets the anchor-to-anchor interval (`1` = no B-frames, `1 + num_b` when
+    /// encoding B-frames) so HuC bitrate control budgets B-frames properly.
+    pub fn set_ip_period(&mut self, ip_period: u32) {
+        let ip_period = ip_period.max(1);
+        if self.ip_period != ip_period {
+            self.ip_period = ip_period;
+            if let Some(brc) = &mut self.brc {
+                brc.needs_init = true;
+            }
+        }
     }
 
     /// Configures hardware bitrate control (CQP, CBR, or VBR). CBR and VBR
@@ -375,6 +401,7 @@ impl HevcEncoder {
             reference_poc: poc - 1,
             temporal_mvp,
             reference_intra,
+            collocated_from_l0: true,
             headers: &hdrs,
         };
         let layout = self.layout;
@@ -417,8 +444,9 @@ impl HevcEncoder {
         })
     }
 
-    /// Queues one frame directly from a Y-tiled NV12 GPU buffer `source`
-    /// laid out as `source_layout`, without waiting for the GPU.
+    /// Queues one frame directly from a Y-tiled NV12/P010 GPU buffer `source`
+    /// laid out as `source_layout`, predicting from a single `previous`
+    /// reconstruction (in both lists), without waiting for the GPU.
     pub fn submit_surface(
         &mut self,
         source: &Bo,
@@ -427,14 +455,37 @@ impl HevcEncoder {
         current: &Reconstruction,
         previous: Option<&Reconstruction>,
     ) -> Result<Pending> {
+        let one = previous.map(|r| [Reference { reconstruction: r, poc: settings.reference_poc, intra: settings.reference_intra }]);
+        let refs: &[Reference] = match &one {
+            Some(a) => a,
+            None => &[],
+        };
+        self.submit_surface_refs(source, source_layout, settings, current, refs, refs)
+    }
+
+    /// Queues one frame directly from a Y-tiled NV12/P010 GPU buffer `source`
+    /// with explicit L0 and L1 reference lists (supporting true bi-directional
+    /// B-frames and multi-reference prediction), without waiting for the GPU.
+    pub fn submit_surface_refs<'r>(
+        &mut self,
+        source: &Bo,
+        source_layout: &Nv12Layout,
+        settings: &FrameSettings,
+        current: &Reconstruction,
+        l0: &[Reference<'r>],
+        l1: &[Reference<'r>],
+    ) -> Result<Pending> {
         if !(1..=51).contains(&settings.qp) {
             return Err(Error::Invalid("HEVC quantiser"));
         }
         let intra = settings.intra;
-        let previous = match (intra, previous) {
-            (true, _) => None,
-            (false, Some(previous)) => Some(previous),
-            (false, None) => return Err(Error::Invalid("predicted frame without a reference")),
+        let (l0, l1) = if intra {
+            (&[][..], &[][..])
+        } else {
+            if l0.is_empty() || l1.is_empty() {
+                return Err(Error::Invalid("predicted frame without a reference"));
+            }
+            (l0, l1)
         };
         if settings.headers.iter().filter(|h| h.slice).count() != 1 || !settings.headers.last().is_some_and(|h| h.slice) {
             return Err(Error::Invalid("a frame is one slice, with its header last"));
@@ -445,6 +496,38 @@ impl HevcEncoder {
         if source_layout.pitch < self.layout.width || source_layout.aligned_height < self.layout.height || source.size() < source_layout.size() {
             return Err(Error::Invalid("source surface too small"));
         }
+
+        // Deduplicate references into HCP's 8 reference slots (`0..8`) and
+        // record `(slot, delta_poc)` for each list entry.
+        let mut unique_refs: Vec<Reference<'r>> = Vec::new();
+        let mut slot_of = |r: Reference<'r>| -> u8 {
+            if let Some(i) = unique_refs.iter().position(|u| std::ptr::eq(u.reconstruction, r.reconstruction)) {
+                i as u8
+            } else {
+                let i = unique_refs.len();
+                if i < 8 {
+                    unique_refs.push(r);
+                    i as u8
+                } else {
+                    0
+                }
+            }
+        };
+        let byte_delta = |poc: i32, ref_poc: i32| poc.wrapping_sub(ref_poc).clamp(-128, 127) as i8;
+        let l0_entries: Vec<(u8, i8)> = l0.iter().take(15).map(|&r| (slot_of(r), byte_delta(settings.poc, r.poc))).collect();
+        let l1_entries: Vec<(u8, i8)> = l1.iter().take(15).map(|&r| (slot_of(r), byte_delta(settings.poc, r.poc))).collect();
+
+        let low_delay = intra || l0.iter().chain(l1.iter()).all(|r| r.poc < settings.poc);
+        let true_b = !intra && !low_delay;
+        let col_from_l0 = settings.collocated_from_l0 || l1.is_empty();
+        let (col_ref, col_slot) = if intra {
+            (None, 0u8)
+        } else if col_from_l0 {
+            (Some(l0[0]), l0_entries[0].0)
+        } else {
+            (Some(l1[0]), l1_entries[0].0)
+        };
+
         let output = self.dev.create_bo(2 * self.layout.size() + RECORDS_START)?;
         let status = self.dev.create_bo(4096)?;
         let qp = settings.qp;
@@ -472,13 +555,33 @@ impl HevcEncoder {
         (cmd2[6], cmd2[26], cmd2[27]) = (by_qp[1], by_qp[2], by_qp[3]);
         if !intra {
             let byte = |v: i32| v.clamp(-128, 127) as u8 as u32;
-            let (d, n) = (byte(settings.poc.wrapping_sub(settings.reference_poc)), byte(settings.poc));
-            cmd2[3] = d | d << 8 | n << 16 | n << 24;
-            cmd2[4] = (cmd2[4] & 0xffff_0000) | n | n << 8;
+            let n = byte(settings.poc);
+            let d0 = l0_entries[0].1 as u8 as u32;
+            let d1 = l1_entries[0].1 as u8 as u32;
+            let d2 = l0_entries.get(1).map_or(n, |e| e.1 as u8 as u32);
+            let d3 = l0_entries.get(2).map_or(n, |e| e.1 as u8 as u32);
+            let d4 = l1_entries.get(1).map_or(n, |e| e.1 as u8 as u32);
+            let d5 = l1_entries.get(2).map_or(n, |e| e.1 as u8 as u32);
+            cmd2[3] = d0 | d1 << 8 | d2 << 16 | d3 << 24;
+            cmd2[4] = (cmd2[4] & 0xffff_0000) | d4 | d5 << 8;
+            if true_b {
+                // Gen12 VDEnc bi-directional B-frame mode (captured from iHD).
+                cmd2[2] = 0x4065_aff3;
+                cmd2[7] = 0x0006_2003;
+                cmd2[8] = 0x5455_5555;
+                cmd2[9] = 0x4384_5555;
+                cmd2[11] = 0x8107_0700;
+                cmd2[17] = 0x0000_2710;
+            }
         }
         let mut slice_state = if intra { tables::SLICE_STATE_INTRA } else { tables::SLICE_STATE_PREDICTED };
-        let temporal = !intra && settings.temporal_mvp && !settings.reference_intra;
+        let temporal = !intra && settings.temporal_mvp && !col_ref.is_some_and(|r| r.intra);
         slice_state[3] = (slice_state[3] & 0x1f) | qp << 6 | (temporal as u32) << 5;
+        if !intra {
+            // Update LowDelayMode (bit 14), CollocatedFromL0 (bit 15), and CollocatedRefIdx (bits 28:26).
+            slice_state[4] &= !(1 << 14 | 1 << 15 | 7 << 26);
+            slice_state[4] |= (low_delay as u32) << 14 | (col_from_l0 as u32) << 15 | (col_slot as u32 & 7) << 26;
+        }
         (slice_state[9], slice_state[10]) = (by_qp[4], by_qp[5]);
 
         let brc_frame = if let Some(brc) = &self.brc {
@@ -522,21 +625,25 @@ impl HevcEncoder {
 
             let init_dmem = if brc.needs_init {
                 let bo = zeroed_bo(&self.dev, 4096)?;
-                bo.map()?.write(0, &build_hevc_init_dmem(&brc.params, self.size.0, self.size.1, self.bit_depth))?;
+                bo.map()?.write(0, &build_hevc_init_dmem(&brc.params, self.size.0, self.size.1, self.bit_depth, self.ip_period))?;
                 Some(bo)
             } else {
                 None
             };
             let upd_len = (slbb_end.max(0x5d4) as u16) as u32;
+            let frame_type = if intra { 2u8 } else if true_b { 1 } else { 0 };
+            let ref0_poc = l0.first().filter(|r| !r.intra).map(|r| r.poc);
+            let ref1_poc = if true_b { l1.first().filter(|r| !r.intra).map(|r| r.poc) } else { ref0_poc };
             let upd_p0 = zeroed_bo(&self.dev, 4096)?;
             upd_p0.map()?.write(
                 0,
                 &build_hevc_update_dmem(
                     &brc.params,
                     brc.frame_num + 1,
-                    intra,
+                    frame_type,
                     settings.poc,
-                    (!intra && !settings.reference_intra).then_some(settings.reference_poc),
+                    ref0_poc,
+                    ref1_poc,
                     self.size.0,
                     self.size.1,
                     upd_len,
@@ -549,9 +656,10 @@ impl HevcEncoder {
                 &build_hevc_update_dmem(
                     &brc.params,
                     brc.frame_num + 1,
-                    intra,
+                    frame_type,
                     settings.poc,
-                    (!intra && !settings.reference_intra).then_some(settings.reference_poc),
+                    ref0_poc,
+                    ref1_poc,
                     self.size.0,
                     self.size.1,
                     upd_len,
@@ -574,10 +682,9 @@ impl HevcEncoder {
 
         struct PassCtx<'a> {
             intra: bool,
+            true_b: bool,
             ten_bit: bool,
             coded: (u32, u32),
-            poc: i32,
-            reference_poc: i32,
             extent: u32,
             l: Nv12Layout,
             q: Nv12Layout,
@@ -586,7 +693,12 @@ impl HevcEncoder {
             by_qp: &'a [u32; 10],
             source: &'a Bo,
             current: &'a Reconstruction,
-            previous: Option<&'a Reconstruction>,
+            unique_refs: &'a [Reference<'a>],
+            l0: &'a [Reference<'a>],
+            l1: &'a [Reference<'a>],
+            col_ref: Option<Reference<'a>>,
+            l0_entries: &'a [(u8, i8)],
+            l1_entries: &'a [(u8, i8)],
             rows: &'a [Bo; 3],
             columns: &'a [Bo; 3],
             reports: &'a [Bo; 4],
@@ -638,9 +750,9 @@ impl HevcEncoder {
             put(b, &mut w, 25, &c.rows[2], true, Some(ATTR_SURFACE))?;
             put(b, &mut w, 28, &c.columns[2], true, Some(ATTR_SURFACE))?;
             put(b, &mut w, 31, &c.current.motion, true, Some(ATTR_SURFACE))?;
-            if let Some(previous) = c.previous {
-                put(b, &mut w, 37, &previous.full, false, None)?;
-                put(b, &mut w, 66, &previous.motion, false, None)?;
+            for (slot, r) in c.unique_refs.iter().take(8).enumerate() {
+                put(b, &mut w, 37 + 2 * slot, &r.reconstruction.full, false, None)?;
+                put(b, &mut w, 66 + 2 * slot, &r.reconstruction.motion, false, None)?;
             }
             w[53] = ATTR_BUFFER;
             put(b, &mut w, 54, c.source, false, Some(ATTR_SURFACE))?;
@@ -670,7 +782,7 @@ impl HevcEncoder {
             }
 
             // VDENC_PIPE_MODE_SELECT and its surfaces.
-            let vdenc_mode = if c.ten_bit { 0x0122_a080 } else { 0x0122_8080 };
+            let vdenc_mode = (if c.ten_bit { 0x0122_a080 } else { 0x0122_8080 }) | if c.true_b { 1 << 18 } else { 0 };
             let vdenc_src_fmt = if c.ten_bit { 0x6870_0000 } else { 0x2070_0000 };
             b.emit(&[header(0x7080_0000, 6), vdenc_mode, 0x002b_030a, 0x0401_0303, 0, 0]);
             b.emit(&[header(0x7081_0000, 6), 0, dims(coded_w, coded_h) | 8, vdenc_src_fmt | pitch_bits(s.pitch), s.aligned_height, s.aligned_height]);
@@ -692,14 +804,44 @@ impl HevcEncoder {
             w[0] = header(0x7084_0000, 71);
             put(b, &mut w, 10, c.source, false, Some(ATTR_SURFACE))?;
             (w[16], w[18]) = (0x1c800, ROWSTORE_CACHE);
-            match c.previous {
-                Some(previous) => {
-                    put(b, &mut w, 1, &previous.eighth, false, Some(ATTR_BUFFER))?;
-                    put(b, &mut w, 19, &previous.motion, false, Some(ATTR_BUFFER))?;
-                    put(b, &mut w, 22, &previous.full, false, Some(ATTR_BUFFER))?;
-                    put(b, &mut w, 37, &previous.quarter, false, Some(ATTR_BUFFER))?;
+            if !c.intra {
+                // Up to 3 downscaled (1/8 and 1/4) reference surfaces: L0[0], then
+                // L1[0] (for true B), then additional distinct references.
+                let mut ds: Vec<&'a Reconstruction> = Vec::with_capacity(3);
+                let mut push_ds = |r: &'a Reconstruction| {
+                    if ds.len() < 3 && !ds.iter().any(|&p| std::ptr::eq(p, r)) {
+                        ds.push(r);
+                    }
+                };
+                if let Some(r) = c.l0.first() {
+                    push_ds(r.reconstruction);
                 }
-                None => put(b, &mut w, 19, &c.current.motion, true, Some(ATTR_BUFFER))?,
+                if c.true_b {
+                    if let Some(r) = c.l1.first() {
+                        push_ds(r.reconstruction);
+                    }
+                }
+                for r in c.l0.iter().skip(1).chain(c.l1.iter()) {
+                    push_ds(r.reconstruction);
+                }
+                for (i, r) in ds.iter().enumerate() {
+                    put(b, &mut w, 1 + 3 * i, &r.eighth, false, Some(ATTR_BUFFER))?;
+                    put(b, &mut w, 37 + 3 * i, &r.quarter, false, Some(ATTR_BUFFER))?;
+                }
+                if let Some(col) = c.col_ref {
+                    put(b, &mut w, 19, &col.reconstruction.motion, false, Some(ATTR_BUFFER))?;
+                }
+                // FwdRef0/1/2 at dw22, dw25, dw28; BwdRef0 at dw31.
+                for (i, r) in c.l0.iter().take(3).enumerate() {
+                    put(b, &mut w, 22 + 3 * i, &r.reconstruction.full, false, Some(ATTR_BUFFER))?;
+                }
+                if c.true_b {
+                    if let Some(r) = c.l1.first() {
+                        put(b, &mut w, 31, &r.reconstruction.full, false, Some(ATTR_BUFFER))?;
+                    }
+                }
+            } else {
+                put(b, &mut w, 19, &c.current.motion, true, Some(ATTR_BUFFER))?;
             }
             put(b, &mut w, 34, c.statistics, true, Some(ATTR_SURFACE))?;
             put(b, &mut w, 46, c.records, true, Some(ATTR_BUFFER))?;
@@ -725,11 +867,14 @@ impl HevcEncoder {
             };
             b.emit(rdoq);
             if !c.intra {
-                // HCP_REF_IDX_STATE for both lists: the one reference.
-                let distance = c.poc.wrapping_sub(c.reference_poc).clamp(-128, 127) as u8 as u32;
-                for list in 0..2 {
+                // HCP_REF_IDX_STATE for list 0 and list 1.
+                for (list, entries) in [(0u32, c.l0_entries), (1u32, c.l1_entries)] {
                     let mut w = [0u32; 18];
-                    (w[0], w[1], w[2]) = (header(0x7392_0000, 18), list, distance | 1 << 15);
+                    w[0] = header(0x7392_0000, 18);
+                    w[1] = list | ((entries.len().saturating_sub(1) as u32 & 0xf) << 1);
+                    for (i, &(slot, dist)) in entries.iter().take(15).enumerate() {
+                        w[2 + i] = (dist as u8 as u32) | ((slot as u32 & 7) << 8) | (1 << 15);
+                    }
                     b.emit(&w);
                 }
             }
@@ -761,10 +906,9 @@ impl HevcEncoder {
 
         let pctx = PassCtx {
             intra,
+            true_b,
             ten_bit,
             coded: self.coded,
-            poc: settings.poc,
-            reference_poc: settings.reference_poc,
             extent,
             l,
             q,
@@ -773,7 +917,12 @@ impl HevcEncoder {
             by_qp,
             source,
             current,
-            previous,
+            unique_refs: &unique_refs,
+            l0,
+            l1,
+            col_ref,
+            l0_entries: &l0_entries,
+            l1_entries: &l1_entries,
             rows: &self.rows,
             columns: &self.columns,
             reports: &self.reports,
@@ -843,7 +992,7 @@ fn zeroed_bo(dev: &Device, size: u64) -> Result<Bo> {
     Ok(bo)
 }
 
-fn build_hevc_init_dmem(p: &BrcParams, width: u32, height: u32, bit_depth: u8) -> [u8; 192] {
+fn build_hevc_init_dmem(p: &BrcParams, width: u32, height: u32, bit_depth: u8, ip_period: u32) -> [u8; 192] {
     let mut d = [0u8; 192];
     let fps_int = (p.frame_rate.0 / p.frame_rate.1).max(1);
     let max_frame = ((width as u64 * height as u64 * 3 / 4).clamp(65536, 2_000_000)) as u32;
@@ -854,12 +1003,20 @@ fn build_hevc_init_dmem(p: &BrcParams, width: u32, height: u32, bit_depth: u8) -
     brc::put_u32(&mut d, 0x14, p.max_bitrate);
     brc::put_u32(&mut d, 0x1c, p.frame_rate.0);
     brc::put_u32(&mut d, 0x20, p.frame_rate.1);
-    brc::put_u32(&mut d, 0x2c, (p.keyint.saturating_sub(1) << 16) | if p.is_vbr { 2 } else { 1 });
-    brc::put_u32(&mut d, 0x30, width << 16);
+    let ip = ip_period.max(1);
+    let (gop_p, gop_b, b_flag) = if ip > 1 {
+        let gp = (p.keyint / ip).max(1);
+        let gb = gp * (ip - 1);
+        (gp, gb, 1u32)
+    } else {
+        (p.keyint.saturating_sub(1), 0, 0)
+    };
+    brc::put_u32(&mut d, 0x2c, (gop_p << 16) | if p.is_vbr { 2 } else { 1 });
+    brc::put_u32(&mut d, 0x30, (width << 16) | (gop_b & 0xffff));
     brc::put_u32(&mut d, 0x34, height);
     brc::put_u32(&mut d, 0x38, ((p.max_qp as u32) << 24) | ((p.min_qp as u32) << 16));
     let bd = bit_depth as u32;
-    brc::put_u32(&mut d, 0x3c, (bd << 16) | (bd << 8));
+    brc::put_u32(&mut d, 0x3c, (bd << 16) | (bd << 8) | b_flag);
     for (i, &w) in brc::dev_thresh(p.buf_size, p.max_bitrate).iter().enumerate() {
         brc::put_u32(&mut d, 0x44 + i * 4, w);
     }
@@ -887,9 +1044,10 @@ fn build_hevc_init_dmem(p: &BrcParams, width: u32, height: u32, bit_depth: u8) -
 fn build_hevc_update_dmem(
     p: &BrcParams,
     frame_num: u32,
-    intra: bool,
+    frame_type: u8,
     poc: i32,
-    ref_poc: Option<i32>,
+    ref0_poc: Option<i32>,
+    ref1_poc: Option<i32>,
     width: u32,
     height: u32,
     slbb_size: u32,
@@ -904,12 +1062,13 @@ fn build_hevc_update_dmem(
     brc::put_u32(&mut d, 0x54, (0x0148 << 16) | 0x00a4);
     brc::put_u32(&mut d, 0x58, (0xffff << 16) | (SLBB_PIC_OFF as u32));
     let cur_p = ((poc as u32) & 0x3f) << 10;
-    let ref_p = ref_poc.map_or(0, |r| ((r as u32) & 0x3f) << 10);
-    brc::put_u32(&mut d, 0x5c, (ref_p << 16) | cur_p);
-    brc::put_u32(&mut d, 0x60, ref_p);
+    let r0_p = ref0_poc.map_or(0, |r| ((r as u32) & 0x3f) << 10);
+    let r1_p = ref1_poc.map_or(0, |r| ((r as u32) & 0x3f) << 10);
+    brc::put_u32(&mut d, 0x5c, (r0_p << 16) | cur_p);
+    brc::put_u32(&mut d, 0x60, r1_p);
     let ctbs = width.div_ceil(64) * height.div_ceil(64);
     let cu_scale = (ctbs / 7).clamp(30, 120);
-    brc::put_u32(&mut d, 0x68, ((if intra { 2u32 } else { 0u32 }) << 24) | (1 << 16) | cu_scale);
+    brc::put_u32(&mut d, 0x68, ((frame_type as u32) << 24) | (1 << 16) | cu_scale);
     brc::put_u32(&mut d, 0x6c, 0x1e01_0101);
     brc::put_u32(&mut d, 0x70, 0x4b28_0200);
     brc::put_u32(&mut d, 0x74, 0xa07d_6761);
