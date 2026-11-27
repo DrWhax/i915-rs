@@ -16,6 +16,9 @@ use crate::error::{Error, Result};
 use crate::hevcenc_tables as tables;
 use crate::surface::{Nv12Layout, TileWrite};
 
+#[path = "hevcenc_headers.rs"]
+pub mod headers;
+
 const HUC_FW_HEVC_BRC_INIT: u32 = 0x8;
 const HUC_FW_HEVC_BRC_UPDATE: u32 = 0x9;
 const STREAM_BYTES_REG: u32 = 0x28a0;
@@ -115,6 +118,12 @@ pub struct HevcEncoder {
     small: [Bo; 2],
     /// Optional HuC bitrate control state (CBR / VBR).
     brc: Option<HevcBrc>,
+    /// Standalone encoder state (used by `submit` / `encode`).
+    qp: u32,
+    keyint: u32,
+    frame_rate: (u32, u32),
+    previous: Option<Reconstruction>,
+    since_idr: u32,
 }
 
 impl HevcEncoder {
@@ -147,6 +156,11 @@ impl HevcEncoder {
             statistics: dev.create_bo(ctbs * 512 + 16384)?,
             small: [dev.create_bo(16384)?, dev.create_bo(16384)?],
             brc: None,
+            qp: 26,
+            keyint: 30,
+            frame_rate: (30, 1),
+            previous: None,
+            since_idr: 0,
             layout,
             quarter,
             eighth,
@@ -155,11 +169,48 @@ impl HevcEncoder {
         })
     }
 
+    /// Sets the quantiser (1..=51) used by standalone [`HevcEncoder::submit`] / [`HevcEncoder::encode`].
+    pub fn set_qp(&mut self, qp: u32) -> Result<()> {
+        if !(1..=51).contains(&qp) {
+            return Err(Error::Invalid("HEVC quantiser"));
+        }
+        self.qp = qp;
+        Ok(())
+    }
+
+    /// Sets the IDR interval (frames) used by standalone [`HevcEncoder::submit`] / [`HevcEncoder::encode`].
+    pub fn set_keyint(&mut self, keyint: u32) -> Result<()> {
+        if keyint == 0 {
+            return Err(Error::Invalid("HEVC keyint"));
+        }
+        self.keyint = keyint;
+        Ok(())
+    }
+
+    /// Sets the frame rate `(num, den)` written into standalone VUI headers.
+    pub fn set_frame_rate(&mut self, frame_rate: (u32, u32)) -> Result<()> {
+        if frame_rate.0 == 0 || frame_rate.1 == 0 {
+            return Err(Error::Invalid("HEVC frame rate"));
+        }
+        self.frame_rate = frame_rate;
+        Ok(())
+    }
+
+    /// Asks for the next standalone frame to be an IDR frame.
+    pub fn force_idr(&mut self) {
+        self.since_idr = 0;
+    }
+
     /// Configures hardware bitrate control (CQP, CBR, or VBR). CBR and VBR
     /// require authenticated HuC firmware (`Device::huc_status() == true`).
     pub fn set_rate_control(&mut self, rc: RateControl, frame_rate: (u32, u32), keyint: u32) -> Result<()> {
         let resolved = rc.resolve(frame_rate, keyint)?;
+        self.frame_rate = frame_rate;
+        self.keyint = keyint;
         let Some(params) = resolved else {
+            if let RateControl::Cqp(qp) = rc {
+                self.qp = qp;
+            }
             self.brc = None;
             return Ok(());
         };
@@ -245,6 +296,76 @@ impl HevcEncoder {
         }
         let map = pending.output.map()?;
         read(&map, count)
+    }
+
+    /// Waits for a submitted frame and returns its Annex B access unit.
+    pub fn finish(&self, pending: Pending) -> Result<Vec<u8>> {
+        self.finish_with(pending, |map, count| {
+            let mut stream = vec![0u8; count];
+            map.read(0, &mut stream)?;
+            Ok(stream)
+        })
+    }
+
+    /// Queues one standalone NV12 frame on the GPU with auto-generated VPS/SPS/PPS
+    /// and slice headers; collect its bitstream with [`HevcEncoder::finish`].
+    pub fn submit(&mut self, nv12: &[u8]) -> Result<Pending> {
+        let source = self.upload(nv12)?;
+        let intra = self.since_idr == 0;
+        let brc = self.brc.is_some();
+        let qp = if brc { 26 } else { self.qp };
+        let mut hdrs = Vec::new();
+        if intra {
+            let stream = headers::Stream {
+                width: self.size.0,
+                height: self.size.1,
+                bit_depth: 8,
+                frame_rate: self.frame_rate,
+                cu_qp_delta: brc,
+            };
+            let mut sets = headers::vps(&stream);
+            sets.extend(headers::sps(&stream));
+            sets.extend(headers::pps(&stream));
+            hdrs.push(Header { bits: sets.len() * 8, data: sets, slice: false });
+        }
+        let poc = self.since_idr as i32;
+        let reference_intra = self.since_idr == 1;
+        let temporal_mvp = !intra && !reference_intra;
+        let (slice_data, slice_bits) = headers::slice_header(intra, self.since_idr, qp as i32, temporal_mvp);
+        hdrs.push(Header { data: slice_data, bits: slice_bits, slice: true });
+        let settings = FrameSettings {
+            intra,
+            qp,
+            poc,
+            reference_poc: poc - 1,
+            temporal_mvp,
+            reference_intra,
+            headers: &hdrs,
+        };
+        let layout = self.layout;
+        let current = self.reconstruction()?;
+        let previous = self.previous.take();
+        let res = self.submit_surface(&source, &layout, &settings, &current, (!intra).then_some(previous.as_ref()).flatten());
+        match res {
+            Ok(pending) => {
+                self.previous = Some(current);
+                self.since_idr += 1;
+                if self.since_idr >= self.keyint {
+                    self.since_idr = 0;
+                }
+                Ok(pending)
+            }
+            Err(e) => {
+                self.previous = previous;
+                Err(e)
+            }
+        }
+    }
+
+    /// Encodes one standalone NV12 frame and returns its HEVC Annex B access unit.
+    pub fn encode(&mut self, nv12: &[u8]) -> Result<Vec<u8>> {
+        let pending = self.submit(nv12)?;
+        self.finish(pending)
     }
 
     /// Encodes one frame as `settings` say, with the headers given put in

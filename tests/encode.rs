@@ -124,3 +124,54 @@ fn h264_huc_cbr_and_vbr_hit_target_bitrate() {
     }
     assert!(cbr_high_bytes > cbr_low_bytes * 2, "CBR bitrate did not scale: {cbr_low_bytes} vs {cbr_high_bytes}");
 }
+
+#[test]
+fn standalone_hevc_encode_cqp_and_brc() {
+    use i915_vdec::brc::RateControl;
+    use i915_vdec::hevcenc::HevcEncoder;
+    use i915_vdec::hevcstream::HevcStreamDecoder;
+
+    let input = fs::read(format!("{CAPTURES}/vp9a/vp9a.sw.yuv")).unwrap();
+    let (width, height) = (352usize, 288usize);
+    let frame_size = width * height * 3 / 2;
+    let frames: Vec<&[u8]> = input.chunks_exact(frame_size).collect();
+
+    // 1. Standalone CQP round-trip through HevcStreamDecoder.
+    let mut enc = HevcEncoder::new(device(), width as u32, height as u32).unwrap();
+    enc.set_qp(24).unwrap();
+    enc.set_keyint(5).unwrap();
+    let mut stream = Vec::new();
+    for f in &frames {
+        stream.extend(enc.encode(f).unwrap());
+    }
+    let decoded = HevcStreamDecoder::new(device()).unwrap().decode(&stream).unwrap();
+    assert_eq!(decoded.len(), frames.len());
+    for (i, (out, orig)) in decoded.iter().zip(&frames).enumerate() {
+        assert_eq!((out.width, out.height), (width as u32, height as u32));
+        let q = psnr(&out.nv12, orig);
+        assert!(q > 35.0, "HEVC standalone CQP frame {i}: {q:.2} dB");
+    }
+
+    // 2. Standalone HuC CBR round-trip when HuC is authenticated.
+    if device().huc_status() {
+        let total = 60usize;
+        let mut enc = HevcEncoder::new(device(), width as u32, height as u32).unwrap();
+        enc.set_rate_control(RateControl::cbr(400_000), (30, 1), 30).unwrap();
+        let mut stream = Vec::new();
+        for i in 0..total {
+            stream.extend(enc.encode(frames[i % frames.len()]).unwrap());
+        }
+        let actual_bps = (stream.len() as f64 * 8.0) / (total as f64 / 30.0);
+        let decoded = HevcStreamDecoder::new(device()).unwrap().decode(&stream).unwrap();
+        assert_eq!(decoded.len(), total);
+        let avg_psnr: f64 = decoded
+            .iter()
+            .enumerate()
+            .map(|(i, out)| psnr(&out.nv12, frames[i % frames.len()]))
+            .sum::<f64>()
+            / total as f64;
+        eprintln!("standalone HEVC CBR 400k: actual={:.1} kbps, avg_psnr={avg_psnr:.2} dB", actual_bps / 1000.0);
+        assert!(avg_psnr > 32.0, "HEVC standalone CBR PSNR too low: {avg_psnr:.2} dB");
+        assert!((250_000.0..=600_000.0).contains(&actual_bps), "HEVC standalone CBR actual {actual_bps:.0} bps");
+    }
+}

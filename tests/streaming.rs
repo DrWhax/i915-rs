@@ -94,6 +94,37 @@ fn push_hands_out_a_few_pictures_at_a_time() {
     assert!(most <= 24, "{most} pictures came out of a single call");
     assert!(calls > 2, "all the input was decoded in one go");
     assert!(out == reference.repeat(8), "output differs from software decode");
+
+    // Same back-pressure guarantee for HevcStreamDecoder.
+    use i915_vdec::hevcenc::HevcEncoder;
+    use i915_vdec::hevcstream::HevcStreamDecoder;
+    let yuv = fs::read(format!("{CAPTURES}/vp9a/vp9a.sw.yuv")).unwrap();
+    let frame_sz = 352 * 288 * 3 / 2;
+    let mut enc = HevcEncoder::new(device(), 352, 288).unwrap();
+    enc.set_keyint(10).unwrap();
+    let mut hevc_stream = Vec::new();
+    for chunk in yuv.chunks_exact(frame_sz) {
+        hevc_stream.extend(enc.encode(chunk).unwrap());
+    }
+    let hevc_repeated = hevc_stream.repeat(4);
+    let mut hdec = HevcStreamDecoder::new(device()).unwrap();
+    let mut h_calls = 0;
+    let mut h_most = 0;
+    let mut h_count = 0;
+    let mut h_pending = hdec.push(&hevc_repeated).unwrap();
+    loop {
+        h_most = h_most.max(h_pending.len());
+        h_calls += 1;
+        h_count += h_pending.len();
+        if !hdec.has_backlog() {
+            break;
+        }
+        h_pending = hdec.push(&[]).unwrap();
+    }
+    h_count += hdec.flush().unwrap().len();
+    assert!(h_most <= 8, "HEVC: {h_most} pictures came out of a single call");
+    assert!(h_calls > 2, "HEVC: all input decoded in one go");
+    assert_eq!(h_count, (yuv.len() / frame_sz) * 4);
 }
 
 /// With the GPU decoding one picture while the CPU reads back the one

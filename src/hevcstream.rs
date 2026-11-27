@@ -17,6 +17,9 @@ use std::rc::Rc;
 
 /// Largest NAL unit taken in.
 const MAX_NAL_BYTES: usize = 64 << 20;
+/// Stop decoding once this many pictures are ready to hand out (back-pressure
+/// matching H.264 and AV1 stream decoders).
+const MAX_READY: usize = 4;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Marking {
@@ -75,6 +78,10 @@ pub struct HevcStreamDecoder {
     output: Vec<Frame>,
     dropped: usize,
     buffer: Vec<u8>,
+    /// Complete NAL units waiting to be decoded when `output` already holds
+    /// enough pictures (`MAX_READY`).
+    backlog: Vec<u8>,
+    backlog_at: usize,
 }
 
 impl HevcStreamDecoder {
@@ -96,12 +103,17 @@ impl HevcStreamDecoder {
             output: Vec::new(),
             dropped: 0,
             buffer: Vec::new(),
+            backlog: Vec::new(),
+            backlog_at: 0,
         })
     }
 
     /// Decodes a whole stream.
     pub fn decode(&mut self, stream: &[u8]) -> Result<Vec<Frame>> {
         let mut frames = self.push(stream)?;
+        while self.has_backlog() {
+            frames.extend(self.push(&[])?);
+        }
         frames.extend(self.flush()?);
         Ok(frames)
     }
@@ -123,29 +135,66 @@ impl HevcStreamDecoder {
         self.dropped
     }
 
-    /// Feeds the next bytes of the stream, cut anywhere; returns the
-    /// pictures that are ready.
+    /// Feeds the next bytes of the stream, cut anywhere; returns a few ready
+    /// pictures at a time. While [`HevcStreamDecoder::has_backlog`] is true,
+    /// call `push(&[])` to drain remaining decoded pictures before feeding more.
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<Frame>> {
-        if self.buffer.len() + data.len() > MAX_NAL_BYTES {
+        if self.buffer.len().saturating_add(data.len()) > MAX_NAL_BYTES
+            || self.backlog.len().saturating_sub(self.backlog_at) > 4 * MAX_NAL_BYTES
+        {
             self.buffer.clear();
-            return Err(Error::Invalid("HEVC NAL unit too large"));
+            return Err(Error::Invalid("HEVC NAL unit too large, or input fed without collecting output"));
         }
         // Everything up to the last start code is whole NAL units. (Only
         // the new bytes can hold a start code not seen before.)
         let from = self.buffer.len().saturating_sub(2);
         self.buffer.extend_from_slice(data);
-        let Some(last) = self.buffer[from..].windows(3).rposition(|w| w == [0, 0, 1]).map(|at| from + at) else {
-            return Ok(Vec::new());
-        };
-        let whole: Vec<u8> = self.buffer.drain(..last).collect();
-        for nal in h264::nal_units(&whole) {
-            self.nal(nal)?;
+        if let Some(last) = self.buffer[from..].windows(3).rposition(|w| w == [0, 0, 1]).map(|at| from + at) {
+            let rest = self.buffer.split_off(last);
+            let complete = std::mem::replace(&mut self.buffer, rest);
+            self.backlog.drain(..self.backlog_at);
+            self.backlog_at = 0;
+            self.backlog.extend_from_slice(&complete);
         }
+        self.work_off_backlog(MAX_READY)?;
         Ok(std::mem::take(&mut self.output))
+    }
+
+    /// True while complete NAL units are waiting to be decoded because enough
+    /// pictures were ready: call `push(&[])` to continue.
+    pub fn has_backlog(&self) -> bool {
+        self.backlog_at < self.backlog.len()
+    }
+
+    /// Decodes NAL units from the backlog until `limit` pictures are ready.
+    fn work_off_backlog(&mut self, limit: usize) -> Result<()> {
+        let backlog = std::mem::take(&mut self.backlog);
+        let mut at = self.backlog_at;
+        let mut result = Ok(());
+        while at < backlog.len() && self.output.len() < limit {
+            let Some(nal) = h264::nal_units(&backlog[at..]).next() else {
+                at = backlog.len();
+                break;
+            };
+            let end = nal.as_ptr() as usize + nal.len() - backlog.as_ptr() as usize;
+            result = self.nal(nal);
+            at = end;
+            if result.is_err() {
+                break;
+            }
+        }
+        self.backlog = backlog;
+        self.backlog_at = at;
+        if self.backlog_at == self.backlog.len() {
+            self.backlog.clear();
+            self.backlog_at = 0;
+        }
+        result
     }
 
     /// The pictures still to come when the input has ended.
     pub fn flush(&mut self) -> Result<Vec<Frame>> {
+        self.work_off_backlog(usize::MAX)?;
         let rest = std::mem::take(&mut self.buffer);
         for nal in h264::nal_units(&rest) {
             self.nal(nal)?;

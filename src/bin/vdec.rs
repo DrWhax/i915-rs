@@ -119,6 +119,11 @@ fn run() -> Res<()> {
                 for f in write(hevc.push(&buf)?)? {
                     hevc.recycle(f);
                 }
+                while hevc.has_backlog() {
+                    for f in write(hevc.push(&[])?)? {
+                        hevc.recycle(f);
+                    }
+                }
                 buf.clear();
                 if !fill(&mut input, &mut buf, 1)? {
                     break;
