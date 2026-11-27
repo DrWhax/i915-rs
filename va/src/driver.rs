@@ -914,7 +914,7 @@ impl Driver {
             }
             self.encoder = Some(H264Encoder::with_context(self.dev.clone(), self.ctx.clone(), width, height, qp, 1, (30, 1))?);
         }
-        let Some(encoder) = self.encoder.as_ref() else { return Err(Invalid("no encoder")) };
+        let Some(encoder) = self.encoder.as_mut() else { return Err(Invalid("no encoder")) };
         let (source_bo, source_layout) = Self::encode_source(self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?)?;
         let previous = match intra {
             true => None,

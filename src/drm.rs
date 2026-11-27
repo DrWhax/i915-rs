@@ -248,6 +248,15 @@ impl Device {
         Ok(ran)
     }
 
+    /// True when the kernel driver reports that HuC firmware is loaded and
+    /// authenticated (required for hardware bitrate control).
+    pub fn huc_status(&self) -> bool {
+        match &self.0.backend {
+            Backend::I915 { file, .. } => sys::getparam(file.as_fd(), sys::PARAM_HUC_STATUS).unwrap_or(0) == 1,
+            Backend::Native(_) => false,
+        }
+    }
+
     /// True through i915, which shares the GPU and does its own hang
     /// recovery and confinement; false when this project's own driver
     /// (native or i915-vdec) is in charge.

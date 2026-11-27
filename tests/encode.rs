@@ -67,3 +67,60 @@ fn odd_sizes_and_bad_settings() {
     assert_eq!(decoded.len(), 1);
     assert_eq!((decoded[0].width, decoded[0].height), (200, 120));
 }
+
+#[test]
+fn h264_huc_cbr_and_vbr_hit_target_bitrate() {
+    use i915_vdec::brc::RateControl;
+    let dev = device();
+    if !dev.huc_status() {
+        return;
+    }
+    let input = fs::read(format!("{CAPTURES}/vp9a/vp9a.sw.yuv")).unwrap();
+    let (width, height) = (352usize, 288usize);
+    let frame_size = width * height * 3 / 2;
+    let frames: Vec<&[u8]> = input.chunks_exact(frame_size).collect();
+    // Loop the clip to 60 frames (2 seconds at 30 fps) so BRC settles cleanly.
+    let total_frames = 60usize;
+    let fps = (30u32, 1u32);
+
+    let mut cbr_low_bytes = 0usize;
+    let mut cbr_high_bytes = 0usize;
+    for (label, rc) in [
+        ("cbr_300k", RateControl::cbr(300_000)),
+        ("cbr_1200k", RateControl::cbr(1_200_000)),
+        ("vbr_600k", RateControl::vbr(600_000, 1_200_000)),
+    ] {
+        let mut enc = H264Encoder::new(device(), width as u32, height as u32, 26, 30, fps).unwrap();
+        enc.set_rate_control(rc, fps, 30).unwrap();
+        let mut stream = Vec::new();
+        for i in 0..total_frames {
+            stream.extend(enc.encode(frames[i % frames.len()]).unwrap());
+        }
+        let actual_bps = (stream.len() as f64 * 8.0) / (total_frames as f64 / 30.0);
+        let decoded = Decoder::new(device()).unwrap().decode(&stream).unwrap();
+        assert_eq!(decoded.len(), total_frames, "{label}: frame count mismatch");
+        let avg_psnr: f64 = decoded
+            .iter()
+            .enumerate()
+            .map(|(i, out)| psnr(&out.nv12, frames[i % frames.len()]))
+            .sum::<f64>()
+            / total_frames as f64;
+        eprintln!("{label}: actual={:.1} kbps, avg_psnr={avg_psnr:.2} dB", actual_bps / 1000.0);
+        assert!(avg_psnr > 28.0, "{label}: PSNR too low ({avg_psnr:.2} dB)");
+        match label {
+            "cbr_300k" => {
+                cbr_low_bytes = stream.len();
+                assert!((180_000.0..=450_000.0).contains(&actual_bps), "{label}: actual {actual_bps:.0} bps");
+            }
+            "cbr_1200k" => {
+                cbr_high_bytes = stream.len();
+                assert!((800_000.0..=1_600_000.0).contains(&actual_bps), "{label}: actual {actual_bps:.0} bps");
+            }
+            "vbr_600k" => {
+                assert!((350_000.0..=1_200_000.0).contains(&actual_bps), "{label}: actual {actual_bps:.0} bps");
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert!(cbr_high_bytes > cbr_low_bytes * 2, "CBR bitrate did not scale: {cbr_low_bytes} vs {cbr_high_bytes}");
+}

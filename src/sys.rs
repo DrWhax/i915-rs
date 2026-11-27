@@ -24,6 +24,7 @@ const fn iowr<T>(nr: u32) -> u32 {
 pub const PARAM_CHIPSET_ID: i32 = 4;
 pub const PARAM_HAS_BSD: i32 = 10;
 pub const PARAM_HAS_EXEC_SOFTPIN: i32 = 37;
+pub const PARAM_HUC_STATUS: i32 = 42;
 
 pub const EXEC_RENDER: u64 = 1;
 pub const EXEC_BSD: u64 = 2;

@@ -12,6 +12,7 @@ pub mod av1dec;
 pub mod avc;
 pub mod avp;
 pub mod batch;
+pub mod brc;
 pub mod decoder;
 pub mod dpb;
 pub mod drm;
