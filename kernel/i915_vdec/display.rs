@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust Intel Gen12 (Tiger Lake) eDP-1 display driver:
-//! - Hardware state readback & zero-flicker boot mode inheritance
-//! - Full cold eDP-1 bringup (power wells, PPS, DPLL0, Combo PHY A, DP AUX link
-//!   training, Transcoder A, Pipe A watermarks/DDB, PCH PWM backlight)
-//! - Native DP AUX CH A + I2C-over-AUX EDID reader
-//! - Ping-pong GGTT scanout mapping supporting Linear, X-tiled, and Y-tiled BOs
-//! - Hardware Pipe A vblank interrupts and `/sys/class/backlight/intel_backlight`
+//! Pure-Rust Intel Gen12 (Tiger Lake) dual-pipe display driver:
+//! - Pipe 0 (Pipe A / DDI A / DPLL0 / DBUF Slice 0): `eDP-1` internal panel
+//!   - Live DP AUX CH A 128-byte EDID + DPCD link training (2.7 Gbps HBR x 2)
+//!   - Zero-flicker boot mode inheritance & PCH PWM backlight
+//! - Pipe 1 (Pipe B / DDI B / DPLL1 / DBUF Slice 1): `HDMI-A-1` external output
+//!   - Live PCH GMBUS I2C 128/256-byte EDID reader (including CEA-861 block)
+//!   - General Combo PHY WRPLL / DPLL1 clock synthesizer (incl. TGL WA #22010492432)
+//!   - Live PCH HPD detection & hotplug interrupts (`SHOTPLUG_CTL_DDI` / `SDEISR`)
+//! - Per-pipe ping-pong GGTT scanout (Linear, X-tiled, Y-tiled, legacy `SET_TILING`)
+//! - Lockless-from-Mutex `SpinLockIrq` hardware vblank IRQs for both pipes
+//! - Full bare-metal S0ix/S3 suspend & resume restoration
 
 use kernel::{
     device::{
@@ -19,8 +23,11 @@ use kernel::{
             DisplayCallbacks,
             ModeTiming,
             ScanoutPlane,
+            MODE_FLAG_PHSYNC,
+            MODE_FLAG_PVSYNC,
             MOD_INTEL_X_TILED,
-            MOD_INTEL_Y_TILED, //
+            MOD_INTEL_Y_TILED,
+            NUM_PIPES, //
         }, //
     },
     io::Io,
@@ -50,45 +57,90 @@ use crate::{
     }, //
 };
 
-// Display GGTT reservation:
+// Display GGTT reservation (192 MiB at low GGTT, well below GT `GGTT_BASE = 0x8000_0000`):
 //   [0x0000_0000 .. 0x0100_0000) : 16 MiB preserved for UEFI GOP until first KMS flip
-//   [0x0100_0000 .. 0x0340_0000) : 36 MiB scanout ping-pong slot 0
-//   [0x0340_0000 .. 0x0580_0000) : 36 MiB scanout ping-pong slot 1
-pub(crate) const DISPLAY_GGTT_END_PAGE: usize = 0x0600_0000 >> 12;
-const SCANOUT_SLOTS: [u32; 2] = [0x0100_0000, 0x0340_0000];
+//   [0x0100_0000 .. 0x0580_0000) : Pipe A (eDP-1) ping-pong slots (2 x 36 MiB)
+//   [0x0600_0000 .. 0x0a80_0000) : Pipe B (HDMI-A-1) ping-pong slots (2 x 36 MiB)
+pub(crate) const DISPLAY_GGTT_END_PAGE: usize = 0x0c00_0000 >> 12;
+const SCANOUT_SLOTS: [[u32; 2]; NUM_PIPES] = [
+    [0x0100_0000, 0x0340_0000],
+    [0x0600_0000, 0x0840_0000],
+];
 const SCANOUT_SLOT_BYTES: usize = 36 << 20;
 
-// Power wells & clocks.
+// Power wells, DBUF slices, & clocks.
+const DBUF_CTL_S0: usize = 0x45008;
+const DBUF_CTL_S1: usize = 0x44fe8;
 const PWR_WELL_CTL2: usize = 0x45404;
 const ICL_PWR_WELL_CTL_AUX2: usize = 0x45444;
 const ICL_PWR_WELL_CTL_DDI2: usize = 0x45454;
 const DPLL0_ENABLE: usize = 0x46010;
+const DPLL1_ENABLE: usize = 0x46014;
 const TRANS_CLK_SEL_A: usize = 0x46140;
+const TRANS_CLK_SEL_B: usize = 0x46144;
 const DPCLKA_CFGCR0: usize = 0x164280;
 const TGL_DPLL0_CFGCR0: usize = 0x164284;
 const TGL_DPLL0_CFGCR1: usize = 0x164288;
+const TGL_DPLL1_CFGCR0: usize = 0x16428c;
+const TGL_DPLL1_CFGCR1: usize = 0x164290;
 
-// Display interrupts.
+// Display & PCH hotplug interrupts.
 pub(crate) const GEN11_DISPLAY_INT_CTL: usize = 0x44200;
 pub(crate) const GEN11_DISPLAY_IRQ_ENABLE: u32 = 1 << 31;
+pub(crate) const GEN11_DE_PCH_IRQ: u32 = 1 << 23;
+pub(crate) const GEN11_DE_PIPE_B_IRQ: u32 = 1 << 17;
 pub(crate) const GEN11_DE_PIPE_A_IRQ: u32 = 1 << 16;
-pub(crate) const GEN8_DE_PIPE_IMR_A: usize = 0x44404;
-pub(crate) const GEN8_DE_PIPE_IIR_A: usize = 0x44408;
-pub(crate) const GEN8_DE_PIPE_IER_A: usize = 0x4440c;
+pub(crate) const GEN8_DE_PIPE_IMR_BASE: usize = 0x44404;
+pub(crate) const GEN8_DE_PIPE_IIR_BASE: usize = 0x44408;
+pub(crate) const GEN8_DE_PIPE_IER_BASE: usize = 0x4440c;
 pub(crate) const GEN8_PIPE_VBLANK: u32 = 1 << 0;
+pub(crate) const SDEISR: usize = 0xc4000;
+pub(crate) const SDEIMR: usize = 0xc4004;
+pub(crate) const SDEIIR: usize = 0xc4008;
+pub(crate) const SDEIER: usize = 0xc400c;
+pub(crate) const SHOTPLUG_CTL_DDI: usize = 0xc4030;
+pub(crate) const SDE_DDI_B_HPD: u32 = 1 << 17;
 
-// Combo PHY A & DDI A.
+// PCH GMBUS (I2C for HDMI EDID / SCDC).
+const GMBUS0: usize = 0xc5100;
+const GMBUS1: usize = 0xc5104;
+const GMBUS2: usize = 0xc5108;
+const GMBUS3: usize = 0xc510c;
+const GMBUS5: usize = 0xc5120;
+const GMBUS_PIN_DDI_B: u32 = 2;
+const GMBUS_SW_CLR_INT: u32 = 1 << 31;
+const GMBUS_SW_RDY: u32 = 1 << 30;
+const GMBUS_CYCLE_WAIT: u32 = 1 << 25;
+const GMBUS_CYCLE_INDEX: u32 = 2 << 25;
+const GMBUS_CYCLE_STOP: u32 = 4 << 25;
+const GMBUS_INUSE: u32 = 1 << 15;
+const GMBUS_HW_WAIT_PHASE: u32 = 1 << 14;
+const GMBUS_HW_RDY: u32 = 1 << 11;
+const GMBUS_SATOER: u32 = 1 << 10;
+const GMBUS_ACTIVE: u32 = 1 << 9;
+
+// Combo PHY A (0x162000) & Combo PHY B (0x6c000), plus DDI A/B.
 const PORT_CL_DW10_A: usize = 0x162028;
 const PORT_TX_DW2_GRP_A: usize = 0x162688;
 const PORT_TX_DW4_GRP_A: usize = 0x162690;
 const PORT_TX_DW5_GRP_A: usize = 0x162694;
 const PORT_TX_DW7_GRP_A: usize = 0x16269c;
 const PORT_TX_DW8_GRP_A: usize = 0x1626a0;
+const PORT_CL_DW10_B: usize = 0x6c028;
+const PORT_TX_DW2_GRP_B: usize = 0x6c688;
+const PORT_TX_DW4_GRP_B: usize = 0x6c690;
+const PORT_TX_DW5_GRP_B: usize = 0x6c694;
+const PORT_TX_DW7_GRP_B: usize = 0x6c69c;
+const PORT_TX_DW8_GRP_B: usize = 0x6c6a0;
 const DDI_BUF_CTL_A: usize = 0x64000;
+const DDI_BUF_CTL_B: usize = 0x64100;
 const DPA_AUX_CH_CTL: usize = 0x64010;
 const DPA_AUX_CH_DATA1: usize = 0x64014;
 
-// Transcoder A & Pipe A.
+// Per-pipe Transcoder / Pipe / Plane register offsets (Pipe B = Pipe A + 0x1000).
+const fn pipe_reg(base_a: usize, pipe: usize) -> usize {
+    base_a + pipe * 0x1000
+}
 const TRANS_HTOTAL_A: usize = 0x60000;
 const TRANS_HBLANK_A: usize = 0x60004;
 const TRANS_HSYNC_A: usize = 0x60008;
@@ -109,7 +161,7 @@ const PIPE_MISC_A: usize = 0x70030;
 const PIPE_FRMCOUNT_A: usize = 0x70040;
 const PIPE_GAMMA_MODE_A: usize = 0x70480;
 
-// Primary Plane 1A.
+// Primary Plane 1 (Pipe A = 0x70180.., Pipe B = 0x71180..).
 const PLANE_CTL_1_A: usize = 0x70180;
 const PLANE_STRIDE_1_A: usize = 0x70188;
 const PLANE_POS_1_A: usize = 0x7018c;
@@ -143,22 +195,81 @@ const DP_TP_PAT2: u32 = 1 << 8;
 const DP_TP_IDLE: u32 = 2 << 8;
 const DP_TP_NORMAL: u32 = 3 << 8;
 
-/// Saved/fallback backlight settings and active scanout buffer state.
-struct DisplayInner {
-    // SAFETY invariant: `bar` and `pdev` are only ever dereferenced while `Some`
-    // in `DisplayBridge::inner`, which `DisplayBridge::detach` clears under its
-    // mutex before the PCI device binding `'bound` ends.
-    bar: Arc<Bar0<'static>>,
-    pdev: *const pci::Device<Bound>,
-    fallback: ModeTiming,
-    pwm_freq: u32,
-    pwm_duty: u32,
-    next_slot: usize,
-    active_bo: Option<ARef<Bo>>,
-    prev_bo: Option<ARef<Bo>>,
-    last_plane: Option<LastPlane>,
-    pipe_enabled: bool,
-    cached_edid: Option<[u8; 128]>,
+/// Computes Tiger Lake Combo PHY HDMI DPLL `(cfgcr0, cfgcr1)` for `clock_khz`
+/// (exact port of Linux `icl_calc_wrpll` + Display WA #22010492432 for 38.4 MHz refclk).
+fn calc_tgl_hdmi_dpll(clock_khz: u32) -> Option<(u32, u32)> {
+    // 38.4 MHz XTAL is divided by 2 internally by the Combo PHY DPLL.
+    const REF_KHZ: u64 = 19_200;
+    const DCO_MIN: u64 = 7_998_000;
+    const DCO_MAX: u64 = 10_000_000;
+    const DCO_MID: u64 = (DCO_MIN + DCO_MAX) / 2;
+    const DIVIDERS: [u32; 46] = [
+        2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 30, 32, 36, 40, 42, 44, 48, 50, 52, 54, 56, 60,
+        64, 66, 68, 70, 72, 76, 78, 80, 84, 88, 90, 92, 96, 98, 100, 102, 3, 5, 7, 9, 15, 21,
+    ];
+
+    let afe_clock = (clock_khz as u64) * 5;
+    let mut best_div = 0u32;
+    let mut best_dco = 0u64;
+    let mut best_cent = u64::MAX;
+
+    for &div in &DIVIDERS {
+        let dco = afe_clock * (div as u64);
+        if (DCO_MIN..=DCO_MAX).contains(&dco) {
+            let cent = dco.abs_diff(DCO_MID);
+            if cent < best_cent {
+                best_cent = cent;
+                best_div = div;
+                best_dco = dco;
+            }
+        }
+    }
+    if best_div == 0 {
+        return None;
+    }
+
+    let (pdiv, qdiv, kdiv) = if best_div % 2 == 0 {
+        if best_div == 2 {
+            (2u32, 1u32, 1u32)
+        } else if best_div % 4 == 0 {
+            (2, best_div / 4, 2)
+        } else if best_div % 6 == 0 {
+            (3, best_div / 6, 2)
+        } else if best_div % 5 == 0 {
+            (5, best_div / 10, 2)
+        } else {
+            (7, best_div / 14, 2)
+        }
+    } else if matches!(best_div, 3 | 5 | 7) {
+        (best_div, 1, 1)
+    } else {
+        (best_div / 3, 1, 3)
+    };
+
+    let pdiv_enc = match pdiv {
+        2 => 1u32,
+        3 => 2,
+        5 => 4,
+        7 => 8,
+        _ => return None,
+    };
+    let kdiv_enc = match kdiv {
+        1 => 1u32,
+        2 => 2,
+        3 => 4,
+        _ => return None,
+    };
+    let qdiv_mode = if qdiv == 1 { 0u32 } else { 1u32 };
+
+    let dco_q15 = (best_dco << 15) / REF_KHZ;
+    let dco_int = (dco_q15 >> 15) as u32 & 0x3ff;
+    let raw_frac = (dco_q15 & 0x7fff) as u32;
+    // Display WA #22010492432 (TGL with 38.4 MHz refclk): halve fractional divider.
+    let dco_frac = raw_frac.div_ceil(2) & 0x7fff;
+
+    let cfgcr0 = (dco_frac << 10) | dco_int;
+    let cfgcr1 = (qdiv << 10) | (qdiv_mode << 9) | (kdiv_enc << 6) | (pdiv_enc << 2);
+    Some((cfgcr0, cfgcr1))
 }
 
 #[derive(Clone)]
@@ -170,11 +281,76 @@ struct LastPlane {
     modifier: u64,
     src_x: u32,
     src_y: u32,
+    dst_w: u32,
+    dst_h: u32,
+}
+
+struct PipeState {
+    mode: ModeTiming,
+    next_slot: usize,
+    active_bo: Option<ARef<Bo>>,
+    prev_bo: Option<ARef<Bo>>,
+    last_plane: Option<LastPlane>,
+    enabled: bool,
+}
+
+impl PipeState {
+    fn new(mode: ModeTiming) -> Self {
+        Self {
+            mode,
+            next_slot: 0,
+            active_bo: None,
+            prev_bo: None,
+            last_plane: None,
+            enabled: false,
+        }
+    }
+}
+
+/// Hardware state protected by `DisplayBridge`'s sleeping mutex (modeset, EDID,
+/// plane GGTT updates, backlight).
+struct DisplayInner {
+    bar: Arc<Bar0<'static>>,
+    pdev: *const pci::Device<Bound>,
+    pipes: [PipeState; NUM_PIPES],
+    pwm_freq: u32,
+    pwm_duty: u32,
+    cached_edp_edid: Option<[u8; 128]>,
 }
 
 // SAFETY: `DisplayInner` is exclusively accessed under `DisplayBridge`'s mutex,
 // and `pdev` is only used while the PCI device is bound (cleared by `detach`).
 unsafe impl Send for DisplayInner {}
+
+const DEFAULT_EDP_MODE: ModeTiming = ModeTiming {
+    clock_khz: 152_840,
+    hdisplay: 1920,
+    hsync_start: 1968,
+    hsync_end: 2000,
+    htotal: 2250,
+    vdisplay: 1080,
+    vsync_start: 1083,
+    vsync_end: 1089,
+    vtotal: 1132,
+    width_mm: 293,
+    height_mm: 165,
+    flags: 0,
+};
+
+const DEFAULT_HDMI_MODE: ModeTiming = ModeTiming {
+    clock_khz: 148_500,
+    hdisplay: 1920,
+    hsync_start: 2008,
+    hsync_end: 2052,
+    htotal: 2200,
+    vdisplay: 1080,
+    vsync_start: 1084,
+    vsync_end: 1089,
+    vtotal: 1125,
+    width_mm: 530,
+    height_mm: 300,
+    flags: MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+};
 
 impl DisplayInner {
     fn rd(&self, reg: usize) -> u32 {
@@ -200,16 +376,15 @@ impl DisplayInner {
         unsafe { (*self.pdev).as_ref() }
     }
 
-    /// Reads live Pipe A timings if already active, else returns 1920x1080@60Hz.
-    fn detect_initial_mode(&mut self) {
-        let conf = self.rd(TRANS_CONF_A);
+    /// Reads live Pipe A timings/backlight if already active, and arms DDI B PCH HPD.
+    fn detect_initial_state(&mut self) {
         let freq = self.rd(BXT_BLC_PWM_FREQ1);
         let duty = self.rd(BXT_BLC_PWM_DUTY1);
         if freq > 0 && freq != 0xffff_ffff {
             self.pwm_freq = freq;
             self.pwm_duty = if duty > 0 && duty <= freq { duty } else { freq / 2 };
         }
-        if conf & (1 << 31) != 0 {
+        if (self.rd(TRANS_CONF_A) & (1 << 31)) != 0 {
             let ht = self.rd(TRANS_HTOTAL_A);
             let hs = self.rd(TRANS_HSYNC_A);
             let vt = self.rd(TRANS_VTOTAL_A);
@@ -224,7 +399,7 @@ impl DisplayInner {
             let vsync_end = (((vs >> 16) & 0x1fff) + 1) as u16;
             if hdisplay >= 640 && vdisplay >= 480 && htotal > hdisplay && vtotal > vdisplay {
                 let clock_khz = (htotal as u32 * vtotal as u32 * 60) / 1000;
-                self.fallback = ModeTiming {
+                self.pipes[0].mode = ModeTiming {
                     clock_khz,
                     hdisplay,
                     hsync_start,
@@ -236,25 +411,42 @@ impl DisplayInner {
                     vtotal,
                     width_mm: 293,
                     height_mm: 165,
+                    flags: 0,
                 };
-                self.pipe_enabled = true;
+                self.pipes[0].enabled = true;
             }
         }
+        // Enable PCH HPD detection on DDI B (HDMI-A-1).
+        self.enable_hpd_ddi_b();
     }
 
-    fn ensure_aux_power(&self) {
-        // Ensure PG1/2/3 and AUX A power well are awake for DP AUX transfers.
+    fn enable_hpd_ddi_b(&self) {
+        let ctl = self.rd(SHOTPLUG_CTL_DDI);
+        // Clear any pending DDI B HPD status (bits 5:4) and enable DDI B HPD (bit 7).
+        self.wr(SHOTPLUG_CTL_DDI, (ctl & !(0x3 << 4)) | (0x8 << 4) | (0x3 << 4));
+        self.wr(SDEIIR, SDE_DDI_B_HPD);
+        let ier = self.rd(SDEIER) | SDE_DDI_B_HPD;
+        self.wr(SDEIER, ier);
+        let imr = self.rd(SDEIMR) & !SDE_DDI_B_HPD;
+        self.wr(SDEIMR, imr);
+        self.wr(GEN11_DISPLAY_INT_CTL, GEN11_DISPLAY_IRQ_ENABLE);
+    }
+
+    fn ensure_core_power_wells(&self) {
         let pw = self.rd(PWR_WELL_CTL2);
         if (pw & 0x3f) != 0x3f {
             self.wr(PWR_WELL_CTL2, pw | 0x2a);
             let _ = self.wait_bits(PWR_WELL_CTL2, 0x15, 0x15, 50);
         }
+    }
+
+    fn ensure_aux_a_power(&self) {
+        self.ensure_core_power_wells();
         let aux_pw = self.rd(ICL_PWR_WELL_CTL_AUX2);
         if (aux_pw & 0x3) != 0x3 {
             self.wr(ICL_PWR_WELL_CTL_AUX2, aux_pw | 0x2);
             let _ = self.wait_bits(ICL_PWR_WELL_CTL_AUX2, 0x1, 0x1, 20);
         }
-        // If panel power is off, force AUX VDD temporarily so EDID/DPCD work.
         if (self.rd(PP_STATUS) & (1 << 31)) == 0 {
             let pp = self.rd(PP_CONTROL);
             if (pp & (1 << 3)) == 0 {
@@ -264,14 +456,12 @@ impl DisplayInner {
         }
     }
 
-    /// Performs one raw DP AUX CH A transaction (`msg` up to 20 bytes), returning
-    /// the number of reply bytes written into `reply`.
+    /// Raw DP AUX CH A transaction (up to 20 bytes).
     fn aux_xfer(&self, msg: &[u8], reply: &mut [u8; 20]) -> Option<usize> {
         if msg.is_empty() || msg.len() > 20 {
             return None;
         }
-        self.ensure_aux_power();
-        // Wait for any previous transaction to finish.
+        self.ensure_aux_a_power();
         if !self.wait_bits(DPA_AUX_CH_CTL, AUX_SEND_BUSY, 0, 10) {
             return None;
         }
@@ -285,7 +475,6 @@ impl DisplayInner {
             }
             self.wr(DPA_AUX_CH_DATA1 + i * 4, word);
         }
-        // Sync pulses = 18 (17), FW sync pulses = 18 (17) -> 0x23f; clear sticky status bits.
         let ctl = AUX_SEND_BUSY
             | AUX_DONE
             | AUX_TIMEOUT_ERR
@@ -300,13 +489,11 @@ impl DisplayInner {
             return None;
         }
         let status = self.rd(DPA_AUX_CH_CTL);
-        // Clear done/error sticky bits.
         self.wr(DPA_AUX_CH_CTL, status & (AUX_DONE | AUX_TIMEOUT_ERR | AUX_RECV_ERR));
         if (status & (AUX_TIMEOUT_ERR | AUX_RECV_ERR)) != 0 || (status & AUX_DONE) == 0 {
             return None;
         }
-        let recv_len = ((status >> 20) & 0x1f) as usize;
-        let count = recv_len.min(20);
+        let count = (((status >> 20) & 0x1f) as usize).min(20);
         for i in 0..5 {
             let word = self.rd(DPA_AUX_CH_DATA1 + i * 4);
             for b in 0..4 {
@@ -364,14 +551,13 @@ impl DisplayInner {
         false
     }
 
-    /// Reads 128-byte EDID over I2C-over-AUX (I2C address 0x50).
-    fn read_edid_aux(&mut self, out: &mut [u8; 128]) -> bool {
-        if let Some(cached) = self.cached_edid {
-            *out = cached;
-            return true;
+    /// Reads 128-byte EDID over DP AUX CH A (I2C-over-AUX 0x50).
+    fn read_edid_aux(&mut self, out: &mut [u8; 256]) -> usize {
+        if let Some(cached) = self.cached_edp_edid {
+            out[..128].copy_from_slice(&cached);
+            return 128;
         }
         let mut reply = [0u8; 20];
-        // Write EDID offset 0x00 with MOT=1 (cmd 0x40).
         let set_off = [0x40u8, 0x00, 0x50, 0x00, 0x00];
         let mut ok = false;
         for _ in 0..8 {
@@ -384,13 +570,12 @@ impl DisplayInner {
             fsleep(Delta::from_millis(1));
         }
         if !ok {
-            return false;
+            return 0;
         }
         let mut buf = [0u8; 128];
         let mut pos = 0usize;
         while pos < 128 {
             let chunk = (128 - pos).min(16);
-            // I2C read with MOT=1 until last chunk.
             let hdr = if pos + chunk < 128 { 0x50u8 } else { 0x10u8 };
             let req = [hdr, 0x00, 0x50, (chunk - 1) as u8];
             let mut got = false;
@@ -407,44 +592,179 @@ impl DisplayInner {
                 fsleep(Delta::from_millis(1));
             }
             if !got {
-                return false;
+                return 0;
             }
         }
-        // Validate EDID header & checksum.
         const EDID_HDR: [u8; 8] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
         let sum = buf.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
         if buf[..8] != EDID_HDR || sum != 0 {
+            return 0;
+        }
+        self.cached_edp_edid = Some(buf);
+        out[..128].copy_from_slice(&buf);
+        128
+    }
+
+    /// Clears a wedged or NAK'd GMBUS controller back to idle.
+    fn gmbus_reset(&self) {
+        self.wr(GMBUS1, GMBUS_SW_CLR_INT);
+        self.wr(GMBUS1, 0);
+        self.wr(GMBUS0, 0);
+        self.wr(GMBUS2, GMBUS_INUSE);
+    }
+
+    /// Performs a PCH GMBUS I2C indexed read (`len` bytes from `addr` at `offset`) on `pin`.
+    /// Follows Intel's two-phase sequence: `INDEX | WAIT` transfer -> wait `HW_WAIT_PHASE` -> `STOP`.
+    fn gmbus_read(&self, pin: u32, addr: u8, offset: u8, out: &mut [u8]) -> bool {
+        if out.is_empty() || out.len() > 256 {
             return false;
         }
-        self.cached_edid = Some(buf);
-        *out = buf;
+        self.ensure_core_power_wells();
+        self.gmbus_reset();
+        self.wr(GMBUS5, 0);
+        self.wr(GMBUS0, pin); // 100 kHz = 0 << 8
+
+        let cmd = GMBUS_SW_RDY
+            | GMBUS_CYCLE_INDEX
+            | GMBUS_CYCLE_WAIT
+            | ((out.len() as u32) << 16)
+            | ((offset as u32) << 8)
+            | ((addr as u32) << 1)
+            | 1; // READ
+        self.wr(GMBUS1, cmd);
+
+        let mut pos = 0usize;
+        while pos < out.len() {
+            let mut ready = false;
+            for _ in 0..500 {
+                let st = self.rd(GMBUS2);
+                if (st & GMBUS_SATOER) != 0 {
+                    self.gmbus_reset();
+                    return false;
+                }
+                if (st & GMBUS_HW_RDY) != 0 {
+                    ready = true;
+                    break;
+                }
+                fsleep(Delta::from_micros(100));
+            }
+            if !ready {
+                self.gmbus_reset();
+                return false;
+            }
+            let word = self.rd(GMBUS3);
+            for b in 0..4 {
+                if pos < out.len() {
+                    out[pos] = ((word >> (8 * b)) & 0xff) as u8;
+                    pos += 1;
+                }
+            }
+        }
+        let _ = self.wait_bits(GMBUS2, GMBUS_HW_WAIT_PHASE, GMBUS_HW_WAIT_PHASE, 20);
+        self.wr(GMBUS1, GMBUS_CYCLE_STOP | GMBUS_SW_RDY);
+        let _ = self.wait_bits(GMBUS2, GMBUS_ACTIVE, 0, 20);
+        self.wr(GMBUS0, 0);
+        self.wr(GMBUS2, GMBUS_INUSE);
         true
     }
 
-    fn program_watermarks_and_ddb(&self) {
-        // Ensure DBUF Slice 1 (blocks 0..1023) is powered on and assign it to Plane 1A.
-        let dbuf_s1 = self.rd(0x45008);
-        if (dbuf_s1 & (1 << 30)) == 0 {
-            self.wr(0x45008, dbuf_s1 | (1 << 31));
-            let _ = self.wait_bits(0x45008, 1 << 30, 1 << 30, 10);
+    /// Writes a single register over PCH GMBUS I2C (used for HDMI 2.0 SCDC scrambling >340 MHz).
+    fn gmbus_write_byte(&self, pin: u32, addr: u8, reg: u8, val: u8) -> bool {
+        self.ensure_core_power_wells();
+        self.gmbus_reset();
+        self.wr(GMBUS5, 0);
+        self.wr(GMBUS0, pin);
+        self.wr(GMBUS3, val as u32);
+        let cmd = GMBUS_SW_RDY
+            | GMBUS_CYCLE_INDEX
+            | GMBUS_CYCLE_WAIT
+            | (1u32 << 16)
+            | ((reg as u32) << 8)
+            | ((addr as u32) << 1);
+        self.wr(GMBUS1, cmd);
+        let ok = self.wait_bits(GMBUS2, GMBUS_HW_WAIT_PHASE, GMBUS_HW_WAIT_PHASE, 20)
+            && (self.rd(GMBUS2) & GMBUS_SATOER) == 0;
+        if ok {
+            self.wr(GMBUS1, GMBUS_CYCLE_STOP | GMBUS_SW_RDY);
+            let _ = self.wait_bits(GMBUS2, GMBUS_ACTIVE, 0, 20);
+            self.wr(GMBUS0, 0);
+            self.wr(GMBUS2, GMBUS_INUSE);
+        } else {
+            self.gmbus_reset();
         }
-        // Pipe A Plane 1A DDB in Slice 1: start=0, end=1023 (1024 blocks).
-        self.wr(PLANE_BUF_CFG_1_A, 0x03ff_0000);
+        ok
+    }
+
+    /// Checks live connection status of `HDMI-A-1` (DDI B HPD pin + GMBUS fallback).
+    fn hdmi_b_connected(&self) -> bool {
+        if (self.rd(SDEISR) & SDE_DDI_B_HPD) != 0 {
+            return true;
+        }
+        let mut hdr = [0u8; 8];
+        const EDID_HDR: [u8; 8] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
+        self.gmbus_read(GMBUS_PIN_DDI_B, 0x50, 0x00, &mut hdr) && hdr == EDID_HDR
+    }
+
+    /// Reads 128 or 256 bytes of EDID from `HDMI-A-1` over PCH GMBUS Pin 2 (DDI B).
+    fn read_edid_hdmi_b(&self, out: &mut [u8; 256]) -> usize {
+        const EDID_HDR: [u8; 8] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
+        let mut blk0 = [0u8; 128];
+        if !self.gmbus_read(GMBUS_PIN_DDI_B, 0x50, 0x00, &mut blk0) {
+            return 0;
+        }
+        let sum0 = blk0.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        if blk0[..8] != EDID_HDR || sum0 != 0 {
+            return 0;
+        }
+        out[..128].copy_from_slice(&blk0);
+        if blk0[126] >= 1 {
+            let mut blk1 = [0u8; 128];
+            if self.gmbus_read(GMBUS_PIN_DDI_B, 0x50, 0x80, &mut blk1) {
+                let sum1 = blk1.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+                if sum1 == 0 {
+                    out[128..256].copy_from_slice(&blk1);
+                    return 256;
+                }
+            }
+        }
+        128
+    }
+
+    fn program_pipe_watermarks_and_ddb(&self, pipe: usize) {
+        if pipe == 0 {
+            // Pipe A owns DBUF Slice 0 (blocks 0..1023).
+            let s0 = self.rd(DBUF_CTL_S0);
+            if (s0 & (1 << 30)) == 0 {
+                self.wr(DBUF_CTL_S0, s0 | (1 << 31));
+                let _ = self.wait_bits(DBUF_CTL_S0, 1 << 30, 1 << 30, 10);
+            }
+            self.wr(pipe_reg(PLANE_BUF_CFG_1_A, 0), 0x03ff_0000);
+        } else {
+            // Pipe B owns DBUF Slice 1 (blocks 1024..2047).
+            let s1 = self.rd(DBUF_CTL_S1);
+            if (s1 & (1 << 30)) == 0 {
+                self.wr(DBUF_CTL_S1, s1 | (1 << 31));
+                let _ = self.wait_bits(DBUF_CTL_S1, 1 << 30, 1 << 30, 10);
+            }
+            self.wr(pipe_reg(PLANE_BUF_CFG_1_A, 1), 0x07ff_0400);
+        }
+        // Generous watermarks valid for up to 2560x1440 / 4K inside 1024-block slice.
         const WMS: [u32; 8] = [
-            0x8000_4010,
-            0x8001_0041,
-            0x8001_0041,
-            0x8001_0041,
-            0x8001_0041,
-            0x8001_4051,
-            0x8002_0081,
-            0x8002_0081,
+            0x8000_4020,
+            0x8001_0060,
+            0x8001_0060,
+            0x8001_0060,
+            0x8001_0060,
+            0x8001_4080,
+            0x8002_00c0,
+            0x8002_00c0,
         ];
+        let wm_base = pipe_reg(PLANE_WM_1_A_0, pipe);
         for (i, &wm) in WMS.iter().enumerate() {
-            self.wr(PLANE_WM_1_A_0 + i * 4, wm);
+            self.wr(wm_base + i * 4, wm);
         }
-        self.wr(PLANE_WM_TRANS_1_A, 0x8000_001e);
-        self.wr(PLANE_COLOR_CTL_1_A, 0x0000_2000);
+        self.wr(pipe_reg(PLANE_WM_TRANS_1_A, pipe), 0x8000_0030);
+        self.wr(pipe_reg(PLANE_COLOR_CTL_1_A, pipe), 0x0000_2000);
     }
 
     fn enable_backlight_hw(&self) {
@@ -453,7 +773,6 @@ impl DisplayInner {
         self.wr(BXT_BLC_PWM_FREQ1, freq);
         self.wr(BXT_BLC_PWM_DUTY1, duty);
         self.wr(BXT_BLC_PWM_CTL1, 1 << 31);
-        // Ensure panel backlight enable bit in PP_CONTROL is set.
         let pp = self.rd(PP_CONTROL);
         self.wr(PP_CONTROL, (pp & !(1 << 3)) | 0x07);
     }
@@ -464,32 +783,27 @@ impl DisplayInner {
         self.wr(BXT_BLC_PWM_CTL1, 0);
     }
 
-    /// Brings up Pipe A + DDI A + eDP-1 (inherits live GOP state if already active,
-    /// or executes full Tiger Lake DPLL0 + Combo PHY A + DP Link Training + Transcoder A).
-    fn enable_pipe(&mut self, mode: &ModeTiming) {
-        self.fallback = *mode;
-        // Fast path: Pipe A / Transcoder A / DDI A are already active (e.g. UEFI GOP).
+    /// Pipe 0: Brings up Pipe A + DDI A + eDP-1 (boot-mode inherit or cold bringup).
+    fn enable_edp_pipe_a(&mut self, mode: &ModeTiming) {
+        self.pipes[0].mode = *mode;
         if (self.rd(TRANS_CONF_A) & (1 << 31)) != 0
             && (self.rd(DDI_BUF_CTL_A) & (1 << 31)) != 0
             && (self.rd(PP_STATUS) & (1 << 31)) != 0
         {
-            self.program_watermarks_and_ddb();
+            self.program_pipe_watermarks_and_ddb(0);
             self.enable_backlight_hw();
-            self.pipe_enabled = true;
+            self.pipes[0].enabled = true;
             return;
         }
 
-        // Cold bringup path (after unbinding C i915, DPMS off/on, or S0ix/S3 resume).
         // 1. Power wells: PG1/2/3, AUX A, DDI A IO.
-        let pw = self.rd(PWR_WELL_CTL2);
-        self.wr(PWR_WELL_CTL2, pw | 0x2a);
-        let _ = self.wait_bits(PWR_WELL_CTL2, 0x15, 0x15, 50);
+        self.ensure_core_power_wells();
         self.wr(ICL_PWR_WELL_CTL_AUX2, self.rd(ICL_PWR_WELL_CTL_AUX2) | 0x2);
         let _ = self.wait_bits(ICL_PWR_WELL_CTL_AUX2, 0x1, 0x1, 20);
         self.wr(ICL_PWR_WELL_CTL_DDI2, self.rd(ICL_PWR_WELL_CTL_DDI2) | 0x2);
         let _ = self.wait_bits(ICL_PWR_WELL_CTL_DDI2, 0x1, 0x1, 20);
 
-        // 2. Panel Power ON (keep backlight off until link is up).
+        // 2. Panel Power ON.
         let pp = self.rd(PP_CONTROL);
         self.wr(PP_CONTROL, (pp & !(1 << 2)) | 0x03 | (1 << 3));
         let _ = self.wait_bits(PP_STATUS, 1 << 31, 1 << 31, 500);
@@ -504,13 +818,12 @@ impl DisplayInner {
             self.wr(DPLL0_ENABLE, (1 << 31) | (1 << 27));
             let _ = self.wait_bits(DPLL0_ENABLE, 1 << 30, 1 << 30, 10);
         }
-        // Route DDI A clock to DPLL0 and ungate DDI A clock (clear bit 10 and bits 1:0).
         let dpclka = self.rd(DPCLKA_CFGCR0);
-        self.wr(DPCLKA_CFGCR0, (dpclka & !((1 << 10) | 0x3)) | 0x0);
+        self.wr(DPCLKA_CFGCR0, dpclka & !((1 << 10) | 0x3));
 
-        // 4. Transcoder A clock select -> DDI A; configure TRANS_DDI_FUNC_CTL (disabled for now).
+        // 4. Transcoder A clock select -> DDI A; configure TRANS_DDI_FUNC_CTL_A.
         self.wr(TRANS_CLK_SEL_A, 0x1000_0000);
-        let func_ctl = (1 << 27) | (2 << 24) | (1 << 1); // DDI A, DP_SST, 8bpc, 2 lanes
+        let func_ctl = (1 << 27) | (2 << 24) | (1 << 1);
         self.wr(TRANS_DDI_FUNC_CTL_A, func_ctl);
 
         // 5. Combo PHY A voltage swing & power up lanes 0..1.
@@ -521,18 +834,16 @@ impl DisplayInner {
         self.wr(PORT_TX_DW8_GRP_A, 0xb003_35dc);
         self.wr(PORT_CL_DW10_A, 0x0003_00c0);
 
-        // 6. Wake eDP sink (D0) & configure 2.7 Gbps (0x0a), 2 lanes enhanced framing (0x82).
+        // 6. Wake eDP sink (D0) & set 2.7 Gbps (0x0a), 2 lanes enhanced framing (0x82).
         let _ = self.dpcd_write(0x600, &[0x01]);
         fsleep(Delta::from_millis(5));
         let _ = self.dpcd_write(0x100, &[0x0a, 0x82]);
 
-        // 7. DP Link Training: TP1 (Clock Recovery) -> TP2 (Channel EQ) -> Idle -> Normal.
+        // 7. DP Link Training: TP1 -> TP2 -> Idle -> Normal.
         self.wr(TGL_DP_TP_CTL_A, DP_TP_ENABLE | DP_TP_ENHANCED | DP_TP_PAT1);
-        // Enable DDI A buffer (2 lanes: bits 3:1 = 1).
         self.wr(DDI_BUF_CTL_A, (1 << 31) | (1 << 1) | 1);
         fsleep(Delta::from_micros(600));
 
-        // TP1: ask sink for Training Pattern 1 (scrambling disabled) + vswing/pre-emph 0.
         let _ = self.dpcd_write(0x102, &[0x21, 0x00, 0x00]);
         let mut status = [0u8; 6];
         for _ in 0..5 {
@@ -540,14 +851,10 @@ impl DisplayInner {
             if self.dpcd_read(0x202, &mut status) && (status[0] & 0x11) == 0x11 {
                 break;
             }
-            // Apply sink's requested swing/pre-emphasis if any.
             let adj = status[4];
-            let l0 = adj & 0x0f;
-            let l1 = (adj >> 4) & 0x0f;
-            let _ = self.dpcd_write(0x103, &[l0, l1]);
+            let _ = self.dpcd_write(0x103, &[adj & 0x0f, (adj >> 4) & 0x0f]);
         }
 
-        // TP2: Channel Equalization.
         self.wr(TGL_DP_TP_CTL_A, DP_TP_ENABLE | DP_TP_ENHANCED | DP_TP_PAT2);
         let _ = self.dpcd_write(0x102, &[0x22]);
         for _ in 0..5 {
@@ -560,31 +867,13 @@ impl DisplayInner {
             }
         }
 
-        // End link training: Idle -> Normal video stream.
         self.wr(TGL_DP_TP_CTL_A, DP_TP_ENABLE | DP_TP_ENHANCED | DP_TP_IDLE);
         let _ = self.wait_bits(TGL_DP_TP_STATUS_A, 1 << 25, 1 << 25, 10);
         self.wr(TGL_DP_TP_CTL_A, DP_TP_ENABLE | DP_TP_ENHANCED | DP_TP_NORMAL);
         let _ = self.dpcd_write(0x102, &[0x00]);
 
-        // 8. Program Transcoder A timings and M/N values for 2.7 Gbps x 2 lanes x 24 bpp.
-        let h_act = (mode.hdisplay as u32).saturating_sub(1);
-        let h_tot = (mode.htotal as u32).saturating_sub(1);
-        let h_ss = (mode.hsync_start as u32).saturating_sub(1);
-        let h_se = (mode.hsync_end as u32).saturating_sub(1);
-        let v_act = (mode.vdisplay as u32).saturating_sub(1);
-        let v_tot = (mode.vtotal as u32).saturating_sub(1);
-        let v_ss = (mode.vsync_start as u32).saturating_sub(1);
-        let v_se = (mode.vsync_end as u32).saturating_sub(1);
-
-        self.wr(TRANS_HTOTAL_A, (h_tot << 16) | h_act);
-        self.wr(TRANS_HBLANK_A, (h_tot << 16) | h_act);
-        self.wr(TRANS_HSYNC_A, (h_se << 16) | h_ss);
-        self.wr(TRANS_VTOTAL_A, (v_tot << 16) | v_act);
-        self.wr(TRANS_VBLANK_A, (v_tot << 16) | v_act);
-        self.wr(TRANS_VSYNC_A, (v_se << 16) | v_ss);
-        self.wr(PIPE_SRCSZ_A, (h_act << 16) | v_act);
-
-        // Compute Data M/N (bytes/s vs link bytes/s = 2 * 270000 kHz) and Link M/N.
+        // 8. Transcoder A timings & M/N.
+        self.program_transcoder_timings(0, mode);
         let pclk = mode.clock_khz.max(25_000) as u64;
         let link_clk = 270_000u64;
         let data_n = 0x0080_0000u64;
@@ -603,18 +892,16 @@ impl DisplayInner {
         self.wr(TRANS_CONF_A, 1 << 31);
         let _ = self.wait_bits(TRANS_CONF_A, 1 << 30, 1 << 30, 50);
 
-        // 9. Program Pipe A DDB & Watermarks and turn on Backlight PWM.
-        self.program_watermarks_and_ddb();
+        self.program_pipe_watermarks_and_ddb(0);
         self.enable_backlight_hw();
-        self.pipe_enabled = true;
+        self.pipes[0].enabled = true;
         dev_info!(
             self.pdev(),
-            "eDP-1 cold bringup: cdclk={:#x} dbuf={:#x} pw={:#x} dpll0={:#x} tp={:#x} trans={:#x} dpcd_st={:02x},{:02x},{:02x}\n",
-            self.rd(0x46000),
-            self.rd(0x45008),
-            self.rd(PWR_WELL_CTL2),
+            "eDP-1 bringup: {}x{}@{}kHz dpll0={:#x} trans={:#x} dpcd={:02x},{:02x},{:02x}\n",
+            mode.hdisplay,
+            mode.vdisplay,
+            mode.clock_khz,
             self.rd(DPLL0_ENABLE),
-            self.rd(TGL_DP_TP_STATUS_A),
             self.rd(TRANS_CONF_A),
             status[0],
             status[1],
@@ -622,26 +909,144 @@ impl DisplayInner {
         );
     }
 
-    fn disable_pipe(&mut self) {
-        self.disable_backlight_hw();
-        // Disable Plane 1A and wait one frame before turning off Transcoder A.
-        self.wr(PLANE_CTL_1_A, 0);
-        self.wr(PLANE_SURF_1_A, 0);
+    /// Pipe 1: Brings up Pipe B + DDI B + DPLL1 + Combo PHY B for HDMI-A-1.
+    fn enable_hdmi_pipe_b(&mut self, mode: &ModeTiming) {
+        self.pipes[1].mode = *mode;
+
+        let Some((cfgcr0, cfgcr1)) = calc_tgl_hdmi_dpll(mode.clock_khz) else {
+            dev_warn!(self.pdev(), "HDMI-A-1: unsupported pixel clock {} kHz\n", mode.clock_khz);
+            return;
+        };
+
+        // 1. Power wells: PG1/2/3 + DDI B IO power well (index 1 -> req bit 3, state bit 2).
+        self.ensure_core_power_wells();
+        self.wr(ICL_PWR_WELL_CTL_DDI2, self.rd(ICL_PWR_WELL_CTL_DDI2) | 0x8);
+        let _ = self.wait_bits(ICL_PWR_WELL_CTL_DDI2, 0x4, 0x4, 20);
+
+        // 2. Disable DPLL1 if previously running at a different clock, then lock for `mode.clock_khz`.
+        if (self.rd(DPLL1_ENABLE) & (1 << 31)) != 0 {
+            self.wr(DPLL1_ENABLE, self.rd(DPLL1_ENABLE) & !(1 << 31));
+            let _ = self.wait_bits(DPLL1_ENABLE, 1 << 30, 0, 10);
+        }
+        self.wr(DPLL1_ENABLE, self.rd(DPLL1_ENABLE) | (1 << 27));
+        let _ = self.wait_bits(DPLL1_ENABLE, 1 << 26, 1 << 26, 10);
+        self.wr(TGL_DPLL1_CFGCR0, cfgcr0);
+        self.wr(TGL_DPLL1_CFGCR1, cfgcr1);
+        self.wr(DPLL1_ENABLE, (1 << 31) | (1 << 27));
+        let _ = self.wait_bits(DPLL1_ENABLE, 1 << 30, 1 << 30, 10);
+
+        // 3. Route DDI B clock to DPLL1 (bits 3:2 = 0b01) and ungate DDI B clock (clear bit 11).
+        let dpclka = self.rd(DPCLKA_CFGCR0);
+        self.wr(DPCLKA_CFGCR0, (dpclka & !((1 << 11) | (0x3 << 2))) | (1 << 2));
+
+        // 4. Transcoder B clock select -> DDI B (`TGL_TRANS_CLK_SEL_PORT(1) = 2 << 28`).
+        self.wr(TRANS_CLK_SEL_B, 0x2000_0000);
+
+        // 5. HDMI 2.0 SCDC scrambling if > 340 MHz (e.g. 4K@60).
+        let high_tmds = mode.clock_khz > 340_000;
+        if high_tmds {
+            let _ = self.gmbus_write_byte(GMBUS_PIN_DDI_B, 0x54, 0x20, 0x03);
+        }
+
+        // 6. Combo PHY B TX swing & power up all 4 TMDS lanes (clear PWR_DOWN_LN bits 7:4).
+        self.wr(PORT_TX_DW2_GRP_B, 0x0000_9098);
+        self.wr(PORT_TX_DW4_GRP_B, 0x0028_003f);
+        self.wr(PORT_TX_DW5_GRP_B, 0xa029_0030);
+        self.wr(PORT_TX_DW7_GRP_B, 0x3200_0000);
+        self.wr(PORT_TX_DW8_GRP_B, 0xb003_35dc);
+        let cl10 = self.rd(PORT_CL_DW10_B);
+        self.wr(PORT_CL_DW10_B, cl10 & !(0xf << 4));
+
+        // 7. Program Transcoder B timings, sync polarity, and enable Transcoder B + DDI B.
+        self.program_transcoder_timings(1, mode);
+        self.wr(pipe_reg(PIPE_MISC_A, 1), 0x0080_0100);
+        self.wr(pipe_reg(PIPE_GAMMA_MODE_A, 1), 0);
+
+        let mut func_ctl = (1u32 << 31) | (2u32 << 27); // ENABLE | DDI B | HDMI (0 << 24) | 8bpc
+        if (mode.flags & MODE_FLAG_PHSYNC) != 0 {
+            func_ctl |= 1 << 16;
+        }
+        if (mode.flags & MODE_FLAG_PVSYNC) != 0 {
+            func_ctl |= 1 << 17;
+        }
+        if high_tmds {
+            func_ctl |= (1 << 4) | (1 << 0); // HIGH_TMDS_CHAR_RATE | HDMI_SCRAMBLING
+        }
+        self.wr(pipe_reg(TRANS_DDI_FUNC_CTL_A, 1), func_ctl);
+        self.wr(pipe_reg(TRANS_CONF_A, 1), 1 << 31);
+        let _ = self.wait_bits(pipe_reg(TRANS_CONF_A, 1), 1 << 30, 1 << 30, 50);
+        self.wr(DDI_BUF_CTL_B, 1 << 31);
+
+        // 8. Enable DBUF Slice 1 (blocks 1024..2047) & Pipe B watermarks.
+        self.program_pipe_watermarks_and_ddb(1);
+        self.pipes[1].enabled = true;
+        dev_info!(
+            self.pdev(),
+            "HDMI-A-1 bringup: {}x{}@{}kHz cfg0={:#x} cfg1={:#x} dpll1={:#x} transB={:#x}\n",
+            mode.hdisplay,
+            mode.vdisplay,
+            mode.clock_khz,
+            cfgcr0,
+            cfgcr1,
+            self.rd(DPLL1_ENABLE),
+            self.rd(pipe_reg(TRANS_CONF_A, 1)),
+        );
+    }
+
+    fn program_transcoder_timings(&self, pipe: usize, mode: &ModeTiming) {
+        let h_act = (mode.hdisplay as u32).saturating_sub(1);
+        let h_tot = (mode.htotal as u32).saturating_sub(1);
+        let h_ss = (mode.hsync_start as u32).saturating_sub(1);
+        let h_se = (mode.hsync_end as u32).saturating_sub(1);
+        let v_act = (mode.vdisplay as u32).saturating_sub(1);
+        let v_tot = (mode.vtotal as u32).saturating_sub(1);
+        let v_ss = (mode.vsync_start as u32).saturating_sub(1);
+        let v_se = (mode.vsync_end as u32).saturating_sub(1);
+
+        self.wr(pipe_reg(TRANS_HTOTAL_A, pipe), (h_tot << 16) | h_act);
+        self.wr(pipe_reg(TRANS_HBLANK_A, pipe), (h_tot << 16) | h_act);
+        self.wr(pipe_reg(TRANS_HSYNC_A, pipe), (h_se << 16) | h_ss);
+        self.wr(pipe_reg(TRANS_VTOTAL_A, pipe), (v_tot << 16) | v_act);
+        self.wr(pipe_reg(TRANS_VBLANK_A, pipe), (v_tot << 16) | v_act);
+        self.wr(pipe_reg(TRANS_VSYNC_A, pipe), (v_se << 16) | v_ss);
+        self.wr(pipe_reg(PIPE_SRCSZ_A, pipe), (h_act << 16) | v_act);
+    }
+
+    fn disable_pipe(&mut self, pipe: usize) {
+        if pipe == 0 {
+            self.disable_backlight_hw();
+        }
+        self.wr(pipe_reg(PLANE_CTL_1_A, pipe), 0);
+        self.wr(pipe_reg(PLANE_SURF_1_A, pipe), 0);
         fsleep(Delta::from_millis(20));
 
-        if (self.rd(TRANS_CONF_A) & (1 << 31)) != 0 {
-            self.wr(TRANS_CONF_A, 0);
-            let _ = self.wait_bits(TRANS_CONF_A, 1 << 30, 0, 50);
+        let trans_conf = pipe_reg(TRANS_CONF_A, pipe);
+        if (self.rd(trans_conf) & (1 << 31)) != 0 {
+            self.wr(trans_conf, 0);
+            let _ = self.wait_bits(trans_conf, 1 << 30, 0, 50);
         }
-        self.wr(TRANS_DDI_FUNC_CTL_A, self.rd(TRANS_DDI_FUNC_CTL_A) & !(1 << 31));
-        self.wr(TGL_DP_TP_CTL_A, 0);
-        self.wr(DDI_BUF_CTL_A, self.rd(DDI_BUF_CTL_A) & !(1 << 31));
-        let _ = self.wait_bits(DDI_BUF_CTL_A, 1 << 7, 1 << 7, 10);
-        self.wr(TRANS_CLK_SEL_A, 0);
-        self.wr(PP_CONTROL, self.rd(PP_CONTROL) & !0x0d);
-        self.pipe_enabled = false;
-        self.active_bo = None;
-        self.prev_bo = None;
+        let func = pipe_reg(TRANS_DDI_FUNC_CTL_A, pipe);
+        self.wr(func, self.rd(func) & !(1 << 31));
+
+        if pipe == 0 {
+            self.wr(TGL_DP_TP_CTL_A, 0);
+            self.wr(DDI_BUF_CTL_A, self.rd(DDI_BUF_CTL_A) & !(1 << 31));
+            let _ = self.wait_bits(DDI_BUF_CTL_A, 1 << 7, 1 << 7, 10);
+            self.wr(TRANS_CLK_SEL_A, 0);
+            self.wr(PP_CONTROL, self.rd(PP_CONTROL) & !0x0d);
+        } else {
+            self.wr(DDI_BUF_CTL_B, self.rd(DDI_BUF_CTL_B) & !(1 << 31));
+            let _ = self.wait_bits(DDI_BUF_CTL_B, 1 << 7, 1 << 7, 10);
+            self.wr(TRANS_CLK_SEL_B, 0);
+            self.wr(DPCLKA_CFGCR0, self.rd(DPCLKA_CFGCR0) | (1 << 11));
+            if (self.rd(DPLL1_ENABLE) & (1 << 31)) != 0 {
+                self.wr(DPLL1_ENABLE, self.rd(DPLL1_ENABLE) & !(1 << 31));
+                let _ = self.wait_bits(DPLL1_ENABLE, 1 << 30, 0, 10);
+            }
+        }
+        self.pipes[pipe].enabled = false;
+        self.pipes[pipe].active_bo = None;
+        self.pipes[pipe].prev_bo = None;
     }
 
     fn map_scanout_ggtt(&self, bo: &Bo, ggtt_base: u32) -> Result {
@@ -670,25 +1075,25 @@ impl DisplayInner {
     }
 
     fn clear_scanout_ggtt(&self) {
-        for &slot in &SCANOUT_SLOTS {
-            let first = (slot >> 12) as usize;
-            let pages = SCANOUT_SLOT_BYTES / PAGE;
-            for i in 0..pages {
-                let _ = self.bar.try_write64(0, GGTT_PTES + (first + i) * 8);
+        for pair in &SCANOUT_SLOTS {
+            for &slot in pair {
+                let first = (slot >> 12) as usize;
+                let pages = SCANOUT_SLOT_BYTES / PAGE;
+                for i in 0..pages {
+                    let _ = self.bar.try_write64(0, GGTT_PTES + (first + i) * 8);
+                }
             }
         }
         self.wr(GFX_FLSH_CNTL, 1);
         let _ = self.rd(GFX_FLSH_CNTL);
     }
 
-    fn program_plane(&mut self, lp: &LastPlane) -> Result {
-        let slot_idx = self.next_slot & 1;
-        let ggtt = SCANOUT_SLOTS[slot_idx];
+    fn program_plane(&mut self, pipe: usize, lp: &LastPlane) -> Result {
+        let slot_idx = self.pipes[pipe].next_slot & 1;
+        let ggtt = SCANOUT_SLOTS[pipe][slot_idx];
         self.map_scanout_ggtt(&lp.bo, ggtt)?;
-        self.next_slot ^= 1;
+        self.pipes[pipe].next_slot ^= 1;
 
-        // When legacy ADDFB/ADDFB2 omits explicit format modifiers (modifier == 0),
-        // honor the BO's GEM tiling mode set via `DRM_I915_GEM_SET_TILING`.
         let effective_mod = if lp.modifier != 0 {
             lp.modifier
         } else {
@@ -704,20 +1109,21 @@ impl DisplayInner {
             _ => (0u32, 64u32),
         };
         let stride_units = lp.pitch.div_ceil(stride_unit).max(1);
-        let w = lp.width.min(self.fallback.hdisplay as u32).max(1);
-        let h = lp.height.min(self.fallback.vdisplay as u32).max(1);
+        let max_w = self.pipes[pipe].mode.hdisplay as u32;
+        let max_h = self.pipes[pipe].mode.vdisplay as u32;
+        let w = lp.dst_w.min(lp.width).min(max_w).max(1);
+        let h = lp.dst_h.min(lp.height).min(max_h).max(1);
 
-        // XRGB8888 (format 4 in bits 27:24), plane enabled (bit 31).
         let ctl = (1u32 << 31) | (4u32 << 24) | tile_bits;
-        self.wr(PLANE_STRIDE_1_A, stride_units);
-        self.wr(PLANE_POS_1_A, 0);
-        self.wr(PLANE_SIZE_1_A, ((h - 1) << 16) | (w - 1));
-        self.wr(PLANE_OFFSET_1_A, (lp.src_y << 16) | lp.src_x);
-        self.wr(PLANE_CTL_1_A, ctl);
-        // Writing PLANE_SURF arms the atomic double-buffered plane flip on next vblank.
-        self.wr(PLANE_SURF_1_A, ggtt);
+        self.wr(pipe_reg(PLANE_STRIDE_1_A, pipe), stride_units);
+        self.wr(pipe_reg(PLANE_POS_1_A, pipe), 0);
+        self.wr(pipe_reg(PLANE_SIZE_1_A, pipe), ((h - 1) << 16) | (w - 1));
+        self.wr(pipe_reg(PLANE_OFFSET_1_A, pipe), (lp.src_y << 16) | lp.src_x);
+        self.wr(pipe_reg(PLANE_CTL_1_A, pipe), ctl);
+        self.wr(pipe_reg(PLANE_SURF_1_A, pipe), ggtt);
 
-        self.prev_bo = self.active_bo.replace(lp.bo.clone());
+        let prev = self.pipes[pipe].active_bo.replace(lp.bo.clone());
+        self.pipes[pipe].prev_bo = prev;
         Ok(())
     }
 }
@@ -727,32 +1133,34 @@ impl DisplayInner {
 /// spinlocks and from hard-IRQ (`drm_crtc_handle_vblank`).
 struct IrqBar {
     bar: Option<Arc<Bar0<'static>>>,
-    pipe_enabled: bool,
-    vblank_enabled: bool,
+    pipe_enabled: [bool; NUM_PIPES],
+    vblank_enabled: [bool; NUM_PIPES],
 }
 
 impl IrqBar {
-    fn arm_vblank_hw(&self) {
+    fn arm_vblank_hw(&self, pipe: usize) {
         if let Some(bar) = &self.bar {
-            let _ = bar.try_write32(GEN8_PIPE_VBLANK, GEN8_DE_PIPE_IIR_A);
-            let ier = bar.try_read32(GEN8_DE_PIPE_IER_A).unwrap_or(0) | GEN8_PIPE_VBLANK;
-            let _ = bar.try_write32(ier, GEN8_DE_PIPE_IER_A);
-            let imr = bar.try_read32(GEN8_DE_PIPE_IMR_A).unwrap_or(0) & !GEN8_PIPE_VBLANK;
-            let _ = bar.try_write32(imr, GEN8_DE_PIPE_IMR_A);
+            let off = pipe * 0x10;
+            let _ = bar.try_write32(GEN8_PIPE_VBLANK, GEN8_DE_PIPE_IIR_BASE + off);
+            let ier = bar.try_read32(GEN8_DE_PIPE_IER_BASE + off).unwrap_or(0) | GEN8_PIPE_VBLANK;
+            let _ = bar.try_write32(ier, GEN8_DE_PIPE_IER_BASE + off);
+            let imr = bar.try_read32(GEN8_DE_PIPE_IMR_BASE + off).unwrap_or(0) & !GEN8_PIPE_VBLANK;
+            let _ = bar.try_write32(imr, GEN8_DE_PIPE_IMR_BASE + off);
             let _ = bar.try_write32(GEN11_DISPLAY_IRQ_ENABLE, GEN11_DISPLAY_INT_CTL);
         }
     }
 
-    fn disable_vblank_hw(&self) {
+    fn disable_vblank_hw(&self, pipe: usize) {
         if let Some(bar) = &self.bar {
-            let imr = bar.try_read32(GEN8_DE_PIPE_IMR_A).unwrap_or(0) | GEN8_PIPE_VBLANK;
-            let _ = bar.try_write32(imr, GEN8_DE_PIPE_IMR_A);
-            let _ = bar.try_write32(GEN8_PIPE_VBLANK, GEN8_DE_PIPE_IIR_A);
+            let off = pipe * 0x10;
+            let imr = bar.try_read32(GEN8_DE_PIPE_IMR_BASE + off).unwrap_or(0) | GEN8_PIPE_VBLANK;
+            let _ = bar.try_write32(imr, GEN8_DE_PIPE_IMR_BASE + off);
+            let _ = bar.try_write32(GEN8_PIPE_VBLANK, GEN8_DE_PIPE_IIR_BASE + off);
         }
     }
 }
 
-/// Thread-safe, `'static` bridge passed to `kernel::drm::kms::SinglePipeKms`.
+/// Thread-safe, `'static` bridge passed to `kernel::drm::kms::DualPipeKms`.
 /// Detached cleanly in `VdecPciDriver::unbind` before `'bound` ends.
 pub(crate) struct DisplayBridge {
     inner: Arc<Mutex<Option<DisplayInner>>>,
@@ -760,11 +1168,10 @@ pub(crate) struct DisplayBridge {
 }
 
 impl DisplayBridge {
-    /// Creates a new Tiger Lake eDP-1 display controller bound to `pdev` and `bar`.
+    /// Creates a new Tiger Lake dual-pipe (`eDP-1` + `HDMI-A-1`) display controller.
     ///
     /// # Safety
-    /// Caller MUST call [`DisplayBridge::detach`] before `'bound` ends (i.e.
-    /// inside `unbind` / `Drop` of `VdecData` before `bar` or `pdev` goes away).
+    /// Caller MUST call [`DisplayBridge::detach`] before `'bound` ends.
     pub(crate) unsafe fn new<'bound>(
         pdev: &'bound pci::Device<Bound>,
         bar: Arc<Bar0<'bound>>,
@@ -776,100 +1183,103 @@ impl DisplayBridge {
         let mut inner = DisplayInner {
             bar: bar_static,
             pdev: pdev as *const pci::Device<Bound>,
-            fallback: ModeTiming {
-                clock_khz: 152_840,
-                hdisplay: 1920,
-                hsync_start: 1968,
-                hsync_end: 2000,
-                htotal: 2250,
-                vdisplay: 1080,
-                vsync_start: 1083,
-                vsync_end: 1089,
-                vtotal: 1132,
-                width_mm: 293,
-                height_mm: 165,
-            },
+            pipes: [PipeState::new(DEFAULT_EDP_MODE), PipeState::new(DEFAULT_HDMI_MODE)],
             pwm_freq: 91_428,
             pwm_duty: 45_714,
-            next_slot: 0,
-            active_bo: None,
-            prev_bo: None,
-            last_plane: None,
-            pipe_enabled: false,
-            cached_edid: None,
+            cached_edp_edid: None,
         };
-        inner.detect_initial_mode();
-        let initially_enabled = inner.pipe_enabled;
+        inner.detect_initial_state();
+        let init_en = [inner.pipes[0].enabled, inner.pipes[1].enabled];
         let inner = Arc::pin_init(new_mutex!(Some(inner)), GFP_KERNEL)?;
         let irq = Arc::pin_init(
             new_spinlock_irq!(IrqBar {
                 bar: Some(irq_bar),
-                pipe_enabled: initially_enabled,
-                vblank_enabled: false,
+                pipe_enabled: init_en,
+                vblank_enabled: [false; NUM_PIPES],
             }),
             GFP_KERNEL,
         )?;
         Ok(Self { inner, irq })
     }
 
-    /// Cleanly suspends display output before S0ix/S3 sleep (keeps `last_plane`
-    /// so [`resume`] can immediately restore the screen).
+    /// Cleanly suspends active display pipes before S0ix/S3 sleep.
     pub(crate) fn suspend(&self) {
         {
             let mut irq = self.irq.lock();
-            irq.pipe_enabled = false;
-            irq.disable_vblank_hw();
+            for p in 0..NUM_PIPES {
+                irq.pipe_enabled[p] = false;
+                irq.disable_vblank_hw(p);
+            }
         }
         let mut guard = self.inner.lock();
         if let Some(d) = (&mut *guard).as_mut() {
-            if d.pipe_enabled {
-                d.disable_pipe();
-            }
-        }
-    }
-
-    /// Restores eDP-1 output and active scanout plane after S0ix/S3 resume.
-    pub(crate) fn resume(&self) {
-        let mut restored = false;
-        {
-            let mut guard = self.inner.lock();
-            if let Some(d) = (&mut *guard).as_mut() {
-                let mode = d.fallback;
-                if let Some(lp) = d.last_plane.clone() {
-                    d.enable_pipe(&mode);
-                    let _ = d.program_plane(&lp);
-                    restored = true;
+            for p in 0..NUM_PIPES {
+                if d.pipes[p].enabled {
+                    d.disable_pipe(p);
                 }
             }
         }
-        if restored {
-            let mut irq = self.irq.lock();
-            irq.pipe_enabled = true;
-            if irq.vblank_enabled {
-                irq.arm_vblank_hw();
+    }
+
+    /// Restores active display pipes (`eDP-1` and `HDMI-A-1`) and HPD after S0ix/S3 resume.
+    pub(crate) fn resume(&self) {
+        let mut restored = [false; NUM_PIPES];
+        {
+            let mut guard = self.inner.lock();
+            if let Some(d) = (&mut *guard).as_mut() {
+                d.enable_hpd_ddi_b();
+                for p in 0..NUM_PIPES {
+                    if let Some(lp) = d.pipes[p].last_plane.clone() {
+                        let mode = d.pipes[p].mode;
+                        if p == 0 {
+                            d.enable_edp_pipe_a(&mode);
+                        } else if d.hdmi_b_connected() {
+                            d.enable_hdmi_pipe_b(&mode);
+                        }
+                        if d.pipes[p].enabled {
+                            let _ = d.program_plane(p, &lp);
+                            restored[p] = true;
+                        }
+                    }
+                }
+            }
+        }
+        let mut irq = self.irq.lock();
+        for p in 0..NUM_PIPES {
+            if restored[p] {
+                irq.pipe_enabled[p] = true;
+                if irq.vblank_enabled[p] {
+                    irq.arm_vblank_hw(p);
+                }
             }
         }
     }
 
-    /// Disables Plane 1A, clears scanout GGTT slots, drops all held BO refs,
-    /// and detaches BAR0 / PCI device references before `'bound` ends.
+    /// Disables all planes, clears scanout GGTT slots, drops held BO refs, and
+    /// detaches BAR0 / PCI references before `'bound` ends.
     pub(crate) fn detach(&self) {
         {
             let mut irq = self.irq.lock();
-            irq.pipe_enabled = false;
-            irq.vblank_enabled = false;
-            irq.disable_vblank_hw();
+            for p in 0..NUM_PIPES {
+                irq.pipe_enabled[p] = false;
+                irq.vblank_enabled[p] = false;
+                irq.disable_vblank_hw(p);
+            }
             irq.bar = None;
         }
         let mut guard = self.inner.lock();
         if let Some(mut d) = guard.take() {
-            d.wr(PLANE_CTL_1_A, 0);
-            d.wr(PLANE_SURF_1_A, 0);
+            for p in 0..NUM_PIPES {
+                d.wr(pipe_reg(PLANE_CTL_1_A, p), 0);
+                d.wr(pipe_reg(PLANE_SURF_1_A, p), 0);
+            }
             fsleep(Delta::from_millis(20));
             d.clear_scanout_ggtt();
-            d.active_bo = None;
-            d.prev_bo = None;
-            d.last_plane = None;
+            for p in 0..NUM_PIPES {
+                d.pipes[p].active_bo = None;
+                d.pipes[p].prev_bo = None;
+                d.pipes[p].last_plane = None;
+            }
         }
     }
 }
@@ -877,61 +1287,81 @@ impl DisplayBridge {
 impl DisplayCallbacks for DisplayBridge {
     type Object = Bo;
 
-    fn read_edid(&self, out: &mut [u8; 128]) -> bool {
-        let mut guard = self.inner.lock();
-        match (&mut *guard).as_mut() {
-            Some(d) => d.read_edid_aux(out),
+    fn is_connected(&self, pipe: usize) -> bool {
+        if pipe == 0 {
+            return true;
+        }
+        let guard = self.inner.lock();
+        match (&*guard).as_ref() {
+            Some(d) => d.hdmi_b_connected(),
             None => false,
         }
     }
 
-    fn fallback_mode(&self) -> ModeTiming {
-        let guard = self.inner.lock();
-        match (&*guard).as_ref() {
-            Some(d) => d.fallback,
-            None => ModeTiming {
-                clock_khz: 152_840,
-                hdisplay: 1920,
-                hsync_start: 1968,
-                hsync_end: 2000,
-                htotal: 2250,
-                vdisplay: 1080,
-                vsync_start: 1083,
-                vsync_end: 1089,
-                vtotal: 1132,
-                width_mm: 293,
-                height_mm: 165,
-            },
+    fn read_edid(&self, pipe: usize, out: &mut [u8; 256]) -> usize {
+        let mut guard = self.inner.lock();
+        match (&mut *guard).as_mut() {
+            Some(d) if pipe == 0 => d.read_edid_aux(out),
+            Some(d) if pipe == 1 => d.read_edid_hdmi_b(out),
+            _ => 0,
         }
     }
 
-    fn enable_pipe(&self, mode: &ModeTiming) {
+    fn fallback_mode(&self, pipe: usize) -> Option<ModeTiming> {
+        let guard = self.inner.lock();
+        match (&*guard).as_ref() {
+            Some(d) if pipe < NUM_PIPES => {
+                if pipe == 0 || d.hdmi_b_connected() {
+                    Some(d.pipes[pipe].mode)
+                } else {
+                    None
+                }
+            }
+            _ if pipe == 0 => Some(DEFAULT_EDP_MODE),
+            _ => None,
+        }
+    }
+
+    fn enable_pipe(&self, pipe: usize, mode: &ModeTiming) {
+        if pipe >= NUM_PIPES {
+            return;
+        }
         {
             let mut guard = self.inner.lock();
             if let Some(d) = (&mut *guard).as_mut() {
-                d.enable_pipe(mode);
+                if pipe == 0 {
+                    d.enable_edp_pipe_a(mode);
+                } else {
+                    d.enable_hdmi_pipe_b(mode);
+                }
             }
         }
         let mut irq = self.irq.lock();
-        irq.pipe_enabled = true;
-        if irq.vblank_enabled {
-            irq.arm_vblank_hw();
+        irq.pipe_enabled[pipe] = true;
+        if irq.vblank_enabled[pipe] {
+            irq.arm_vblank_hw(pipe);
         }
     }
 
-    fn disable_pipe(&self) {
+    fn disable_pipe(&self, pipe: usize) {
+        if pipe >= NUM_PIPES {
+            return;
+        }
         {
             let mut irq = self.irq.lock();
-            irq.pipe_enabled = false;
-            irq.disable_vblank_hw();
+            irq.pipe_enabled[pipe] = false;
+            irq.disable_vblank_hw(pipe);
         }
         let mut guard = self.inner.lock();
         if let Some(d) = (&mut *guard).as_mut() {
-            d.disable_pipe();
+            d.disable_pipe(pipe);
         }
     }
 
-    fn update_plane(&self, plane: Option<ScanoutPlane<'_, Bo>>) {
+    fn update_plane(&self, pipe: usize, plane: Option<ScanoutPlane<'_, Bo>>) {
+        if pipe >= NUM_PIPES {
+            return;
+        }
         let mut guard = self.inner.lock();
         let Some(d) = (&mut *guard).as_mut() else { return };
         match plane {
@@ -944,39 +1374,50 @@ impl DisplayCallbacks for DisplayBridge {
                     modifier: p.modifier,
                     src_x: p.src_x,
                     src_y: p.src_y,
+                    dst_w: p.dst_w,
+                    dst_h: p.dst_h,
                 };
-                if d.program_plane(&lp).is_ok() {
-                    d.last_plane = Some(lp);
+                if d.program_plane(pipe, &lp).is_ok() {
+                    d.pipes[pipe].last_plane = Some(lp);
                 }
             }
             None => {
-                d.wr(PLANE_CTL_1_A, 0);
-                d.wr(PLANE_SURF_1_A, 0);
-                d.active_bo = None;
-                d.last_plane = None;
+                d.wr(pipe_reg(PLANE_CTL_1_A, pipe), 0);
+                d.wr(pipe_reg(PLANE_SURF_1_A, pipe), 0);
+                d.pipes[pipe].active_bo = None;
+                d.pipes[pipe].last_plane = None;
             }
         }
     }
 
-    fn enable_vblank(&self) -> Result {
+    fn enable_vblank(&self, pipe: usize) -> Result {
+        if pipe >= NUM_PIPES {
+            return Err(EINVAL);
+        }
         let mut irq = self.irq.lock();
-        irq.vblank_enabled = true;
-        if irq.pipe_enabled {
-            irq.arm_vblank_hw();
+        irq.vblank_enabled[pipe] = true;
+        if irq.pipe_enabled[pipe] {
+            irq.arm_vblank_hw(pipe);
         }
         Ok(())
     }
 
-    fn disable_vblank(&self) {
+    fn disable_vblank(&self, pipe: usize) {
+        if pipe >= NUM_PIPES {
+            return;
+        }
         let mut irq = self.irq.lock();
-        irq.vblank_enabled = false;
-        irq.disable_vblank_hw();
+        irq.vblank_enabled[pipe] = false;
+        irq.disable_vblank_hw(pipe);
     }
 
-    fn vblank_counter(&self) -> u32 {
+    fn vblank_counter(&self, pipe: usize) -> u32 {
+        if pipe >= NUM_PIPES {
+            return 0;
+        }
         let irq = self.irq.lock();
         match &irq.bar {
-            Some(bar) => bar.try_read32(PIPE_FRMCOUNT_A).unwrap_or(0),
+            Some(bar) => bar.try_read32(pipe_reg(PIPE_FRMCOUNT_A, pipe)).unwrap_or(0),
             None => 0,
         }
     }
@@ -993,7 +1434,7 @@ impl DisplayCallbacks for DisplayBridge {
         let mut guard = self.inner.lock();
         if let Some(d) = (&mut *guard).as_mut() {
             d.pwm_duty = value.min(d.pwm_freq);
-            if d.pipe_enabled {
+            if d.pipes[0].enabled {
                 d.wr(BXT_BLC_PWM_DUTY1, d.pwm_duty);
             }
         }

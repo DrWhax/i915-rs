@@ -344,24 +344,44 @@ struct SignalState {
     needs_pump: bool,
     /// True while GPU interrupts are armed (cleared before suspend/shutdown).
     irq_enabled: bool,
+    /// Pending PCH display hotplug event to deliver from the threaded IRQ handler.
+    hotplug_pending: bool,
 }
 
 /// Clears what the GPU has raised so that it can interrupt again, and
-/// returns `(raised_engines, vblank_fired)`. Safe to call in hard-IRQ context.
-fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; 3], bool)> {
+/// returns `(raised_engines, vblank_pipe_mask, hotplug_fired)`. Safe in hard-IRQ.
+fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; 3], u8, bool)> {
     let mut raised = [0; 3];
-    let mut vblank = false;
+    let mut vblank_mask = 0u8;
+    let mut hotplug = false;
     let mstr = bar.try_read32(GFX_MSTR_IRQ)?;
     bar.try_write32(0, GFX_MSTR_IRQ)?;
     if mstr & (1 << 16) != 0 {
         let disp_ctl = bar.try_read32(crate::display::GEN11_DISPLAY_INT_CTL)?;
         bar.try_write32(0, crate::display::GEN11_DISPLAY_INT_CTL)?;
-        if disp_ctl & crate::display::GEN11_DE_PIPE_A_IRQ != 0 {
-            let iir = bar.try_read32(crate::display::GEN8_DE_PIPE_IIR_A)?;
-            if iir != 0 {
-                bar.try_write32(iir, crate::display::GEN8_DE_PIPE_IIR_A)?;
-                if iir & crate::display::GEN8_PIPE_VBLANK != 0 {
-                    vblank = true;
+        for (pipe, bit) in [
+            (0usize, crate::display::GEN11_DE_PIPE_A_IRQ),
+            (1usize, crate::display::GEN11_DE_PIPE_B_IRQ),
+        ] {
+            if disp_ctl & bit != 0 {
+                let iir_reg = crate::display::GEN8_DE_PIPE_IIR_BASE + pipe * 0x10;
+                let iir = bar.try_read32(iir_reg)?;
+                if iir != 0 {
+                    bar.try_write32(iir, iir_reg)?;
+                    if iir & crate::display::GEN8_PIPE_VBLANK != 0 {
+                        vblank_mask |= 1u8 << pipe;
+                    }
+                }
+            }
+        }
+        if disp_ctl & crate::display::GEN11_DE_PCH_IRQ != 0 {
+            let sde_iir = bar.try_read32(crate::display::SDEIIR)?;
+            if sde_iir != 0 {
+                bar.try_write32(sde_iir, crate::display::SDEIIR)?;
+                if sde_iir & crate::display::SDE_DDI_B_HPD != 0 {
+                    let ctl = bar.try_read32(crate::display::SHOTPLUG_CTL_DDI)?;
+                    bar.try_write32(ctl, crate::display::SHOTPLUG_CTL_DDI)?;
+                    hotplug = true;
                 }
             }
         }
@@ -395,7 +415,7 @@ fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; 3], bool)> {
         }
     }
     bar.try_write32(1 << 31, GFX_MSTR_IRQ)?;
-    Ok((raised, vblank))
+    Ok((raised, vblank_mask, hotplug))
 }
 
 /// What the hard-IRQ handler needs to acknowledge interrupts and signal
@@ -422,6 +442,7 @@ impl<'bound> Signals<'bound> {
                     raised: [0; 3],
                     needs_pump: false,
                     irq_enabled: false,
+                    hotplug_pending: false,
                 }),
             }),
             GFP_KERNEL,
@@ -480,9 +501,12 @@ impl<'bound> Signals<'bound> {
     fn take_raised(&self, poll_hw: bool) -> [u32; 3] {
         let mut st = self.state.lock();
         if poll_hw && st.irq_enabled {
-            if let Ok((hw, _)) = ack_irq(&self.bar) {
+            if let Ok((hw, _, hp)) = ack_irq(&self.bar) {
                 for lane in 0..3 {
                     st.raised[lane] |= hw[lane];
+                }
+                if hp {
+                    st.hotplug_pending = true;
                 }
             }
         }
@@ -491,15 +515,25 @@ impl<'bound> Signals<'bound> {
         raised
     }
 
+    /// Consumes any pending display hotplug event (called in threaded-IRQ context).
+    pub(crate) fn take_hotplug(&self) -> bool {
+        let mut st = self.state.lock();
+        core::mem::replace(&mut st.hotplug_pending, false)
+    }
+
     /// Hard-IRQ entry point: acknowledges GPU & display interrupts and signals
-    /// finished fences immediately. Returns `(wake_engine_thread, vblank_fired)`.
-    pub(crate) fn on_irq(&self) -> (bool, bool) {
+    /// finished fences immediately. Returns `(wake_irq_thread, vblank_pipe_mask)`.
+    pub(crate) fn on_irq(&self) -> (bool, u8) {
         let mut st = self.state.lock();
         if !st.irq_enabled {
-            return (false, false);
+            return (false, 0);
         }
-        let (raised, vblank) = ack_irq(&self.bar).unwrap_or(([0; 3], false));
+        let (raised, vblank_mask, hotplug) = ack_irq(&self.bar).unwrap_or(([0; 3], 0, false));
         let mut wake = st.needs_pump;
+        if hotplug {
+            st.hotplug_pending = true;
+            wake = true;
+        }
         let mut any_signalled = false;
         let mut any_gt_event = false;
         for lane in 0..self.pages.len() {
@@ -520,18 +554,16 @@ impl<'bound> Signals<'bound> {
                 }
                 st.waiting[lane].rotate_left(1);
             }
-            // If the lane just drained its last in-flight job, wake the thread
-            // so it releases buffers and drops forcewake for C6 residency.
             if had_waiting && st.waiting[lane][0].is_none() {
                 wake = true;
             }
         }
         // Wake on any unexpected/untracked GT completion so nothing can ever stall
-        // (pure display vblank IRQs without GT events need not wake the GT thread).
-        if !any_signalled && (any_gt_event || !vblank) {
+        // (pure display vblank IRQs without GT events need not wake the thread).
+        if !any_signalled && (any_gt_event || (vblank_mask == 0 && !hotplug)) {
             wake = true;
         }
-        (wake, vblank)
+        (wake, vblank_mask)
     }
 }
 

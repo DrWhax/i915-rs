@@ -19,7 +19,7 @@ use kernel::{
         ioctl,
         kms::{
             self,
-            SinglePipeKms, //
+            DualPipeKms, //
         }, //
     },
     irq,
@@ -60,15 +60,19 @@ pub(crate) struct RegData<'drm> {
 pub(crate) struct Interrupt<'bound> {
     engine: Arc<Mutex<Engine<'bound>>>,
     signals: Arc<crate::engine::Signals<'bound>>,
-    kms: Option<Arc<SinglePipeKms<DisplayBridge>>>,
+    kms: Option<Arc<DualPipeKms<DisplayBridge>>>,
 }
 
 impl irq::ThreadedHandler for Interrupt<'_> {
     fn handle(&self) -> irq::ThreadedIrqReturn {
-        let (wake, vblank) = self.signals.on_irq();
-        if vblank {
+        let (wake, vblank_mask) = self.signals.on_irq();
+        if vblank_mask != 0 {
             if let Some(kms) = &self.kms {
-                kms.handle_vblank();
+                for pipe in 0..kms::NUM_PIPES {
+                    if (vblank_mask & (1u8 << pipe)) != 0 {
+                        kms.handle_vblank(pipe);
+                    }
+                }
             }
         }
         if wake {
@@ -79,6 +83,11 @@ impl irq::ThreadedHandler for Interrupt<'_> {
     }
 
     fn handle_threaded(&self) -> irq::IrqReturn {
+        if self.signals.take_hotplug() {
+            if let Some(kms) = &self.kms {
+                kms.notify_hotplug();
+            }
+        }
         crate::engine::with_engine(&self.engine, |engine| {
             engine.interrupt(false);
             // With nothing left to do, the engines are let go at once. (Keeping
@@ -99,7 +108,7 @@ pub(crate) struct VdecData<'bound> {
     // Then the interrupt handler, before the vectors it was registered on.
     _irq: Pin<KBox<irq::ThreadedRegistration<'bound, Interrupt<'bound>>>>,
     _vectors: KBox<pci::IrqVectorRegistration<'bound>>,
-    kms: Option<Arc<SinglePipeKms<DisplayBridge>>>,
+    kms: Option<Arc<DualPipeKms<DisplayBridge>>>,
     engine: Arc<Mutex<Engine<'bound>>>,
 }
 
@@ -161,7 +170,7 @@ impl pci::Driver for VdecPciDriver {
             // SAFETY: `VdecPciDriver::unbind` calls `kms.callbacks().detach()`
             // before `'bound` ends (and on probe failure `detach` runs below).
             let bridge = unsafe { DisplayBridge::new(pdev, disp_bar)? };
-            match SinglePipeKms::init(&drm, bridge) {
+            match DualPipeKms::init(&drm, bridge) {
                 Ok(kms) => Some(kms),
                 Err(e) => {
                     dev_warn!(pdev, "KMS init failed ({:?}); continuing headless\n", e);
@@ -225,7 +234,7 @@ impl pci::Driver for VdecPciDriver {
         if let Some(kms) = &kms {
             kms.register_backlight(pdev.as_ref());
             kms.setup_fbdev();
-            dev_info!(pdev, "eDP-1 KMS display and backlight ready\n");
+            dev_info!(pdev, "eDP-1 + HDMI-A-1 dual-pipe KMS display and backlight ready\n");
         }
         dev_info!(pdev, "render, video and enhancement engines ready\n");
         Ok(VdecData { _reg: reg, _irq: irq, _vectors: vectors, kms, engine })

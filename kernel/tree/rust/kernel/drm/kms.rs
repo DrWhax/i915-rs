@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! Minimal atomic DRM KMS abstraction for a single-pipe display driver
-//! (1 primary plane, 1 CRTC with hardware vblank, 1 encoder, 1 eDP connector,
-//! fbdev client setup, and optional backlight class device).
+//! Atomic DRM KMS abstraction for a dual-pipe Gen12 display driver:
+//! - Pipe 0: `eDP-1` (primary plane, CRTC 0 with hardware vblank, encoder 0, backlight)
+//! - Pipe 1: `HDMI-A-1` (primary plane, CRTC 1 with hardware vblank, encoder 1, hotplug)
+//! Plus fbdev client setup and driver-managed dumb buffer allocation.
 
 use crate::{
     bindings,
@@ -40,6 +41,9 @@ use core::{
     }, //
 };
 
+/// Number of hardware display pipes exposed (`0` = Pipe A / eDP-1, `1` = Pipe B / HDMI-A-1).
+pub const NUM_PIPES: usize = 2;
+
 /// `DRM_FORMAT_XRGB8888` fourcc.
 pub const FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 /// `DRM_FORMAT_ARGB8888` fourcc.
@@ -53,7 +57,12 @@ pub const MOD_INTEL_X_TILED: u64 = 0x0100_0000_0000_0001;
 pub const MOD_INTEL_Y_TILED: u64 = 0x0100_0000_0000_0002;
 const MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
-/// Display timing parameters for a panel mode.
+/// `DRM_MODE_FLAG_PHSYNC` (positive horizontal sync polarity).
+pub const MODE_FLAG_PHSYNC: u32 = 1 << 0;
+/// `DRM_MODE_FLAG_PVSYNC` (positive vertical sync polarity).
+pub const MODE_FLAG_PVSYNC: u32 = 1 << 2;
+
+/// Display timing parameters for a panel or external monitor mode.
 #[derive(Clone, Copy)]
 pub struct ModeTiming {
     /// Pixel clock in kHz.
@@ -78,6 +87,8 @@ pub struct ModeTiming {
     pub width_mm: u16,
     /// Physical panel height in millimetres.
     pub height_mm: u16,
+    /// `DRM_MODE_FLAG_*` sync polarity flags.
+    pub flags: u32,
 }
 
 /// Active primary-plane scanout state passed to [`DisplayCallbacks::update_plane`].
@@ -98,50 +109,54 @@ pub struct ScanoutPlane<'a, O: IntoGEMObject> {
     pub src_x: u32,
     /// Source Y crop offset in pixels.
     pub src_y: u32,
+    /// Visible destination width on the CRTC.
+    pub dst_w: u32,
+    /// Visible destination height on the CRTC.
+    pub dst_h: u32,
 }
 
-/// Hardware callbacks implemented by a single-pipe Rust display driver.
+/// Hardware callbacks implemented by a multi-pipe Rust display driver.
 pub trait DisplayCallbacks: Send + Sync + 'static {
     /// Driver GEM object type stored in framebuffers.
     type Object: IntoGEMObject;
 
-    /// Reads the 128-byte base EDID block from the panel (e.g. over DP AUX).
-    /// Returns `true` if `out` holds a valid EDID.
-    fn read_edid(&self, out: &mut [u8; 128]) -> bool;
+    /// Returns `true` if the connector on `pipe` (`0` = eDP-1, `1` = HDMI-A-1) is connected.
+    fn is_connected(&self, pipe: usize) -> bool;
 
-    /// Fallback timing if EDID cannot be read.
-    fn fallback_mode(&self) -> ModeTiming;
+    /// Reads 128 or 256 bytes of EDID for `pipe` into `out`. Returns byte count (`0`, `128`, or `256`).
+    fn read_edid(&self, pipe: usize, out: &mut [u8; 256]) -> usize;
 
-    /// Enables the display pipe, encoder, and panel for `mode`.
-    fn enable_pipe(&self, mode: &ModeTiming);
+    /// Fallback timing if EDID cannot be read for `pipe`.
+    fn fallback_mode(&self, pipe: usize) -> Option<ModeTiming>;
 
-    /// Disables the display pipe and panel.
-    fn disable_pipe(&self);
+    /// Enables the display pipe, encoder, PLL, and output for `mode`.
+    fn enable_pipe(&self, pipe: usize, mode: &ModeTiming);
 
-    /// Programs the primary scanout plane, or disables it when `None`.
-    fn update_plane(&self, plane: Option<ScanoutPlane<'_, Self::Object>>);
+    /// Disables the display pipe and output.
+    fn disable_pipe(&self, pipe: usize);
 
-    /// Arms hardware vblank interrupts on Pipe 0.
-    fn enable_vblank(&self) -> Result;
+    /// Programs the primary scanout plane for `pipe`, or disables it when `None`.
+    fn update_plane(&self, pipe: usize, plane: Option<ScanoutPlane<'_, Self::Object>>);
 
-    /// Masks hardware vblank interrupts on Pipe 0.
-    fn disable_vblank(&self);
+    /// Arms hardware vblank interrupts on `pipe`.
+    fn enable_vblank(&self, pipe: usize) -> Result;
 
-    /// Returns the hardware vblank frame counter for Pipe 0.
-    fn vblank_counter(&self) -> u32;
+    /// Masks hardware vblank interrupts on `pipe`.
+    fn disable_vblank(&self, pipe: usize);
 
-    /// Returns `(current, max)` hardware backlight PWM duty/frequency.
+    /// Returns the hardware vblank frame counter for `pipe`.
+    fn vblank_counter(&self, pipe: usize) -> u32;
+
+    /// Returns `(current, max)` hardware backlight PWM duty/frequency (Pipe 0 / eDP-1).
     fn get_backlight(&self) -> (u32, u32);
 
     /// Sets hardware backlight PWM duty (`0..=max`).
     fn set_backlight(&self, value: u32);
 }
 
-/// Single-pipe atomic KMS pipeline owned by the DRM device (`Arc`-managed so
-/// `drm_mode_config_cleanup` always sees valid embedded DRM objects).
 #[repr(C)]
 #[pin_data]
-pub struct SinglePipeKms<H: DisplayCallbacks> {
+struct PipeSlot {
     #[pin]
     plane: Opaque<bindings::drm_plane>,
     #[pin]
@@ -150,6 +165,18 @@ pub struct SinglePipeKms<H: DisplayCallbacks> {
     encoder: Opaque<bindings::drm_encoder>,
     #[pin]
     connector: Opaque<bindings::drm_connector>,
+    index: usize,
+    owner: AtomicPtr<c_void>,
+}
+
+/// Dual-pipe atomic KMS pipeline (`Pipe 0` = eDP-1, `Pipe 1` = HDMI-A-1) owned
+/// by the DRM device (`Arc`-managed via `drmm` so `drm_mode_config_cleanup`
+/// always sees valid embedded DRM objects).
+#[repr(C)]
+#[pin_data]
+pub struct DualPipeKms<H: DisplayCallbacks> {
+    #[pin]
+    pipes: [PipeSlot; NUM_PIPES],
     dev: *mut bindings::drm_device,
     backlight: AtomicPtr<bindings::backlight_device>,
     vblank_ready: AtomicBool,
@@ -158,11 +185,11 @@ pub struct SinglePipeKms<H: DisplayCallbacks> {
 
 // SAFETY: DRM KMS callbacks synchronize through DRM modeset locks / event_lock,
 // and `H: Send + Sync` synchronizes hardware access internally.
-unsafe impl<H: DisplayCallbacks> Send for SinglePipeKms<H> {}
+unsafe impl<H: DisplayCallbacks> Send for DualPipeKms<H> {}
 // SAFETY: see above.
-unsafe impl<H: DisplayCallbacks> Sync for SinglePipeKms<H> {}
+unsafe impl<H: DisplayCallbacks> Sync for DualPipeKms<H> {}
 
-impl<H: DisplayCallbacks> SinglePipeKms<H> {
+impl<H: DisplayCallbacks> DualPipeKms<H> {
     const FORMATS: [u32; 2] = [FORMAT_XRGB8888, FORMAT_ARGB8888];
     const MODIFIERS: [u64; 4] = [MOD_LINEAR, MOD_INTEL_X_TILED, MOD_INTEL_Y_TILED, MOD_INVALID];
 
@@ -230,6 +257,7 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
     const CONNECTOR_FUNCS: bindings::drm_connector_funcs = {
         // SAFETY: zero-initialized vtable with explicit callbacks below.
         let mut f: bindings::drm_connector_funcs = unsafe { core::mem::zeroed() };
+        f.detect = Some(Self::connector_detect);
         f.fill_modes = Some(bindings::drm_helper_probe_single_connector_modes);
         f.destroy = Some(bindings::drm_connector_cleanup);
         f.reset = Some(bindings::drm_atomic_helper_connector_reset);
@@ -253,19 +281,20 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
         ops
     };
 
-    /// Initializes the single-pipe atomic KMS pipeline on an unregistered DRM device.
-    ///
-    /// Registers a `drmm` release action BEFORE `drmm_mode_config_init` so LIFO
-    /// teardown runs `drm_mode_config_cleanup` while `Arc<SinglePipeKms<H>>` is
-    /// still alive, then drops the `Arc` cleanly afterward.
+    /// Initializes the dual-pipe atomic KMS pipeline (`eDP-1` + `HDMI-A-1`) on
+    /// an unregistered DRM device.
     pub fn init<T: Driver>(dev: &Device<T>, callbacks: H) -> Result<Arc<Self>> {
         let raw_dev = dev.as_raw();
         let kms: Arc<Self> = Arc::pin_init(
             pin_init!(Self {
-                plane <- Opaque::init_zeroed(),
-                crtc <- Opaque::init_zeroed(),
-                encoder <- Opaque::init_zeroed(),
-                connector <- Opaque::init_zeroed(),
+                pipes <- pin_init::pin_init_array_from_fn(|i| pin_init!(PipeSlot {
+                    plane <- Opaque::init_zeroed(),
+                    crtc <- Opaque::init_zeroed(),
+                    encoder <- Opaque::init_zeroed(),
+                    connector <- Opaque::init_zeroed(),
+                    index: i,
+                    owner: AtomicPtr::new(ptr::null_mut()),
+                })),
                 dev: raw_dev,
                 backlight: AtomicPtr::new(ptr::null_mut()),
                 vblank_ready: AtomicBool::new(false),
@@ -273,6 +302,12 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
             }),
             GFP_KERNEL,
         )?;
+
+        // Record stable `owner` back-pointer in each pinned PipeSlot before exposing to DRM.
+        let owner_ptr = (&*kms as *const Self).cast_mut().cast::<c_void>();
+        for i in 0..NUM_PIPES {
+            kms.pipes[i].owner.store(owner_ptr, Ordering::Release);
+        }
 
         // Pin an Arc ref onto `drmm` BEFORE `drmm_mode_config_init`, so LIFO
         // managed cleanup destroys plane/crtc/encoder/connector before dropping `kms`.
@@ -288,78 +323,93 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
         // SAFETY: `raw_dev` is valid and unregistered.
         unsafe {
             (*raw_dev).mode_config.min_width = 64;
-            (*raw_dev).mode_config.max_width = 4096;
+            (*raw_dev).mode_config.max_width = 8192;
             (*raw_dev).mode_config.min_height = 64;
-            (*raw_dev).mode_config.max_height = 4096;
+            (*raw_dev).mode_config.max_height = 8192;
             (*raw_dev).mode_config.preferred_depth = 24;
             (*raw_dev).mode_config.funcs = &Self::MODE_CONFIG_FUNCS;
         }
 
-        // Primary plane.
-        // SAFETY: `kms.plane` lives inside the `Arc` kept alive past `drm_mode_config_cleanup`.
-        to_result(unsafe {
-            bindings::drm_universal_plane_init(
-                raw_dev,
-                kms.plane.get(),
-                0,
-                &Self::PLANE_FUNCS,
-                Self::FORMATS.as_ptr(),
-                Self::FORMATS.len() as u32,
-                Self::MODIFIERS.as_ptr(),
-                bindings::drm_plane_type_DRM_PLANE_TYPE_PRIMARY,
-                ptr::null(),
-            )
-        })?;
-        // SAFETY: `kms.plane` was just initialized; helper vtable is `'static`.
-        unsafe { bindings::drm_plane_helper_add(kms.plane.get(), &Self::PLANE_HELPER_FUNCS) };
+        let conn_types = [
+            bindings::DRM_MODE_CONNECTOR_eDP as c_int,
+            bindings::DRM_MODE_CONNECTOR_HDMIA as c_int,
+        ];
 
-        // CRTC (Pipe A).
-        // SAFETY: `kms.crtc` and `kms.plane` live in the `Arc`.
-        to_result(unsafe {
-            bindings::drm_crtc_init_with_planes(
-                raw_dev,
-                kms.crtc.get(),
-                kms.plane.get(),
-                ptr::null_mut(),
-                &Self::CRTC_FUNCS,
-                ptr::null(),
-            )
-        })?;
-        // SAFETY: `kms.crtc` was just initialized; helper vtable is `'static`.
-        unsafe { bindings::drm_crtc_helper_add(kms.crtc.get(), &Self::CRTC_HELPER_FUNCS) };
+        for i in 0..NUM_PIPES {
+            let slot = &kms.pipes[i];
+            // Primary plane for pipe `i`.
+            // SAFETY: `slot.plane` lives inside `Arc<Self>` kept alive past `drm_mode_config_cleanup`.
+            to_result(unsafe {
+                bindings::drm_universal_plane_init(
+                    raw_dev,
+                    slot.plane.get(),
+                    0,
+                    &Self::PLANE_FUNCS,
+                    Self::FORMATS.as_ptr(),
+                    Self::FORMATS.len() as u32,
+                    Self::MODIFIERS.as_ptr(),
+                    bindings::drm_plane_type_DRM_PLANE_TYPE_PRIMARY,
+                    ptr::null(),
+                )
+            })?;
+            // SAFETY: `slot.plane` was just initialized; helper vtable is `'static`.
+            unsafe { bindings::drm_plane_helper_add(slot.plane.get(), &Self::PLANE_HELPER_FUNCS) };
 
-        // Encoder (DDI A -> eDP).
-        // SAFETY: `kms.encoder` lives in the `Arc`.
-        to_result(unsafe {
-            bindings::drm_encoder_init(
-                raw_dev,
-                kms.encoder.get(),
-                &Self::ENCODER_FUNCS,
-                bindings::DRM_MODE_ENCODER_TMDS as c_int,
-                ptr::null(),
-            )
-        })?;
-        // SAFETY: `kms.encoder` and `kms.crtc` are initialized.
-        unsafe { (*kms.encoder.get()).possible_crtcs = bindings::drm_crtc_mask(kms.crtc.get()) };
+            // CRTC for pipe `i`.
+            // SAFETY: `slot.crtc` and `slot.plane` live in `Arc<Self>`.
+            to_result(unsafe {
+                bindings::drm_crtc_init_with_planes(
+                    raw_dev,
+                    slot.crtc.get(),
+                    slot.plane.get(),
+                    ptr::null_mut(),
+                    &Self::CRTC_FUNCS,
+                    ptr::null(),
+                )
+            })?;
+            // SAFETY: `slot.crtc` was just initialized; helper vtable is `'static`.
+            unsafe { bindings::drm_crtc_helper_add(slot.crtc.get(), &Self::CRTC_HELPER_FUNCS) };
 
-        // Connector (eDP-1).
-        // SAFETY: `kms.connector` lives in the `Arc`.
-        to_result(unsafe {
-            bindings::drm_connector_init(
-                raw_dev,
-                kms.connector.get(),
-                &Self::CONNECTOR_FUNCS,
-                bindings::DRM_MODE_CONNECTOR_eDP as c_int,
-            )
-        })?;
-        // SAFETY: `kms.connector` was just initialized; helper vtable is `'static`.
-        unsafe { bindings::drm_connector_helper_add(kms.connector.get(), &Self::CONNECTOR_HELPER_FUNCS) };
-        // SAFETY: `kms.connector` and `kms.encoder` are initialized.
-        to_result(unsafe { bindings::drm_connector_attach_encoder(kms.connector.get(), kms.encoder.get()) })?;
+            // Encoder for pipe `i` (bound exclusively to CRTC `i`).
+            // SAFETY: `slot.encoder` lives in `Arc<Self>`.
+            to_result(unsafe {
+                bindings::drm_encoder_init(
+                    raw_dev,
+                    slot.encoder.get(),
+                    &Self::ENCODER_FUNCS,
+                    bindings::DRM_MODE_ENCODER_TMDS as c_int,
+                    ptr::null(),
+                )
+            })?;
+            // SAFETY: `slot.encoder` and `slot.crtc` are initialized.
+            unsafe { (*slot.encoder.get()).possible_crtcs = bindings::drm_crtc_mask(slot.crtc.get()) };
 
-        // Hardware vblank support for 1 CRTC (Pipe A).
-        // SAFETY: `raw_dev` has 1 initialized CRTC.
-        to_result(unsafe { bindings::drm_vblank_init(raw_dev, 1) })?;
+            // Connector (`eDP-1` for Pipe 0, `HDMI-A-1` for Pipe 1).
+            // SAFETY: `slot.connector` lives in `Arc<Self>`.
+            to_result(unsafe {
+                bindings::drm_connector_init(
+                    raw_dev,
+                    slot.connector.get(),
+                    &Self::CONNECTOR_FUNCS,
+                    conn_types[i],
+                )
+            })?;
+            // SAFETY: `slot.connector` was just initialized; helper vtable is `'static`.
+            unsafe {
+                bindings::drm_connector_helper_add(slot.connector.get(), &Self::CONNECTOR_HELPER_FUNCS);
+                if i == 1 {
+                    (*slot.connector.get()).polled = bindings::DRM_CONNECTOR_POLL_HPD as u8;
+                }
+            }
+            // SAFETY: `slot.connector` and `slot.encoder` are initialized.
+            to_result(unsafe {
+                bindings::drm_connector_attach_encoder(slot.connector.get(), slot.encoder.get())
+            })?;
+        }
+
+        // Hardware vblank support for all pipes.
+        // SAFETY: `raw_dev` has `NUM_PIPES` initialized CRTCs.
+        to_result(unsafe { bindings::drm_vblank_init(raw_dev, NUM_PIPES as u32) })?;
         kms.vblank_ready.store(true, Ordering::Release);
 
         // Reset atomic states before device registration.
@@ -410,6 +460,15 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
         unsafe { bindings::drm_client_setup(self.dev, ptr::null()) };
     }
 
+    /// Notifies DRM / userspace compositors of an external connector hotplug event.
+    /// Must be called from process / threaded-IRQ context (not hard-IRQ).
+    pub fn notify_hotplug(&self) {
+        if self.vblank_ready.load(Ordering::Acquire) {
+            // SAFETY: `self.dev` is registered and alive while `vblank_ready` is true.
+            unsafe { bindings::drm_kms_helper_hotplug_event(self.dev) };
+        }
+    }
+
     /// Shuts down active display pipelines cleanly on driver unbind.
     pub fn shutdown(&self) {
         self.unregister_backlight();
@@ -418,12 +477,12 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
         unsafe { bindings::drm_atomic_helper_shutdown(self.dev) };
     }
 
-    /// Signals a hardware vblank interrupt on Pipe 0. Safe to call in hard-IRQ context.
-    pub fn handle_vblank(&self) {
-        if self.vblank_ready.load(Ordering::Acquire) {
-            // SAFETY: `self.crtc` is initialized and `drm_vblank_init` succeeded.
+    /// Signals a hardware vblank interrupt on `pipe`. Safe to call in hard-IRQ context.
+    pub fn handle_vblank(&self, pipe: usize) {
+        if pipe < NUM_PIPES && self.vblank_ready.load(Ordering::Acquire) {
+            // SAFETY: `self.pipes[pipe].crtc` is initialized and `drm_vblank_init` succeeded.
             unsafe {
-                bindings::drm_crtc_handle_vblank(self.crtc.get());
+                bindings::drm_crtc_handle_vblank(self.pipes[pipe].crtc.get());
             }
         }
     }
@@ -434,23 +493,32 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
     }
 
     unsafe extern "C" fn drmm_release_kms(_dev: *mut bindings::drm_device, res: *mut c_void) {
-        // SAFETY: `res` came from `Arc::into_raw` in `SinglePipeKms::init`.
+        // SAFETY: `res` came from `Arc::into_raw` in `DualPipeKms::init`.
         unsafe { drop(Arc::from_raw(res.cast::<Self>())) };
     }
 
-    unsafe fn from_plane<'a>(plane: *mut bindings::drm_plane) -> &'a Self {
-        // SAFETY: `plane` is the `plane` field embedded in `SinglePipeKms<H>`.
-        unsafe { &*container_of!(plane.cast::<Opaque<bindings::drm_plane>>(), Self, plane) }
+    unsafe fn from_plane<'a>(plane: *mut bindings::drm_plane) -> (&'a Self, usize) {
+        // SAFETY: `plane` is embedded in `PipeSlot` whose `owner` points to `DualPipeKms<H>`.
+        unsafe {
+            let slot = &*container_of!(plane.cast::<Opaque<bindings::drm_plane>>(), PipeSlot, plane);
+            (&*slot.owner.load(Ordering::Acquire).cast::<Self>(), slot.index)
+        }
     }
 
-    unsafe fn from_crtc<'a>(crtc: *mut bindings::drm_crtc) -> &'a Self {
-        // SAFETY: `crtc` is the `crtc` field embedded in `SinglePipeKms<H>`.
-        unsafe { &*container_of!(crtc.cast::<Opaque<bindings::drm_crtc>>(), Self, crtc) }
+    unsafe fn from_crtc<'a>(crtc: *mut bindings::drm_crtc) -> (&'a Self, usize) {
+        // SAFETY: `crtc` is embedded in `PipeSlot` whose `owner` points to `DualPipeKms<H>`.
+        unsafe {
+            let slot = &*container_of!(crtc.cast::<Opaque<bindings::drm_crtc>>(), PipeSlot, crtc);
+            (&*slot.owner.load(Ordering::Acquire).cast::<Self>(), slot.index)
+        }
     }
 
-    unsafe fn from_connector<'a>(conn: *mut bindings::drm_connector) -> &'a Self {
-        // SAFETY: `conn` is the `connector` field embedded in `SinglePipeKms<H>`.
-        unsafe { &*container_of!(conn.cast::<Opaque<bindings::drm_connector>>(), Self, connector) }
+    unsafe fn from_connector<'a>(conn: *mut bindings::drm_connector) -> (&'a Self, usize) {
+        // SAFETY: `conn` is embedded in `PipeSlot` whose `owner` points to `DualPipeKms<H>`.
+        unsafe {
+            let slot = &*container_of!(conn.cast::<Opaque<bindings::drm_connector>>(), PipeSlot, connector);
+            (&*slot.owner.load(Ordering::Acquire).cast::<Self>(), slot.index)
+        }
     }
 
     unsafe extern "C" fn plane_atomic_check(
@@ -484,19 +552,21 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
     ) {
         // SAFETY: `plane` and `state` are valid pointers provided by DRM atomic commit.
         unsafe {
-            let kms = Self::from_plane(plane);
+            let (kms, pipe) = Self::from_plane(plane);
             let new_state = bindings::drm_atomic_get_new_plane_state(state, plane);
             if new_state.is_null() || !(*new_state).visible || (*new_state).fb.is_null() {
-                kms.callbacks.update_plane(None);
+                kms.callbacks.update_plane(pipe, None);
                 return;
             }
             let fb = (*new_state).fb;
             let raw_obj = bindings::drm_gem_fb_get_obj(fb, 0);
             if raw_obj.is_null() {
-                kms.callbacks.update_plane(None);
+                kms.callbacks.update_plane(pipe, None);
                 return;
             }
             let obj = H::Object::from_raw(raw_obj);
+            let dst_w = ((*new_state).dst.x2 - (*new_state).dst.x1).max(0) as u32;
+            let dst_h = ((*new_state).dst.y2 - (*new_state).dst.y1).max(0) as u32;
             let scanout = ScanoutPlane {
                 obj,
                 width: (*fb).width,
@@ -504,10 +574,12 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
                 pitch: (*fb).pitches[0],
                 format: bindings::drm_fb_fourcc(fb),
                 modifier: (*fb).modifier,
-                src_x: (*new_state).src_x >> 16,
-                src_y: (*new_state).src_y >> 16,
+                src_x: ((*new_state).src.x1.max(0) as u32) >> 16,
+                src_y: ((*new_state).src.y1.max(0) as u32) >> 16,
+                dst_w: if dst_w > 0 { dst_w } else { (*fb).width },
+                dst_h: if dst_h > 0 { dst_h } else { (*fb).height },
             };
-            kms.callbacks.update_plane(Some(scanout));
+            kms.callbacks.update_plane(pipe, Some(scanout));
         }
     }
 
@@ -515,9 +587,9 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
         plane: *mut bindings::drm_plane,
         _state: *mut bindings::drm_atomic_commit,
     ) {
-        // SAFETY: `plane` is embedded in `SinglePipeKms<H>`.
-        let kms = unsafe { Self::from_plane(plane) };
-        kms.callbacks.update_plane(None);
+        // SAFETY: `plane` is embedded in `PipeSlot`.
+        let (kms, pipe) = unsafe { Self::from_plane(plane) };
+        kms.callbacks.update_plane(pipe, None);
     }
 
     unsafe extern "C" fn crtc_atomic_enable(
@@ -526,11 +598,11 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
     ) {
         // SAFETY: `crtc` and `state` are valid pointers provided by DRM atomic commit.
         unsafe {
-            let kms = Self::from_crtc(crtc);
+            let (kms, pipe) = Self::from_crtc(crtc);
             let new_state = bindings::drm_atomic_get_new_crtc_state(state, crtc);
             let mode = if !new_state.is_null() && (*new_state).adjusted_mode.hdisplay > 0 {
                 let m = &(*new_state).adjusted_mode;
-                ModeTiming {
+                Some(ModeTiming {
                     clock_khz: m.clock as u32,
                     hdisplay: m.hdisplay,
                     hsync_start: m.hsync_start,
@@ -540,13 +612,16 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
                     vsync_start: m.vsync_start,
                     vsync_end: m.vsync_end,
                     vtotal: m.vtotal,
-                    width_mm: m.width_mm as u16,
-                    height_mm: m.height_mm as u16,
-                }
+                    width_mm: m.width_mm,
+                    height_mm: m.height_mm,
+                    flags: m.flags,
+                })
             } else {
-                kms.callbacks.fallback_mode()
+                kms.callbacks.fallback_mode(pipe)
             };
-            kms.callbacks.enable_pipe(&mode);
+            if let Some(mode) = mode {
+                kms.callbacks.enable_pipe(pipe, &mode);
+            }
             bindings::drm_crtc_vblank_on(crtc);
         }
     }
@@ -557,9 +632,9 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
     ) {
         // SAFETY: `crtc` is valid during DRM atomic disable.
         unsafe {
-            let kms = Self::from_crtc(crtc);
+            let (kms, pipe) = Self::from_crtc(crtc);
             bindings::drm_crtc_vblank_off(crtc);
-            kms.callbacks.disable_pipe();
+            kms.callbacks.disable_pipe(pipe);
             if !(*crtc).state.is_null() {
                 let event = (*(*crtc).state).event;
                 if !event.is_null() {
@@ -587,33 +662,47 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
     }
 
     unsafe extern "C" fn crtc_enable_vblank(crtc: *mut bindings::drm_crtc) -> c_int {
-        // SAFETY: `crtc` is embedded in `SinglePipeKms<H>`.
-        let kms = unsafe { Self::from_crtc(crtc) };
+        // SAFETY: `crtc` is embedded in `PipeSlot`.
+        let (kms, pipe) = unsafe { Self::from_crtc(crtc) };
         from_result(|| {
-            kms.callbacks.enable_vblank()?;
+            kms.callbacks.enable_vblank(pipe)?;
             Ok(0)
         })
     }
 
     unsafe extern "C" fn crtc_disable_vblank(crtc: *mut bindings::drm_crtc) {
-        // SAFETY: `crtc` is embedded in `SinglePipeKms<H>`.
-        let kms = unsafe { Self::from_crtc(crtc) };
-        kms.callbacks.disable_vblank();
+        // SAFETY: `crtc` is embedded in `PipeSlot`.
+        let (kms, pipe) = unsafe { Self::from_crtc(crtc) };
+        kms.callbacks.disable_vblank(pipe);
     }
 
     unsafe extern "C" fn crtc_vblank_counter(crtc: *mut bindings::drm_crtc) -> u32 {
-        // SAFETY: `crtc` is embedded in `SinglePipeKms<H>`.
-        let kms = unsafe { Self::from_crtc(crtc) };
-        kms.callbacks.vblank_counter()
+        // SAFETY: `crtc` is embedded in `PipeSlot`.
+        let (kms, pipe) = unsafe { Self::from_crtc(crtc) };
+        kms.callbacks.vblank_counter(pipe)
+    }
+
+    unsafe extern "C" fn connector_detect(
+        connector: *mut bindings::drm_connector,
+        _force: bool,
+    ) -> bindings::drm_connector_status {
+        // SAFETY: `connector` is embedded in `PipeSlot`.
+        let (kms, pipe) = unsafe { Self::from_connector(connector) };
+        if kms.callbacks.is_connected(pipe) {
+            bindings::drm_connector_status_connector_status_connected
+        } else {
+            bindings::drm_connector_status_connector_status_disconnected
+        }
     }
 
     unsafe extern "C" fn connector_get_modes(connector: *mut bindings::drm_connector) -> c_int {
-        // SAFETY: `connector` is embedded in `SinglePipeKms<H>` and holds a valid `dev`.
+        // SAFETY: `connector` is embedded in `PipeSlot` and holds a valid `dev`.
         unsafe {
-            let kms = Self::from_connector(connector);
-            let mut raw_edid = [0u8; 128];
-            if kms.callbacks.read_edid(&mut raw_edid) {
-                let edid = bindings::drm_edid_alloc(raw_edid.as_ptr().cast(), raw_edid.len());
+            let (kms, pipe) = Self::from_connector(connector);
+            let mut raw_edid = [0u8; 256];
+            let len = kms.callbacks.read_edid(pipe, &mut raw_edid);
+            if len >= 128 {
+                let edid = bindings::drm_edid_alloc(raw_edid.as_ptr().cast(), len);
                 if !edid.is_null() {
                     let _ = bindings::drm_edid_connector_update(connector, edid);
                     let count = bindings::drm_edid_connector_add_modes(connector);
@@ -623,7 +712,9 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
                     }
                 }
             }
-            let t = kms.callbacks.fallback_mode();
+            let Some(t) = kms.callbacks.fallback_mode(pipe) else {
+                return 0;
+            };
             let mode = bindings::drm_mode_create((*connector).dev);
             if mode.is_null() {
                 return 0;
@@ -639,6 +730,7 @@ impl<H: DisplayCallbacks> SinglePipeKms<H> {
             (*mode).vtotal = t.vtotal;
             (*mode).width_mm = t.width_mm;
             (*mode).height_mm = t.height_mm;
+            (*mode).flags = t.flags;
             (*mode).type_ = (bindings::DRM_MODE_TYPE_DRIVER | bindings::DRM_MODE_TYPE_PREFERRED) as u8;
             bindings::drm_mode_set_name(mode);
             bindings::drm_mode_probed_add(connector, mode);
