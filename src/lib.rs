@@ -17,6 +17,7 @@ pub mod dpb;
 pub mod drm;
 pub mod error;
 pub mod h264;
+pub mod h264enc;
 pub mod hcp;
 pub mod hevc;
 pub mod hevcdec;

@@ -1,0 +1,69 @@
+//! The H.264 encoder: what it writes decodes (with our own decoder) to
+//! pictures close to what went in, and intra frames come at the interval asked for.
+
+use i915_vdec::decoder::Decoder;
+use i915_vdec::drm::Device;
+use i915_vdec::h264enc::H264Encoder;
+use std::fs;
+
+const CAPTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/captures");
+
+fn device() -> Device {
+    Device::open(i915_vdec::test_device()).unwrap()
+}
+
+/// Peak signal-to-noise ratio of two pictures, in decibels.
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    let error: u64 = a.iter().zip(b).map(|(&x, &y)| (x as i64 - y as i64).pow(2) as u64).sum();
+    10.0 * (255.0f64 * 255.0 * a.len() as f64 / error.max(1) as f64).log10()
+}
+
+#[test]
+fn encoded_frames_decode_to_what_went_in() {
+    // A decoded clip serves as input: 352x288, NV12.
+    let input = fs::read(format!("{CAPTURES}/vp9a/vp9a.sw.yuv")).unwrap();
+    let (width, height) = (352, 288);
+    let frame = width * height * 3 / 2;
+    for (qp, least) in [(20, 40.0), (30, 34.0), (44, 26.0)] {
+        let mut encoder = H264Encoder::new(device(), width as u32, height as u32, qp, 5, (30, 1)).unwrap();
+        let mut stream = Vec::new();
+        let mut sizes = Vec::new();
+        for picture in input.chunks_exact(frame) {
+            let unit = encoder.encode(picture).unwrap();
+            sizes.push(unit.len());
+            stream.extend(unit);
+        }
+        let decoded = Decoder::new(device()).unwrap().decode(&stream).unwrap();
+        assert_eq!(decoded.len(), input.len() / frame);
+        for (i, (out, picture)) in decoded.iter().zip(input.chunks_exact(frame)).enumerate() {
+            assert_eq!((out.width, out.height), (width as u32, height as u32));
+            let quality = psnr(&out.nv12, picture);
+            assert!(quality > least, "frame {i} at quantiser {qp}: {quality:.1} dB");
+        }
+        // Intra frames (with parameter sets in front) every five frames.
+        let starts: Vec<usize> = (0..sizes.len()).filter(|&i| i % 5 == 0).collect();
+        let mut at = 0;
+        for (i, size) in sizes.iter().enumerate() {
+            let has_sps = stream[at..at + size].windows(5).any(|w| w == [0, 0, 0, 1, 0x67]);
+            assert_eq!(has_sps, starts.contains(&i), "frame {i}");
+            at += size;
+        }
+    }
+}
+
+#[test]
+fn odd_sizes_and_bad_settings() {
+    assert!(H264Encoder::new(device(), 16, 16, 26, 30, (30, 1)).is_err());
+    assert!(H264Encoder::new(device(), 352, 288, 0, 30, (30, 1)).is_err());
+    assert!(H264Encoder::new(device(), 352, 288, 52, 30, (30, 1)).is_err());
+    assert!(H264Encoder::new(device(), 353, 288, 26, 30, (30, 1)).is_err());
+    // A size that is not whole macroblocks: the stream says what to crop.
+    let (width, height) = (200usize, 120usize);
+    let picture: Vec<u8> = (0..width * height * 3 / 2).map(|i| (i % 251) as u8).collect();
+    let mut encoder = H264Encoder::new(device(), width as u32, height as u32, 24, 30, (25, 1)).unwrap();
+    assert!(encoder.encode(&picture[1..]).is_err());
+    let stream = encoder.encode(&picture).unwrap();
+    let decoded = Decoder::new(device()).unwrap().decode(&stream).unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!((decoded[0].width, decoded[0].height), (200, 120));
+}
