@@ -19,7 +19,7 @@ A stack for the N97's iGPU (8086:46d1) with no C GPU driver in the decode, rende
 | Sandboxed decode binary | `src/bin/vdec.rs` | Takes H.264, HEVC, AV1 (IVF/OBU), VP9 (IVF) on stdin |
 
 There is no display support: nothing reaches a monitor without the C i915 driver. That is the
-largest missing piece (section 6).
+largest missing piece (section 7).
 
 ## 2. Standing rules from the user
 
@@ -30,7 +30,63 @@ largest missing piece (section 6).
 - Never create websites, claude.ai artifacts or Docs without asking. Write documents as local Markdown.
 - The user dislikes a lecturing tone.
 
-## 3. How to work on it
+## 3. The dev VM and how to get in
+
+Everything is built and tested on one VM, which has the N97's iGPU passed through whole.
+
+| | |
+|---|---|
+| VM | Proxmox VM 104 on node `pve`, hostname `rust`, Debian trixie with KDE |
+| Address | `192.168.1.100` |
+| Login | user `jurre`, key `~/.ssh/id_nopass` on the Mac, passwordless `sudo` |
+| Machine | q35 with a virtual IOMMU, 2 virtual CPUs (no AVX, no SHA extensions), about 8 GiB of RAM |
+| GPU | `0000:01:00.0` (8086:46d1), alone in its IOMMU group; a `bochs` virtual display is card 0 |
+| Kernels | stock Debian 6.12 (GRUB's saved default) and the self-built `7.3.6-rust` in `~/kernel/linux-7.3.6` |
+| Proxmox host | `192.168.1.9`; reachable only through a power-only API token |
+
+```sh
+ssh -i ~/.ssh/id_nopass -o IdentitiesOnly=yes jurre@192.168.1.100
+```
+
+For long commands add `-o ServerAliveInterval=30`.
+
+**Booting the right kernel.** The Rust driver needs the `7.3.6-rust` kernel, through the GRUB
+entry `rust-pt`. It is not the default, so after any plain reboot or reset:
+
+```sh
+sudo grub-reboot rust-pt && sudo systemctl reboot     # then wait about 80 s
+uname -rv                                             # 7.3.6-rust #13
+sudo ~/i915-vdec/tools/kernel-setup.sh 0000:01:00.0   # bind the Rust driver
+```
+
+**If the VM stops answering** (a hang, or a real suspend that never wakes), reset it through
+Proxmox. The token is in `~/.config/rust-intel-i915/pve.env` on the Mac (`PVE_HOST`, `PVE_VMID`,
+`PVE_TOKEN`); it can stop, start and reset the VM and nothing else. Do not log in to the host.
+
+```sh
+set -a; . ~/.config/rust-intel-i915/pve.env; set +a
+curl -sk -X POST -H "Authorization: PVEAPIToken=$PVE_TOKEN" \
+  "https://$PVE_HOST:8006/api2/json/nodes/pve/qemu/$PVE_VMID/status/reset"
+```
+
+After a reset it comes up on the stock kernel with the C i915 driver; boot `rust-pt` as above.
+
+**On the VM**
+
+| Path | What |
+|---|---|
+| `~/i915-vdec` | The synced source tree and its `target/` |
+| `~/kernel/linux-7.3.6` | The kernel tree the driver and the tree patch are built in |
+| `~/modinst.sh` | Installs the freshly built module and rebinds; prints the render node |
+| `~/glmark.sh`, `~/vkshot.sh NAME ENV=..` | glmark2 and vkcube under a headless Weston (screenshots in `/tmp`) |
+| `~/clips`, `~/conformance`, `~/av1vec`, `~/vp9vec`, `~/hevcvec`, `~/hevc10` | Test and benchmark streams |
+| `~/enc`, `~/vp9`, `~/hevc` | Scratch from the capture work (inputs, reference streams) |
+| `~/players/fastiplayer` | The video player used for the playback CPU measurements |
+
+The reference Intel stack (C i915, iHD, Mesa) is installed too, which is what the comparisons and
+captures run against: `sudo tools/kernel-setup.sh 0000:01:00.0 --release` hands the GPU to i915.
+
+## 4. How to work on it
 
 Source lives on the Mac in this directory. Build and test happen on the VM.
 
@@ -96,7 +152,7 @@ For the encoders, sweeps over quantiser and size showed which words vary; the sc
 and `full.py` parse a capture, `sweep.py` and `sweep_hevc.py` run the sweeps, `cmpenc.py` compares
 our traced commands with a capture.
 
-## 4. Verified state
+## 5. Verified state
 
 All on the Rust kernel driver, last full run on the final commit.
 
@@ -132,7 +188,7 @@ size that is not whole blocks (418x254), where our edge padding differs.
 Against the C i915 driver on the same VM and userspace, the Rust driver was level or ahead on every
 decode and render measurement at the last comparison (commit `292959b`).
 
-## 5. Things that are easy to get wrong
+## 6. Things that are easy to get wrong
 
 - **Job completion on media engines is a flush with a post-sync store**, not a plain store. With a
   plain store, waiters were told a picture was done before the pipeline had written it; HEVC output
@@ -157,7 +213,7 @@ decode and render measurement at the last comparison (commit `292959b`).
 - **The VM's CPU has no SHA extensions:** piping 4K output through `sha256sum` takes about 14 s per
   300 frames. Use `md5sum` or compare files.
 
-## 6. Open items
+## 7. Open items
 
 In the order I would take them.
 
@@ -182,7 +238,7 @@ In the order I would take them.
    three batches on each. Some allocations happen under the engine lock. The interrupt thread costs
    2 to 3 ms/s during playback (i915 does the same work in softirq context).
 
-## 7. Where things are
+## 8. Where things are
 
 | Path | What |
 |---|---|
