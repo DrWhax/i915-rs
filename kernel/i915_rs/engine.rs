@@ -647,7 +647,7 @@ const BATCH_TIMEOUT: Delta = Delta::from_millis(2_000);
 const RPS_WINDOW_NS: i64 = 25_000_000;
 /// Idle gap after which the GPU wakes at its efficient frequency (`RPe`)
 /// instead of immediately resuming at previous turbo frequency.
-const RPS_IDLE_RESET_NS: i64 = 100_000_000;
+const RPS_IDLE_RESET_NS: i64 = 250_000_000;
 
 /// Dynamic Render P-State (frequency scaling) controller.
 /// Frequencies are stored in Gen12 hardware units of 50/3 MHz (16.67 MHz).
@@ -757,13 +757,20 @@ impl Rps {
         }
     }
 
+    /// Immediately requests max turbo frequency when a client blocks waiting
+    /// on an active GPU job (matching Linux i915 `intel_rps_boost`).
+    fn boost(&mut self, bar: &Bar0<'_>) {
+        self.target = self.max;
+        self.apply(bar, self.max);
+    }
+
     fn evaluate(&mut self, window_ns: i64, now: Instant<Monotonic>) {
         let util = (self.busy_ns.saturating_mul(100) / window_ns.max(1)).clamp(0, 100);
-        if util >= 50 {
+        if util >= 35 {
             self.target = self.max;
-        } else if util >= 25 {
-            self.target = (self.target + 6).min(self.max);
-        } else if util < 15 {
+        } else if util >= 15 {
+            self.target = (self.target + 12).min(self.max);
+        } else if util < 10 {
             self.target = self.target.saturating_sub(3).max(self.min);
         }
         self.window_start = now;
@@ -985,10 +992,19 @@ impl<'bound> Engine<'bound> {
     fn set_frequency(&mut self) -> Result {
         let cap = self.rd(RP_STATE_CAP)?;
         self.rps.configure(cap);
+        const MEDIA_IS_GFX: u32 = 1 << 15;
         const NORMAL_MODE: u32 = 2 << 9;
-        self.wr(RP_CONTROL, NORMAL_MODE)?;
+        self.wr(RP_CONTROL, MEDIA_IS_GFX | NORMAL_MODE)?;
         self.rps.apply(&self.bar, self.rps.min);
         Ok(())
+    }
+
+    /// Boosts GPU frequency to `RP0` while a client is blocked waiting on an
+    /// active job (waitboost, matching Linux `intel_rps_boost`).
+    pub(crate) fn boost(&mut self) {
+        if !self.dead && self.woken && self.lanes.iter().any(|l| !l.flying.is_empty()) {
+            self.rps.boost(&self.bar);
+        }
     }
 
     /// Lets the hardware power the GT down when it is idle (render C6) and

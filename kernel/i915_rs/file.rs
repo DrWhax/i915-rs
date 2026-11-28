@@ -780,7 +780,15 @@ impl File {
     /// Waits until no job uses `bo`, for at most `millis` (forever if
     /// negative). `ETIME` if the time runs out.
     fn wait_idle(reg: &RegData<'_>, bo: &Bo, millis: i64) -> Result {
-        crate::engine::with_engine(&reg.engine, |e| e.pump());
+        if !fence::busy(bo) {
+            return Ok(());
+        }
+        crate::engine::with_engine(&reg.engine, |e| {
+            e.pump();
+            if millis != 0 && fence::busy(bo) {
+                e.boost();
+            }
+        });
         if !fence::busy(bo) {
             return Ok(());
         }
