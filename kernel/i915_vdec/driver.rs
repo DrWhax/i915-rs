@@ -237,7 +237,8 @@ impl pci::Driver for VdecPciDriver {
         if let Some(kms) = &kms {
             kms.register_backlight(pdev.as_ref());
             kms.setup_fbdev();
-            dev_info!(pdev, "eDP-1 + HDMI-A-1 + DP-1 (USB-C) KMS display and backlight ready\n");
+            kms.register_audio(pdev.as_ref());
+            dev_info!(pdev, "eDP-1 + HDMI-A-1 + DP-1 (USB-C) KMS display, audio, and backlight ready\n");
         }
         dev_info!(pdev, "render, video and enhancement engines ready\n");
         Ok(VdecData { _reg: reg, _irq: irq, _vectors: vectors, kms, engine })

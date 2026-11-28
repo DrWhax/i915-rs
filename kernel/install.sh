@@ -55,6 +55,13 @@ grep -q drm_blend "$tree/rust/bindings/bindings_helper.h" ||
   sed -i 's|^#include <drm/drm_connector.h>|#include <drm/drm_blend.h>\n&|' "$tree/rust/bindings/bindings_helper.h"
 grep -q linux/aperture.h "$tree/rust/bindings/bindings_helper.h" ||
   sed -i 's|^#include <linux/backlight.h>|#include <linux/aperture.h>\n&|' "$tree/rust/bindings/bindings_helper.h"
+grep -q drm/intel/i915_component.h "$tree/rust/bindings/bindings_helper.h" ||
+  sed -i 's|^#include <linux/backlight.h>|#include <linux/component.h>\n#include <drm/intel/i915_component.h>\n&|' "$tree/rust/bindings/bindings_helper.h"
+# Allow Intel HD-Audio / SOF (`snd-hda-core`) to bind our pure-Rust `i915_vdec`
+# driver's `I915_COMPONENT_AUDIO` component alongside `i915` and `xe`.
+if [ -f "$tree/sound/hda/core/i915.c" ] && ! grep -q '"i915_vdec"' "$tree/sound/hda/core/i915.c"; then
+  sed -i 's|!strcmp(dev->driver->name, "i915")|!strcmp(dev->driver->name, "i915") \|\| !strcmp(dev->driver->name, "i915_vdec")|' "$tree/sound/hda/core/i915.c"
+fi
 grep -q "pub mod syncobj" "$tree/rust/kernel/drm/mod.rs" ||
   sed -i 's|^pub mod ioctl;|&\npub mod syncobj;|' "$tree/rust/kernel/drm/mod.rs"
 grep -q FEAT_SYNCOBJ "$tree/rust/kernel/drm/driver.rs" || {

@@ -42,6 +42,10 @@ use core::{
     }, //
 };
 
+/// Active `DualPipeKms<H>` instance registered with Linux's `I915_COMPONENT_AUDIO`
+/// component framework (there is one integrated Intel GPU on the platform).
+static AUDIO_OWNER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
 /// Number of hardware display pipes exposed:
 /// `0` = Pipe A (`eDP-1`), `1` = Pipe B (`HDMI-A-1`), `2` = Pipe C (`DP-1` USB-C).
 pub const NUM_PIPES: usize = 3;
@@ -177,6 +181,31 @@ pub trait DisplayCallbacks: Send + Sync + 'static {
 
     /// Sets hardware backlight PWM duty (`0..=max`).
     fn set_backlight(&self, value: u32);
+
+    /// Powers on the display audio domain (`PG2`/`PG3`, `AUD_FREQ_CNTRL`, `AUD_PIN_BUF_CTL`).
+    fn audio_get_power(&self) {}
+
+    /// Releases a reference to the display audio power domain.
+    fn audio_put_power(&self) {}
+
+    /// Toggles the HDA codec wake override signal (`HSW_AUD_CHICKENBIT`).
+    fn audio_codec_wake_override(&self, _enable: bool) {}
+
+    /// Returns the active display Core Display Clock (CDCLK) in kHz.
+    fn audio_get_cdclk_khz(&self) -> i32 {
+        307_200
+    }
+
+    /// Programs HDMI/DP audio N/CTS for `port`/`pipe` at PCM `rate` Hz.
+    fn audio_sync_rate(&self, _port: i32, _pipe: i32, _rate: i32) -> i32 {
+        0
+    }
+
+    /// Returns the Intel `enum port` index (`PORT_B = 1`, `PORT_TC1 = 3`, `PORT_TC2 = 4`)
+    /// currently driven by `pipe`, or `-1` if `pipe` has no active audio-capable output.
+    fn audio_port_for_pipe(&self, _pipe: usize) -> i32 {
+        -1
+    }
 }
 
 #[repr(C)]
@@ -206,6 +235,8 @@ pub struct DualPipeKms<H: DisplayCallbacks> {
     pipes: [PipeSlot; NUM_PIPES],
     dev: *mut bindings::drm_device,
     backlight: AtomicPtr<bindings::backlight_device>,
+    audio_dev: AtomicPtr<bindings::device>,
+    audio_acomp: AtomicPtr<bindings::i915_audio_component>,
     vblank_ready: AtomicBool,
     callbacks: H,
 }
@@ -319,6 +350,27 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         ops
     };
 
+    const AUDIO_COMP_OPS: bindings::component_ops = {
+        // SAFETY: zero-initialized component_ops with bind and unbind callbacks.
+        let mut ops: bindings::component_ops = unsafe { core::mem::zeroed() };
+        ops.bind = Some(Self::audio_component_bind);
+        ops.unbind = Some(Self::audio_component_unbind);
+        ops
+    };
+
+    const AUDIO_OPS: bindings::drm_audio_component_ops = {
+        // SAFETY: zero-initialized drm_audio_component_ops with explicit callbacks below.
+        let mut ops: bindings::drm_audio_component_ops = unsafe { core::mem::zeroed() };
+        ops.owner = ptr::null_mut();
+        ops.get_power = Some(Self::audio_op_get_power);
+        ops.put_power = Some(Self::audio_op_put_power);
+        ops.codec_wake_override = Some(Self::audio_op_codec_wake_override);
+        ops.get_cdclk_freq = Some(Self::audio_op_get_cdclk_freq);
+        ops.sync_audio_rate = Some(Self::audio_op_sync_audio_rate);
+        ops.get_eld = Some(Self::audio_op_get_eld);
+        ops
+    };
+
     /// Initializes the dual-pipe atomic KMS pipeline (`eDP-1` + `HDMI-A-1`) on
     /// an unregistered DRM device.
     pub fn init<T: Driver>(dev: &Device<T>, callbacks: H) -> Result<Arc<Self>> {
@@ -336,6 +388,8 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                 })),
                 dev: raw_dev,
                 backlight: AtomicPtr::new(ptr::null_mut()),
+                audio_dev: AtomicPtr::new(ptr::null_mut()),
+                audio_acomp: AtomicPtr::new(ptr::null_mut()),
                 vblank_ready: AtomicBool::new(false),
                 callbacks,
             }),
@@ -558,8 +612,59 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         }
     }
 
+    /// Registers the Intel HD-Audio / SOF `I915_COMPONENT_AUDIO` component on `parent`.
+    pub fn register_audio(&self, parent: &CoreDevice) {
+        let dev = parent.as_raw();
+        AUDIO_OWNER.store((self as *const Self).cast_mut().cast(), Ordering::Release);
+        // SAFETY: `dev` is the bound PCI device and `AUDIO_COMP_OPS` is `'static`.
+        let ret = unsafe {
+            bindings::component_add_typed(
+                dev,
+                &Self::AUDIO_COMP_OPS,
+                bindings::i915_component_type_I915_COMPONENT_AUDIO as c_int,
+            )
+        };
+        if ret == 0 {
+            self.audio_dev.store(dev, Ordering::Release);
+        } else {
+            AUDIO_OWNER.store(ptr::null_mut(), Ordering::Release);
+        }
+    }
+
+    /// Unregisters the `I915_COMPONENT_AUDIO` component if registered.
+    pub fn unregister_audio(&self) {
+        let dev = self.audio_dev.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !dev.is_null() {
+            // SAFETY: `dev` was registered with `component_add_typed(..., &Self::AUDIO_COMP_OPS, ...)`.
+            unsafe { bindings::component_del(dev, &Self::AUDIO_COMP_OPS) };
+        }
+        self.audio_acomp.store(ptr::null_mut(), Ordering::Release);
+        AUDIO_OWNER.store(ptr::null_mut(), Ordering::Release);
+    }
+
+    /// Notifies the bound HDA/SOF audio driver that pin/ELD state changed on `port`.
+    fn notify_audio_port(&self, port: i32) {
+        if port < 0 {
+            return;
+        }
+        let acomp = self.audio_acomp.load(Ordering::Acquire);
+        if acomp.is_null() {
+            return;
+        }
+        // SAFETY: `acomp` is valid while bound (cleared in `audio_component_unbind`).
+        unsafe {
+            let aops = (*acomp).base.audio_ops;
+            if !aops.is_null() {
+                if let Some(notify) = (*aops).pin_eld_notify {
+                    notify((*aops).audio_ptr, port as c_int, -1);
+                }
+            }
+        }
+    }
+
     /// Shuts down active display pipelines cleanly on driver unbind.
     pub fn shutdown(&self) {
+        self.unregister_audio();
         self.unregister_backlight();
         self.vblank_ready.store(false, Ordering::Release);
         // SAFETY: `self.dev` is still alive during `unbind`.
@@ -827,6 +932,8 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
             }
             Self::apply_crtc_gamma(kms, pipe, new_state);
             bindings::drm_crtc_vblank_on(crtc);
+            let port = kms.callbacks.audio_port_for_pipe(pipe);
+            kms.notify_audio_port(port);
         }
     }
 
@@ -837,8 +944,10 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         // SAFETY: `crtc` is valid during DRM atomic disable.
         unsafe {
             let (kms, pipe) = Self::from_crtc(crtc);
+            let port = kms.callbacks.audio_port_for_pipe(pipe);
             bindings::drm_crtc_vblank_off(crtc);
             kms.callbacks.disable_pipe(pipe);
+            kms.notify_audio_port(port);
             if !(*crtc).state.is_null() {
                 let event = (*(*crtc).state).event;
                 if !event.is_null() {
@@ -964,6 +1073,152 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         unsafe {
             let kms = &*((*bd).dev.driver_data as *const Self);
             kms.callbacks.get_backlight().0 as c_int
+        }
+    }
+
+    unsafe fn audio_owner<'a>() -> Option<&'a Self> {
+        let ptr = AUDIO_OWNER.load(Ordering::Acquire).cast::<Self>();
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `AUDIO_OWNER` points to a live pinned `DualPipeKms<H>` until `unregister_audio`.
+            Some(unsafe { &*ptr })
+        }
+    }
+
+    unsafe extern "C" fn audio_component_bind(
+        drv_kdev: *mut bindings::device,
+        hda_kdev: *mut bindings::device,
+        data: *mut c_void,
+    ) -> c_int {
+        // SAFETY: called by Linux component framework with valid device and `i915_audio_component` pointers.
+        unsafe {
+            let Some(kms) = Self::audio_owner() else {
+                return -(bindings::ENODEV as c_int);
+            };
+            let acomp = data.cast::<bindings::i915_audio_component>();
+            if acomp.is_null() || !(*acomp).base.ops.is_null() || !(*acomp).base.dev.is_null() {
+                return -(bindings::EEXIST as c_int);
+            }
+            const DL_FLAG_STATELESS: u32 = 1;
+            if bindings::device_link_add(hda_kdev, drv_kdev, DL_FLAG_STATELESS).is_null() {
+                return -(bindings::ENOMEM as c_int);
+            }
+            (*acomp).base.ops = &Self::AUDIO_OPS;
+            (*acomp).base.dev = drv_kdev;
+            (*acomp).aud_sample_rate = [0; 9];
+            kms.audio_acomp.store(acomp, Ordering::Release);
+            0
+        }
+    }
+
+    unsafe extern "C" fn audio_component_unbind(
+        drv_kdev: *mut bindings::device,
+        hda_kdev: *mut bindings::device,
+        data: *mut c_void,
+    ) {
+        // SAFETY: mirrors `audio_component_bind`.
+        unsafe {
+            if let Some(kms) = Self::audio_owner() {
+                kms.audio_acomp.store(ptr::null_mut(), Ordering::Release);
+            }
+            let acomp = data.cast::<bindings::i915_audio_component>();
+            if !acomp.is_null() {
+                (*acomp).base.ops = ptr::null();
+                (*acomp).base.dev = ptr::null_mut();
+            }
+            bindings::device_link_remove(hda_kdev.cast(), drv_kdev);
+        }
+    }
+
+    unsafe extern "C" fn audio_op_get_power(_kdev: *mut bindings::device) -> usize {
+        // SAFETY: `AUDIO_OWNER` is live while audio component is bound.
+        if let Some(kms) = unsafe { Self::audio_owner() } {
+            kms.callbacks.audio_get_power();
+        }
+        1
+    }
+
+    unsafe extern "C" fn audio_op_put_power(_kdev: *mut bindings::device, _cookie: usize) {
+        // SAFETY: `AUDIO_OWNER` is live while audio component is bound.
+        if let Some(kms) = unsafe { Self::audio_owner() } {
+            kms.callbacks.audio_put_power();
+        }
+    }
+
+    unsafe extern "C" fn audio_op_codec_wake_override(_kdev: *mut bindings::device, enable: bool) {
+        // SAFETY: `AUDIO_OWNER` is live while audio component is bound.
+        if let Some(kms) = unsafe { Self::audio_owner() } {
+            kms.callbacks.audio_codec_wake_override(enable);
+        }
+    }
+
+    unsafe extern "C" fn audio_op_get_cdclk_freq(_kdev: *mut bindings::device) -> c_int {
+        // SAFETY: `AUDIO_OWNER` is live while audio component is bound.
+        match unsafe { Self::audio_owner() } {
+            Some(kms) => kms.callbacks.audio_get_cdclk_khz() as c_int,
+            None => -(bindings::ENODEV as c_int),
+        }
+    }
+
+    unsafe extern "C" fn audio_op_sync_audio_rate(
+        _kdev: *mut bindings::device,
+        port: c_int,
+        pipe: c_int,
+        rate: c_int,
+    ) -> c_int {
+        // SAFETY: `AUDIO_OWNER` is live while audio component is bound.
+        let Some(kms) = (unsafe { Self::audio_owner() }) else {
+            return -(bindings::ENODEV as c_int);
+        };
+        let acomp = kms.audio_acomp.load(Ordering::Acquire);
+        if !acomp.is_null() && port >= 0 && (port as usize) < 9 {
+            // SAFETY: `acomp` is valid while bound and `port` is in bounds `0..9`.
+            unsafe { (*acomp).aud_sample_rate[port as usize] = rate };
+        }
+        kms.callbacks.audio_sync_rate(port as i32, pipe as i32, rate as i32) as c_int
+    }
+
+    unsafe extern "C" fn audio_op_get_eld(
+        _kdev: *mut bindings::device,
+        port: c_int,
+        pipe: c_int,
+        enabled: *mut bool,
+        buf: *mut u8,
+        max_bytes: c_int,
+    ) -> c_int {
+        // SAFETY: `enabled` and `buf` (up to `max_bytes`) are valid caller buffers from `snd-hda-core`.
+        unsafe {
+            if !enabled.is_null() {
+                *enabled = false;
+            }
+            let Some(kms) = Self::audio_owner() else {
+                return -(bindings::ENODEV as c_int);
+            };
+            // Legacy SST passes `pipe <= 0` and addresses by `port`; reject `pipe > 0`
+            // so SST ports are not duplicated across MST device entries (`dev_id = 1..3`).
+            if pipe > 0 {
+                return -(bindings::EINVAL as c_int);
+            }
+            for p in 0..NUM_PIPES {
+                if kms.callbacks.audio_port_for_pipe(p) == port as i32 {
+                    let conn = kms.pipes[p].connector.get();
+                    let eld = &(*conn).eld;
+                    if eld[0] == 0 {
+                        return 0;
+                    }
+                    let eld_len = (4 + (eld[2] as usize) * 4).min(eld.len());
+                    if !enabled.is_null() {
+                        *enabled = true;
+                    }
+                    if !buf.is_null() && max_bytes > 0 {
+                        let copy_len = eld_len.min(max_bytes as usize);
+                        ptr::copy_nonoverlapping(eld.as_ptr(), buf, copy_len);
+                    }
+                    return eld_len as c_int;
+                }
+            }
+            -(bindings::EINVAL as c_int)
         }
     }
 }

@@ -227,6 +227,26 @@ const HSW_VIDEO_DIP_CTL_B: usize = 0x61200;
 const HSW_VIDEO_DIP_AVI_DATA_B: usize = 0x61220;
 const VIDEO_DIP_ENABLE_AVI_HSW: u32 = 1 << 12;
 
+// Gen12 Display Audio registers (per-transcoder stride 0x100 from 0x65000).
+const HSW_AUD_CONFIG_A: usize = 0x65000;
+const HSW_AUD_M_CTS_ENABLE_A: usize = 0x65028;
+const HSW_AUD_PIN_ELD_CP_VLD: usize = 0x650c0;
+const AUD_FREQ_CNTRL: usize = 0x65900;
+const AUD_CONFIG_BE: usize = 0x65ef0;
+const HSW_AUD_CHICKENBIT: usize = 0x65f10;
+const AUD_PIN_BUF_CTL: usize = 0x48414;
+const AUD_PIN_BUF_ENABLE: u32 = 1 << 31;
+const SKL_AUD_CODEC_WAKE_SIGNAL: u32 = 1 << 15;
+const AUD_FREQ_GEN12: u32 = (2 << 14) | (1 << 4);
+const AUD_FREQ_TGL_BROKEN: u32 = (2 << 14) | (2 << 11) | (1 << 4);
+const AUD_CONFIG_N_VALUE_INDEX: u32 = 1 << 29;
+const AUD_CONFIG_N_PROG_ENABLE: u32 = 1 << 28;
+const AUD_CONFIG_UPPER_N_MASK: u32 = 0xff << 20;
+const AUD_CONFIG_LOWER_N_MASK: u32 = 0xfff << 4;
+const AUD_CONFIG_PIXEL_CLOCK_HDMI_MASK: u32 = 0xf << 16;
+const AUD_M_CTS_M_VALUE_INDEX: u32 = 1 << 21;
+const AUD_M_CTS_M_PROG_ENABLE: u32 = 1 << 20;
+
 // Hardware Cursor plane (Pipe A = 0x70080.., Pipe B = 0x71080.., Pipe C = 0x72080..).
 const CUR_CTL_A: usize = 0x70080;
 const CUR_BASE_A: usize = 0x70084;
@@ -522,6 +542,8 @@ struct DisplayInner {
     pwm_duty: u32,
     cached_edp_edid: Option<[u8; 128]>,
     active_tc_port: Option<usize>,
+    audio_freq_cntrl: u32,
+    audio_rate: [i32; NUM_PIPES],
 }
 
 // SAFETY: `DisplayInner` is exclusively accessed under `DisplayBridge`'s mutex,
@@ -631,6 +653,13 @@ impl DisplayInner {
             }
             self.ensure_cdclk_for(533_250);
         }
+        // Preserve BIOS AUD_FREQ_CNTRL unless it holds the known-broken TGL value (0x9010).
+        let aud_init = self.rd(AUD_FREQ_CNTRL);
+        self.audio_freq_cntrl = if aud_init == 0 || aud_init == AUD_FREQ_TGL_BROKEN {
+            AUD_FREQ_GEN12
+        } else {
+            aud_init
+        };
         // Enable PCH HPD (DDI B / TC) and DE HPD (TC1/TC2) detection.
         self.enable_hpd_irqs();
     }
@@ -1347,6 +1376,129 @@ impl DisplayInner {
         let _ = self.rd(HSW_VIDEO_DIP_CTL_B);
     }
 
+    fn hdmi_audio_pixel_clock_bits(clock_khz: u32) -> u32 {
+        let idx = match clock_khz {
+            25_175 => 0,
+            25_200 => 1,
+            27_000 => 2,
+            27_027 => 3,
+            54_000 => 4,
+            54_054 => 5,
+            74_176 => 6,
+            74_250 => 7,
+            148_352 => 8,
+            148_500 => 9,
+            296_703 => 10,
+            297_000 => 11,
+            593_407 => 12,
+            594_000 => 13,
+            _ => 1, // BSpec default (25.2 MHz)
+        };
+        idx << 16
+    }
+
+    fn hdmi_audio_n_24bpp(clock_khz: u32, rate: i32) -> u32 {
+        match (clock_khz, rate) {
+            (74_176 | 148_352, 32_000) => 11_648,
+            (74_176 | 148_352, 44_100) => 17_836,
+            (74_176 | 148_352, 48_000) => 11_648,
+            (74_176 | 148_352, 88_200) => 35_672,
+            (74_176 | 148_352, 96_000) => 23_296,
+            (74_176 | 148_352, 176_400) => 71_344,
+            (74_176 | 148_352, 192_000) => 46_592,
+            (296_703 | 593_407, 32_000) => 5_824,
+            (296_703 | 593_407, 44_100) => 8_918,
+            (296_703 | 593_407, 48_000) => 5_824,
+            (296_703 | 593_407, 88_200) => 17_836,
+            (296_703 | 593_407, 96_000) => 11_648,
+            (296_703 | 593_407, 176_400) => 35_672,
+            (296_703 | 593_407, 192_000) => 23_296,
+            (74_250 | 148_500 | 297_000 | 594_000, 32_000) => 4_096,
+            (74_250 | 148_500 | 297_000 | 594_000, 44_100) => 6_272,
+            (74_250 | 148_500 | 297_000 | 594_000, 48_000) => 6_144,
+            (74_250 | 148_500 | 297_000 | 594_000, 88_200) => 12_544,
+            (74_250 | 148_500 | 297_000 | 594_000, 96_000) => 12_288,
+            (74_250 | 148_500 | 297_000 | 594_000, 176_400) => 25_088,
+            (74_250 | 148_500 | 297_000 | 594_000, 192_000) => 24_576,
+            _ => 0,
+        }
+    }
+
+    fn update_pipe_audio_config(&self, pipe: usize) {
+        if pipe == 0 || pipe >= NUM_PIPES {
+            return;
+        }
+        let aud_cfg = HSW_AUD_CONFIG_A + pipe * 0x100;
+        if pipe == 2 {
+            // DisplayPort (USB-C): let HW calculate Maud/Naud automatically.
+            let mut val = self.rd(aud_cfg);
+            val &= !(AUD_CONFIG_PIXEL_CLOCK_HDMI_MASK
+                | AUD_CONFIG_UPPER_N_MASK
+                | AUD_CONFIG_LOWER_N_MASK
+                | AUD_CONFIG_N_PROG_ENABLE);
+            val |= AUD_CONFIG_N_VALUE_INDEX;
+            self.wr(aud_cfg, val);
+        } else {
+            // HDMI (Pipe B / DDI B): configure pixel clock & N (or auto-N), auto-CTS.
+            let clk = self.pipes[pipe].mode.clock_khz;
+            let rate = self.audio_rate[pipe];
+            let mut val = self.rd(aud_cfg);
+            val &= !(AUD_CONFIG_N_VALUE_INDEX
+                | AUD_CONFIG_PIXEL_CLOCK_HDMI_MASK
+                | AUD_CONFIG_N_PROG_ENABLE
+                | AUD_CONFIG_UPPER_N_MASK
+                | AUD_CONFIG_LOWER_N_MASK);
+            val |= Self::hdmi_audio_pixel_clock_bits(clk);
+            let n = Self::hdmi_audio_n_24bpp(clk, rate);
+            if n != 0 {
+                val |= (((n >> 12) & 0xff) << 20) | ((n & 0xfff) << 4) | AUD_CONFIG_N_PROG_ENABLE;
+            }
+            self.wr(aud_cfg, val);
+            let m_cts = HSW_AUD_M_CTS_ENABLE_A + pipe * 0x100;
+            let cur = self.rd(m_cts);
+            self.wr(m_cts, cur & !(AUD_M_CTS_M_PROG_ENABLE | AUD_M_CTS_M_VALUE_INDEX));
+        }
+    }
+
+    /// Enables Gen12 HDA display audio codec on `pipe` (Pipe 1 = HDMI-A-1, Pipe 2 = DP-1 USB-C).
+    fn enable_pipe_audio(&self, pipe: usize) {
+        if pipe == 0 || pipe >= NUM_PIPES {
+            return;
+        }
+        self.wr(AUD_FREQ_CNTRL, self.audio_freq_cntrl);
+        self.wr(AUD_PIN_BUF_CTL, self.rd(AUD_PIN_BUF_CTL) | AUD_PIN_BUF_ENABLE);
+        if pipe == 2 {
+            // TGL HBLANK_EARLY_ENABLE for DP audio on transcoder C.
+            let be = self.rd(AUD_CONFIG_BE);
+            self.wr(AUD_CONFIG_BE, be | (1u32 << (24 + pipe)));
+        }
+        // Enable audio presence detect, wait one vblank, clear hardware ELD valid (delivered via acomp).
+        let out_en = (1u32 << 2) << (pipe * 4);
+        let eld_vld = (1u32 << 0) << (pipe * 4);
+        self.wr(HSW_AUD_PIN_ELD_CP_VLD, self.rd(HSW_AUD_PIN_ELD_CP_VLD) | out_en);
+        fsleep(Delta::from_millis(18));
+        self.wr(HSW_AUD_PIN_ELD_CP_VLD, self.rd(HSW_AUD_PIN_ELD_CP_VLD) & !eld_vld);
+        self.update_pipe_audio_config(pipe);
+    }
+
+    /// Disables Gen12 HDA display audio codec on `pipe` before disabling its transcoder.
+    fn disable_pipe_audio(&self, pipe: usize) {
+        if pipe == 0 || pipe >= NUM_PIPES {
+            return;
+        }
+        let aud_cfg = HSW_AUD_CONFIG_A + pipe * 0x100;
+        let mut val = self.rd(aud_cfg);
+        val &= !(AUD_CONFIG_N_VALUE_INDEX | AUD_CONFIG_UPPER_N_MASK | AUD_CONFIG_LOWER_N_MASK);
+        val |= AUD_CONFIG_N_PROG_ENABLE | if pipe == 2 { AUD_CONFIG_N_VALUE_INDEX } else { 0 };
+        self.wr(aud_cfg, val);
+
+        let eld_vld = (1u32 << 0) << (pipe * 4);
+        let out_en = (1u32 << 2) << (pipe * 4);
+        self.wr(HSW_AUD_PIN_ELD_CP_VLD, self.rd(HSW_AUD_PIN_ELD_CP_VLD) & !eld_vld);
+        fsleep(Delta::from_millis(34));
+        self.wr(HSW_AUD_PIN_ELD_CP_VLD, self.rd(HSW_AUD_PIN_ELD_CP_VLD) & !out_en);
+    }
+
     fn enable_backlight_hw(&self) {
         let freq = self.pwm_freq.max(1000);
         let duty = self.pwm_duty.clamp(freq / 20, freq);
@@ -1558,9 +1710,10 @@ impl DisplayInner {
         let _ = self.wait_bits(pipe_reg(TRANS_CONF_A, 1), 1 << 30, 1 << 30, 50);
         self.wr(DDI_BUF_CTL_B, 1 << 31);
 
-        // 8. Enable DBUF Slice 1 (blocks 1024..2047) & Pipe B watermarks.
+        // 8. Enable DBUF Slice 1 (blocks 1024..2047), Pipe B watermarks, and HDMI audio.
         self.program_pipe_watermarks_and_ddb(1);
         self.pipes[1].enabled = true;
+        self.enable_pipe_audio(1);
         dev_info!(
             self.pdev(),
             "HDMI-A-1 bringup: {}x{}@{}kHz cfg0={:#x} cfg1={:#x} dpll1={:#x} transB={:#x}\n",
@@ -1784,6 +1937,7 @@ impl DisplayInner {
 
         self.program_pipe_watermarks_and_ddb(2);
         self.pipes[2].enabled = true;
+        self.enable_pipe_audio(2);
         dev_info!(
             self.pdev(),
             "DP-1 (USB-C TC{}) bringup: {}x{}@{}kHz link={}kHzx{} pll={} transC={:#x} dpcd={:02x},{:02x},{:02x} adj={:02x},{:02x}\n",
@@ -1825,6 +1979,8 @@ impl DisplayInner {
     fn disable_pipe(&mut self, pipe: usize) {
         if pipe == 0 {
             self.disable_backlight_hw();
+        } else if self.pipes[pipe].enabled {
+            self.disable_pipe_audio(pipe);
         }
         self.disable_cursor(pipe);
         self.wr(pipe_reg(PLANE_CTL_1_A, pipe), 0);
@@ -2085,6 +2241,8 @@ impl DisplayBridge {
             pwm_duty: 45_714,
             cached_edp_edid: None,
             active_tc_port: None,
+            audio_freq_cntrl: AUD_FREQ_GEN12,
+            audio_rate: [0; NUM_PIPES],
         };
         inner.detect_initial_state();
         let init_en = [inner.pipes[0].enabled, inner.pipes[1].enabled, inner.pipes[2].enabled];
@@ -2398,6 +2556,80 @@ impl DisplayCallbacks for DisplayBridge {
             if d.pipes[0].enabled {
                 d.wr(BXT_BLC_PWM_DUTY1, d.pwm_duty);
             }
+        }
+    }
+
+    fn audio_get_power(&self) {
+        let mut guard = self.inner.lock();
+        if let Some(d) = (&mut *guard).as_mut() {
+            d.ensure_core_power_wells();
+            d.wr(AUD_FREQ_CNTRL, d.audio_freq_cntrl);
+            d.wr(AUD_PIN_BUF_CTL, d.rd(AUD_PIN_BUF_CTL) | AUD_PIN_BUF_ENABLE);
+        }
+    }
+
+    fn audio_put_power(&self) {}
+
+    fn audio_codec_wake_override(&self, enable: bool) {
+        let mut guard = self.inner.lock();
+        if let Some(d) = (&mut *guard).as_mut() {
+            d.ensure_core_power_wells();
+            d.wr(AUD_FREQ_CNTRL, d.audio_freq_cntrl);
+            d.wr(AUD_PIN_BUF_CTL, d.rd(AUD_PIN_BUF_CTL) | AUD_PIN_BUF_ENABLE);
+            let cur = d.rd(HSW_AUD_CHICKENBIT);
+            d.wr(HSW_AUD_CHICKENBIT, cur & !SKL_AUD_CODEC_WAKE_SIGNAL);
+            fsleep(Delta::from_millis(1));
+            if enable {
+                let cur = d.rd(HSW_AUD_CHICKENBIT);
+                d.wr(HSW_AUD_CHICKENBIT, cur | SKL_AUD_CODEC_WAKE_SIGNAL);
+                fsleep(Delta::from_millis(1));
+            }
+        }
+    }
+
+    fn audio_get_cdclk_khz(&self) -> i32 {
+        let guard = self.inner.lock();
+        if let Some(d) = (&*guard).as_ref() {
+            let dec = d.rd(CDCLK_CTL) & 0x7ff;
+            if dec >= 0x264 {
+                return 307_200;
+            }
+            return ((dec + 2) * 500) as i32;
+        }
+        307_200
+    }
+
+    fn audio_sync_rate(&self, port: i32, _pipe: i32, rate: i32) -> i32 {
+        let mut guard = self.inner.lock();
+        let Some(d) = (&mut *guard).as_mut() else {
+            return -19; // -ENODEV
+        };
+        let target_pipe = if port == 1 && d.pipes[1].enabled {
+            Some(1usize)
+        } else if d.pipes[2].enabled
+            && d.active_tc_port.is_some_and(|tc| (3 + tc as i32) == port)
+        {
+            Some(2usize)
+        } else {
+            None
+        };
+        let Some(p) = target_pipe else {
+            return -19; // -ENODEV
+        };
+        d.audio_rate[p] = rate;
+        d.update_pipe_audio_config(p);
+        0
+    }
+
+    fn audio_port_for_pipe(&self, pipe: usize) -> i32 {
+        let guard = self.inner.lock();
+        let Some(d) = (&*guard).as_ref() else {
+            return -1;
+        };
+        match pipe {
+            1 if d.pipes[1].enabled => 1, // PORT_B (HDMI-A-1)
+            2 if d.pipes[2].enabled => d.active_tc_port.map_or(-1, |tc| 3 + tc as i32), // PORT_TC1=3, PORT_TC2=4
+            _ => -1,
         }
     }
 }
