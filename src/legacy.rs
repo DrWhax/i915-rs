@@ -82,6 +82,48 @@ pub struct JpegParams {
     pub huff_tables: [JpegHuffTable; 2],
 }
 
+/// Standard ITU-T T.81 Annex K default Huffman tables (used for MJPEG streams without DHT).
+const JPEG_DEFAULT_HUFF_TABLES: [JpegHuffTable; 2] = [
+    JpegHuffTable {
+        load: true,
+        dc_bits: [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0],
+        dc_values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        ac_bits: [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d],
+        ac_values: [
+            0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+            0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
+            0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
+            0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+            0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+            0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+            0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+            0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
+            0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+            0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+            0xf9, 0xfa,
+        ],
+    },
+    JpegHuffTable {
+        load: true,
+        dc_bits: [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0],
+        dc_values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        ac_bits: [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77],
+        ac_values: [
+            0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+            0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0,
+            0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
+            0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+            0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+            0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+            0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
+            0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
+            0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
+            0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+            0xf9, 0xfa,
+        ],
+    },
+];
+
 /// Decodes a baseline JPEG picture directly into Y-tiled NV12 `dest`.
 pub fn decode_jpeg(
     dev: &Device,
@@ -110,6 +152,22 @@ pub fn decode_jpeg(
     let (h2, v2) = (p.components[2].h_sampling.max(1), p.components[2].v_sampling.max(1));
     if (h0, v0, h1, v1, h2, v2) != (2, 2, 1, 1, 1, 1) {
         return Err(Error::Unsupported("JPEG subsampling other than 4:2:0"));
+    }
+    let mcu_w = p.width.div_ceil(16);
+    let mcu_h = p.height.div_ceil(16);
+    for s in slices {
+        if s.data_size == 0 {
+            return Err(Error::Invalid("JPEG empty scan slice"));
+        }
+        let end = (s.data_offset as usize)
+            .checked_add(s.data_size as usize)
+            .ok_or(Error::Invalid("JPEG scan offset overflow"))?;
+        if end > data.len() {
+            return Err(Error::Invalid("JPEG scan slice outside bitstream"));
+        }
+        if s.h_pos >= mcu_w || s.v_pos >= mcu_h {
+            return Err(Error::Invalid("JPEG scan MCU position out of bounds"));
+        }
     }
     let (input_fmt, ds_flags) = (1u32, 0u32);
 
@@ -147,8 +205,13 @@ pub fn decode_jpeg(
         mfx::qm_state(&mut b, comp as u32, &zigzag_to_raster(&p.quant_tables[q_idx]));
     }
 
-    // MFX_JPEG_HUFF_TABLE_STATE (53 dwords) for tables 0 and 1.
-    for (id, ht) in p.huff_tables.iter().enumerate() {
+    // MFX_JPEG_HUFF_TABLE_STATE (53 dwords) for tables 0 and 1 (fallback to Annex K for MJPEG).
+    let huff_src = if p.huff_tables.iter().any(|ht| ht.load) {
+        &p.huff_tables
+    } else {
+        &JPEG_DEFAULT_HUFF_TABLES
+    };
+    for (id, ht) in huff_src.iter().enumerate() {
         if !ht.load {
             continue;
         }
@@ -300,11 +363,51 @@ pub fn decode_vp8(
     if p.width == 0 || p.height == 0 || p.width > 4096 || p.height > 4096 {
         return Err(Error::Unsupported("VP8 dimensions"));
     }
-    if data.is_empty() || p.num_partitions < 2 || p.num_partitions > 9 {
+    if data.is_empty() || p.num_partitions < 2 || p.num_partitions > 9 || !(p.num_partitions - 1).is_power_of_two() {
         return Err(Error::Invalid("VP8 partition count"));
     }
     if dest.size() < layout.size() {
         return Err(Error::Invalid("VP8 destination buffer too small"));
+    }
+    if !p.key_frame {
+        for r in refs.into_iter().flatten() {
+            if r.size() < layout.size() {
+                return Err(Error::Invalid("VP8 reference buffer too small"));
+            }
+        }
+    }
+    let mb_off_bytes = p
+        .macroblock_offset
+        .checked_add(8)
+        .map(|v| v >> 3)
+        .ok_or(Error::Invalid("VP8 macroblock offset overflow"))?;
+    let part0_off = p
+        .slice_data_offset
+        .checked_add(mb_off_bytes)
+        .ok_or(Error::Invalid("VP8 partition 0 offset overflow"))?;
+    let part0_sz = if (p.macroblock_offset & 7) == 0 {
+        p.partition_size[0].saturating_sub(1)
+    } else {
+        p.partition_size[0]
+    };
+    let log2_parts = (p.num_partitions - 1).trailing_zeros().min(3);
+    let num_tok_parts = 1u32 << log2_parts;
+    let part0_end = (part0_off as usize)
+        .checked_add(part0_sz as usize)
+        .ok_or(Error::Invalid("VP8 partition 0 size overflow"))?;
+    if part0_end > data.len() {
+        return Err(Error::Invalid("VP8 partition 0 outside bitstream"));
+    }
+    let mut check_off = part0_end
+        .checked_add(((num_tok_parts - 1) * 3) as usize)
+        .ok_or(Error::Invalid("VP8 token partition header overflow"))?;
+    for i in 1..p.num_partitions as usize {
+        check_off = check_off
+            .checked_add(p.partition_size[i] as usize)
+            .ok_or(Error::Invalid("VP8 token partition overflow"))?;
+        if check_off > data.len() {
+            return Err(Error::Invalid("VP8 token partition outside bitstream"));
+        }
     }
     let mb_w = p.width.div_ceil(16);
     let mb_h = p.height.div_ceil(16);
@@ -363,7 +466,6 @@ pub fn decode_vp8(
     b.emit(&bsp);
 
     // MFX_VP8_PIC_STATE (38 dw, opcode 0x7400_0000).
-    let log2_parts = (p.num_partitions - 1).trailing_zeros().min(3);
     let mut pic = [0u32; 38];
     pic[0] = header(0x7400_0000, 38);
     pic[1] = ((mb_h - 1) << 16) | (mb_w - 1);
@@ -448,16 +550,7 @@ pub fn decode_vp8(
     bsd[1] = (log2_parts << 4) | ((p.bool_range as u32) << 8) | (used_bits << 16);
     bsd[2] = (p.bool_value as u32) << 24;
 
-    let part0_off = p.slice_data_offset + ((p.macroblock_offset + 8) >> 3);
-    let part0_sz = if (p.macroblock_offset & 7) == 0 {
-        p.partition_size[0].saturating_sub(1)
-    } else {
-        p.partition_size[0]
-    };
-    let num_tok_parts = 1u32 << log2_parts;
-    let mut next_off = part0_off
-        .saturating_add(part0_sz)
-        .saturating_add((num_tok_parts - 1) * 3);
+    let mut next_off = (part0_end + ((num_tok_parts - 1) * 3) as usize) as u32;
     bsd[3] = (part0_sz.saturating_add(1)) & 0x00ff_ffff;
     bsd[4] = part0_off;
     for i in 1..p.num_partitions as usize {
@@ -532,12 +625,43 @@ pub fn decode_mpeg2(
     if slices.is_empty() || data.is_empty() {
         return Err(Error::Invalid("MPEG-2 without slices"));
     }
+    if !(1..=3).contains(&p.picture_coding_type) || !(1..=3).contains(&p.picture_structure) {
+        return Err(Error::Invalid("MPEG-2 picture type or structure"));
+    }
     if dest.size() < layout.size() {
         return Err(Error::Invalid("MPEG-2 destination buffer too small"));
+    }
+    if p.picture_coding_type != 1 {
+        if let Some(r) = forward_ref {
+            if r.size() < layout.size() {
+                return Err(Error::Invalid("MPEG-2 forward reference buffer too small"));
+            }
+        }
+    }
+    if p.picture_coding_type == 3 {
+        if let Some(r) = backward_ref {
+            if r.size() < layout.size() {
+                return Err(Error::Invalid("MPEG-2 backward reference buffer too small"));
+            }
+        }
     }
     let mb_w = p.width.div_ceil(16);
     let mb_h = p.height.div_ceil(16);
     let pic_mb_h = if p.picture_structure == 3 { mb_h } else { mb_h.div_ceil(2) };
+    for s in slices {
+        if s.h_pos >= mb_w || s.v_pos >= pic_mb_h {
+            return Err(Error::Invalid("MPEG-2 slice position out of bounds"));
+        }
+        let end = (s.data_offset as usize)
+            .checked_add(s.data_size as usize)
+            .ok_or(Error::Invalid("MPEG-2 slice offset overflow"))?;
+        if end > data.len() {
+            return Err(Error::Invalid("MPEG-2 slice outside bitstream"));
+        }
+        if (s.macroblock_offset >> 3) >= s.data_size {
+            return Err(Error::Invalid("MPEG-2 slice macroblock offset past end"));
+        }
+    }
 
     let bitstream = dev.create_bo(data.len().next_multiple_of(4096) as u64)?;
     bitstream.map()?.write(0, data)?;

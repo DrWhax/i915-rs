@@ -42,12 +42,6 @@ pub(crate) fn held_pages() -> i64 {
     HELD.load(Relaxed).max(0)
 }
 
-/// True when pinned GPU memory exceeds 75% of the GPU budget (triggers
-/// opportunistic purging of idle `I915_MADV_DONTNEED` buffers).
-pub(crate) fn over_pressure() -> bool {
-    held_pages() > (limit() * 3) / 4
-}
-
 /// Takes `pages` pages from the budget, before they are allocated or
 /// pinned. `ENOMEM` if the budget does not have them.
 pub(crate) fn take(pages: usize) -> Result {
@@ -66,7 +60,6 @@ pub(crate) fn give(pages: usize) {
 
 pub(crate) const MADV_WILLNEED: u32 = 0;
 pub(crate) const MADV_DONTNEED: u32 = 1;
-pub(crate) const MADV_PURGED: u32 = 2;
 
 #[pin_data(PinnedDrop)]
 pub(crate) struct BoData {
@@ -82,7 +75,7 @@ pub(crate) struct BoData {
     /// Legacy GEM tiling mode set via `DRM_I915_GEM_SET_TILING` (`0`=none,
     /// `1`=X-tiled, `2`=Y-tiled), used when legacy `ADDFB` omits format modifiers.
     tiling: Atomic<i64>,
-    /// `MADV_WILLNEED`, `MADV_DONTNEED`, or `MADV_PURGED`.
+    /// Advisory backing-store state (`MADV_WILLNEED` or `MADV_DONTNEED`).
     madv: Atomic<i64>,
 }
 
@@ -103,16 +96,8 @@ impl BoData {
         self.tiling.load(Relaxed) as u32
     }
 
-    pub(crate) fn madv(&self) -> u32 {
-        self.madv.load(Relaxed) as u32
-    }
-
     pub(crate) fn set_madv(&self, state: u32) {
         self.madv.store(state as i64, Relaxed);
-    }
-
-    pub(crate) fn is_purged(&self) -> bool {
-        self.madv() == MADV_PURGED
     }
 
     /// Records that job `number` of engine `lane` uses the buffer, writing
@@ -143,14 +128,6 @@ impl BoData {
             give(pages);
         }
         Ok(())
-    }
-
-    /// Releases accounted pinned pages when a buffer is purged.
-    pub(crate) fn unpin_accounting(&self) {
-        let pages = self.pinned.xchg(0, Relaxed);
-        if pages > 0 {
-            give(pages as usize);
-        }
     }
 }
 

@@ -718,9 +718,6 @@ impl File {
             let mut vm = vm.lock();
             for (i, &(handle, address, _)) in wanted.iter().enumerate() {
                 let bo = Bo::lookup_handle(file, handle)?;
-                if bo.is_purged() {
-                    return Err(EFAULT);
-                }
                 if i == batch && bo.is_dumb() {
                     return Err(ENOENT);
                 }
@@ -861,25 +858,14 @@ impl File {
         file: &DrmFile,
     ) -> Result<u32> {
         let bo = Bo::lookup_handle(file, req.handle)?;
-        if req.madv != uapi::I915_MADV_WILLNEED && req.madv != uapi::I915_MADV_DONTNEED {
-            return Err(EINVAL);
+        match req.madv {
+            uapi::I915_MADV_WILLNEED => bo.set_madv(gem::MADV_WILLNEED),
+            uapi::I915_MADV_DONTNEED => bo.set_madv(gem::MADV_DONTNEED),
+            _ => return Err(EINVAL),
         }
-        if bo.is_purged() {
-            req.retained = 0;
-            return Ok(0);
-        }
-        if req.madv == uapi::I915_MADV_DONTNEED {
-            bo.set_madv(gem::MADV_DONTNEED);
-            if !fence::busy(&*bo) && gem::over_pressure() {
-                file.inner().unbind(&bo);
-                bo.unpin_accounting();
-                bo.set_madv(gem::MADV_PURGED);
-                req.retained = 0;
-                return Ok(0);
-            }
-        } else {
-            bo.set_madv(gem::MADV_WILLNEED);
-        }
+        // `drm_gem_shmem_object` backing pages stay pinned until object drop,
+        // so the backing store is always retained (never falsely drops HELD accounting
+        // or purges shared dma-buf / active scanout BOs).
         req.retained = 1;
         Ok(0)
     }

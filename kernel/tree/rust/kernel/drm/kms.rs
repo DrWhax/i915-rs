@@ -278,6 +278,8 @@ struct PipeSlot {
     connector: Opaque<bindings::drm_connector>,
     index: usize,
     owner: AtomicPtr<c_void>,
+    last_hdr_blob: AtomicPtr<bindings::drm_property_blob>,
+    last_vrr: AtomicBool,
 }
 
 /// Dual-pipe atomic KMS pipeline (`Pipe 0` = eDP-1, `Pipe 1` = HDMI-A-1) owned
@@ -312,11 +314,10 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         FORMAT_P010,
         FORMAT_YUYV,
     ];
-    const MODIFIERS: [u64; 5] = [
+    const MODIFIERS: [u64; 4] = [
         MOD_LINEAR,
         MOD_INTEL_X_TILED,
         MOD_INTEL_Y_TILED,
-        MOD_INTEL_Y_TILED_GEN12_RC_CCS,
         MOD_INVALID,
     ];
     const CURSOR_FORMATS: [u32; 1] = [FORMAT_ARGB8888];
@@ -340,6 +341,7 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         f.reset = Some(bindings::drm_atomic_helper_plane_reset);
         f.atomic_duplicate_state = Some(bindings::drm_atomic_helper_plane_duplicate_state);
         f.atomic_destroy_state = Some(bindings::drm_atomic_helper_plane_destroy_state);
+        f.format_mod_supported = Some(Self::plane_format_mod_supported);
         f
     };
 
@@ -464,6 +466,8 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                     connector <- Opaque::init_zeroed(),
                     index: i,
                     owner: AtomicPtr::new(ptr::null_mut()),
+                    last_hdr_blob: AtomicPtr::new(ptr::null_mut()),
+                    last_vrr: AtomicBool::new(false),
                 })),
                 dev: raw_dev,
                 backlight: AtomicPtr::new(ptr::null_mut()),
@@ -849,6 +853,31 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         }
     }
 
+    unsafe extern "C" fn plane_format_mod_supported(
+        plane: *mut bindings::drm_plane,
+        format: u32,
+        modifier: u64,
+    ) -> bool {
+        if plane.is_null() {
+            return false;
+        }
+        // SAFETY: `plane` is initialized by `drm_universal_plane_init`.
+        let ptype = unsafe { (*plane).type_ };
+        if ptype == bindings::drm_plane_type_DRM_PLANE_TYPE_CURSOR {
+            return format == FORMAT_ARGB8888 && modifier == MOD_LINEAR;
+        }
+        match modifier {
+            MOD_LINEAR | MOD_INTEL_X_TILED | MOD_INTEL_Y_TILED => {
+                if ptype == bindings::drm_plane_type_DRM_PLANE_TYPE_OVERLAY {
+                    Self::OVERLAY_FORMATS.contains(&format)
+                } else {
+                    Self::FORMATS.contains(&format)
+                }
+            }
+            _ => false,
+        }
+    }
+
     unsafe extern "C" fn plane_atomic_check(
         plane: *mut bindings::drm_plane,
         state: *mut bindings::drm_atomic_commit,
@@ -1096,7 +1125,7 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                     let mut lut = [0u16; 33];
                     for i in 0..33 {
                         let idx = (i * (count - 1)) / 32;
-                        lut[i] = entries[idx].red;
+                        lut[i] = entries[idx].green;
                     }
                     kms.callbacks.set_degamma_lut(pipe, Some(&lut));
                 }
@@ -1141,7 +1170,13 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
 
     /// Reads the connector's `HDR_OUTPUT_METADATA` blob (if attached) and builds a
     /// 26-byte CTA-861.3 static HDR10 DRM InfoFrame payload for `pipe`.
-    unsafe fn apply_connector_hdr(kms: &Self, pipe: usize, state: *mut bindings::drm_atomic_commit) {
+    /// When `force` is `false`, skips hardware updates if the blob pointer is unchanged.
+    unsafe fn apply_connector_hdr(
+        kms: &Self,
+        pipe: usize,
+        state: *mut bindings::drm_atomic_commit,
+        force: bool,
+    ) {
         if pipe == 0 || pipe >= NUM_PIPES || state.is_null() {
             return;
         }
@@ -1154,6 +1189,10 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                 return;
             }
             let blob = (*conn_state).hdr_output_metadata;
+            let prev = kms.pipes[pipe].last_hdr_blob.swap(blob, Ordering::AcqRel);
+            if !force && prev == blob {
+                return;
+            }
             if blob.is_null()
                 || (*blob).data.is_null()
                 || (*blob).length < core::mem::size_of::<bindings::hdr_output_metadata>()
@@ -1227,9 +1266,11 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                 kms.callbacks.enable_pipe(pipe, &mode);
             }
             Self::apply_crtc_gamma(kms, pipe, new_state);
-            Self::apply_connector_hdr(kms, pipe, state);
+            Self::apply_connector_hdr(kms, pipe, state, true);
             if !new_state.is_null() {
-                kms.callbacks.set_vrr(pipe, (*new_state).vrr_enabled);
+                let vrr = (*new_state).vrr_enabled;
+                kms.pipes[pipe].last_vrr.store(vrr, Ordering::Release);
+                kms.callbacks.set_vrr(pipe, vrr);
             }
             bindings::drm_crtc_vblank_on(crtc);
             let port = kms.callbacks.audio_port_for_pipe(pipe);
@@ -1245,6 +1286,8 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         unsafe {
             let (kms, pipe) = Self::from_crtc(crtc);
             let port = kms.callbacks.audio_port_for_pipe(pipe);
+            kms.pipes[pipe].last_hdr_blob.store(ptr::null_mut(), Ordering::Release);
+            kms.pipes[pipe].last_vrr.store(false, Ordering::Release);
             bindings::drm_crtc_vblank_off(crtc);
             kms.callbacks.disable_pipe(pipe);
             kms.notify_audio_port(port);
@@ -1269,9 +1312,12 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
             if !new_state.is_null() && (*new_state).color_mgmt_changed() {
                 Self::apply_crtc_gamma(kms, pipe, new_state);
             }
-            Self::apply_connector_hdr(kms, pipe, state);
+            Self::apply_connector_hdr(kms, pipe, state, false);
             if !new_state.is_null() {
-                kms.callbacks.set_vrr(pipe, (*new_state).vrr_enabled);
+                let vrr = (*new_state).vrr_enabled;
+                if kms.pipes[pipe].last_vrr.swap(vrr, Ordering::AcqRel) != vrr {
+                    kms.callbacks.set_vrr(pipe, vrr);
+                }
             }
             if !(*crtc).state.is_null() {
                 let event = (*(*crtc).state).event;

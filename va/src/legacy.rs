@@ -142,9 +142,13 @@ pub fn jpeg_params(
     }
 }
 
-pub fn jpeg_slice(s: &JpegSliceParameters, base: usize) -> JpegSlice {
-    JpegSlice {
-        data_offset: base as u32 + s.slice_data_offset,
+pub fn jpeg_slice(s: &JpegSliceParameters, base: usize) -> i915_rs::Result<JpegSlice> {
+    let base_u32 = u32::try_from(base).map_err(|_| i915_rs::Error::Invalid("JPEG slice base overflow"))?;
+    let data_offset = base_u32
+        .checked_add(s.slice_data_offset)
+        .ok_or(i915_rs::Error::Invalid("JPEG slice offset overflow"))?;
+    Ok(JpegSlice {
+        data_offset,
         data_size: s.slice_data_size,
         h_pos: s.slice_horizontal_position,
         v_pos: s.slice_vertical_position,
@@ -157,7 +161,7 @@ pub fn jpeg_slice(s: &JpegSliceParameters, base: usize) -> JpegSlice {
         ],
         restart_interval: s.restart_interval,
         num_mcus: s.num_mcus,
-    }
+    })
 }
 
 // ============================================================================
@@ -368,13 +372,17 @@ pub fn mpeg2_params(p: &Mpeg2PictureParameters, iq: Option<&Mpeg2IqMatrix>) -> M
     }
 }
 
-pub fn mpeg2_slice(s: &Mpeg2SliceParameters, base: usize) -> Mpeg2Slice {
-    Mpeg2Slice {
-        data_offset: base as u32 + s.slice_data_offset,
+pub fn mpeg2_slice(s: &Mpeg2SliceParameters, base: usize) -> i915_rs::Result<Mpeg2Slice> {
+    let base_u32 = u32::try_from(base).map_err(|_| i915_rs::Error::Invalid("MPEG-2 slice base overflow"))?;
+    let data_offset = base_u32
+        .checked_add(s.slice_data_offset)
+        .ok_or(i915_rs::Error::Invalid("MPEG-2 slice offset overflow"))?;
+    Ok(Mpeg2Slice {
+        data_offset,
         data_size: s.slice_data_size,
         macroblock_offset: s.macroblock_offset,
         h_pos: s.slice_horizontal_position,
         v_pos: s.slice_vertical_position,
         quantiser_scale_code: s.quantiser_scale_code.clamp(1, 31) as u8,
-    }
+    })
 }

@@ -285,14 +285,20 @@ const HSW_VIDEO_DIP_AVI_DATA_B: usize = 0x61220;
 const ICL_VIDEO_DIP_PPS_DATA_A: usize = 0x60350;
 const GLK_VIDEO_DIP_DRM_DATA_A: usize = 0x60440;
 const VIDEO_DIP_ENABLE_AVI_HSW: u32 = 1 << 12;
+const VIDEO_DIP_ENABLE_VSC_HSW: u32 = 1 << 20;
 const VIDEO_DIP_ENABLE_PPS_ICL: u32 = 1 << 24;
 const VIDEO_DIP_ENABLE_DRM_GLK: u32 = 1 << 28;
 // Frame Buffer Compression (Pipe A / eDP-1, stolen memory CFB).
+const GUC_WOPCM_SIZE: usize = 0xc050;
 const ILK_DPFC_CB_BASE_A: usize = 0x43200;
 const ILK_DPFC_CONTROL_A: usize = 0x43208;
+const ILK_DPFC_CHICKEN_A: usize = 0x43224;
 const GLK_FBC_STRIDE_A: usize = 0x43228;
 const DPFC_CTL_EN: u32 = 1 << 31;
+const DPFC_NUKE_ON_ANY_MODIFICATION: u32 = 1 << 23;
+const DPFC_CHICKEN_COMP_DUMMY_PIXEL: u32 = 1 << 14;
 const FBC_CFB_STOLEN_OFFSET: u32 = 0x0100_0000;
+const FBC_CFB_MAX_BYTES: u64 = 16 << 20;
 // eDP Panel Self Refresh (PSR1 on Transcoder A / eDP-1).
 const EDP_PSR_CTL_A: usize = 0x60800;
 const EDP_PSR_STATUS_A: usize = 0x60840;
@@ -303,11 +309,16 @@ const EDP_PSR_DEBUG_MASK_TGL: u32 = (1 << 28) | (1 << 27) | (1 << 26) | (1 << 25
 // VESA Display Stream Compression (VDSC on Pipes B/C/D; stride 0x200 from Pipe B).
 const ICL_PIPE_DSS_CTL1_PB: usize = 0x78200;
 const ICL_PIPE_DSS_CTL2_PB: usize = 0x78204;
+const ICL_DSC0_RC_RANGE_PARAM_0_PB: usize = 0x78208;
+const ICL_DSC1_RC_RANGE_PARAM_0_PB: usize = 0x78308;
+const ICL_DSC0_RC_BUF_THRESH_0_PB: usize = 0x78254;
+const ICL_DSC1_RC_BUF_THRESH_0_PB: usize = 0x78354;
 const ICL_DSC0_PPS_0_PB: usize = 0x78270;
 const ICL_DSC1_PPS_0_PB: usize = 0x78370;
 const DSS_JOINER_ENABLE: u32 = 1 << 30;
 const DSS_VDSC0_ENABLE: u32 = 1 << 31;
 const DSS_VDSC1_ENABLE: u32 = 1 << 15;
+const DP_TP_FEC_ENABLE: u32 = 1 << 30;
 // Variable Refresh Rate (VRR / Adaptive Sync; stride 0x1000 per pipe).
 const TRANS_VRR_CTL_A: usize = 0x60420;
 const TRANS_VRR_VMAX_A: usize = 0x60424;
@@ -361,6 +372,7 @@ const PLANE_SIZE_1_A: usize = 0x70190;
 const PLANE_SURF_1_A: usize = 0x7019c;
 const PLANE_OFFSET_1_A: usize = 0x701a4;
 const PLANE_AUX_DIST_1_A: usize = 0x701c0;
+const PLANE_AUX_OFFSET_1_A: usize = 0x701c4;
 const PLANE_COLOR_CTL_1_A: usize = 0x701cc;
 const PLANE_WM_1_A_0: usize = 0x70240;
 const PLANE_WM_TRANS_1_A: usize = 0x70268;
@@ -375,6 +387,7 @@ const PLANE_SIZE_2_A: usize = 0x70290;
 const PLANE_SURF_2_A: usize = 0x7029c;
 const PLANE_OFFSET_2_A: usize = 0x702a4;
 const PLANE_AUX_DIST_2_A: usize = 0x702c0;
+const PLANE_AUX_OFFSET_2_A: usize = 0x702c4;
 const PLANE_CUS_CTL_2_A: usize = 0x702c8;
 const PLANE_COLOR_CTL_2_A: usize = 0x702cc;
 const PLANE_WM_2_A_0: usize = 0x70340;
@@ -743,7 +756,9 @@ struct DisplayInner {
     audio_rate: [i32; NUM_PIPES],
     fbc_cfb_ready: bool,
     fbc_active: bool,
+    fbc_dims: (u32, u32, u32),
     psr_supported: bool,
+    psr_enabled: bool,
     psr_active: bool,
 }
 
@@ -871,23 +886,45 @@ impl DisplayInner {
         } else {
             aud_init
         };
-        // Check PCI GMCH_CTRL (0x50) for >= 64 MiB BIOS stolen memory so Pipe A FBC CFB
-        // at stolen offset 16 MiB is strictly within stolen RAM and above any GOP FB.
+        // Check PCI GMCH_CTRL (0x50) stolen memory size vs WOPCM so Pipe A FBC CFB
+        // `[16 MiB .. 32 MiB)` sits strictly above any 16 MiB GOP FB and below WOPCM.
         // SAFETY: `self.pdev` is bound for the lifetime of `DisplayInner`.
         let gmch = unsafe { (*self.pdev).config_space() }.try_read16(0x50).unwrap_or(0);
         let gms = (gmch >> 8) & 0xff;
-        self.fbc_cfb_ready = (2..=16).contains(&gms);
-        // Probe eDP-1 panel for PSR1 capability (DPCD 0x070 >= 1).
+        let dsm_bytes = if (1..=16).contains(&gms) {
+            (gms as u64) * (32 << 20)
+        } else {
+            0
+        };
+        let wopcm_reg = self.rd(GUC_WOPCM_SIZE);
+        let wopcm_reserve = if (wopcm_reg & 1) != 0 {
+            ((wopcm_reg & !0xfff) as u64).max(8 << 20)
+        } else {
+            8 << 20
+        };
+        let cfb_end = (FBC_CFB_STOLEN_OFFSET as u64) + FBC_CFB_MAX_BYTES;
+        self.fbc_cfb_ready = dsm_bytes >= (64 << 20) && cfb_end <= dsm_bytes.saturating_sub(wopcm_reserve);
+        // Probe eDP-1 panel for PSR1 capability (DPCD 0x070 >= 1 & 0x071 setup time <= vblank).
+        // Kept disabled by default (`psr_enabled = false`) until DRM frontbuffer `dirtyfb`
+        // tracking is wired so single-buffered Plymouth/fbdev consoles can never freeze.
         let mut psr_dpcd = [0u8; 2];
         if self.dpcd_read(0x070, &mut psr_dpcd) && psr_dpcd[0] >= 1 {
-            self.psr_supported = true;
+            let setup_idx = ((psr_dpcd[1] >> 1) & 0x7) as u32;
+            let setup_us = 330u32.saturating_sub(setup_idx * 55);
+            let m = &self.pipes[0].mode;
+            let vblank_lines = (m.vtotal.saturating_sub(m.vdisplay) as u64).max(1);
+            let vblank_us = (vblank_lines * (m.htotal as u64).max(1) * 1000)
+                / (m.clock_khz as u64).max(25_000);
+            self.psr_supported = (setup_us as u64) <= vblank_us;
         }
         dev_info!(
             self.pdev(),
-            "Gen12 display features: fbc_cfb={} (gms={}) edp_psr1={}\n",
+            "Gen12 display features: fbc_cfb={} (gms={} dsm={}MiB) edp_psr1_cap={} psr_en={}\n",
             self.fbc_cfb_ready,
             gms,
+            dsm_bytes >> 20,
             self.psr_supported,
+            self.psr_enabled,
         );
         // Enable PCH HPD (DDI B / TC) and DE HPD (TC1/TC2) detection.
         self.enable_hpd_irqs();
@@ -1757,6 +1794,13 @@ impl DisplayInner {
                 if level == 0 {
                     wm0_blocks = blocks;
                 }
+            } else if level == 0 {
+                // BSpec requires WM0 to always remain enabled on active planes; clamp to DDB floor.
+                let fb_blocks = (y_tile_min + 1).min(ddb_blocks - 1).max(1);
+                wm_regs[0] = (1u32 << 31) | ((y_min_lines & 0x1fff) << 14) | (fb_blocks & 0xfff);
+                prev_blocks = fb_blocks;
+                prev_lines = y_min_lines;
+                wm0_blocks = fb_blocks;
             } else {
                 wm_regs[level] = 0;
             }
@@ -1887,7 +1931,9 @@ impl DisplayInner {
             for &entry in table.iter() {
                 self.wr(data_reg, entry as u32);
             }
-            // Clamp extended range entries (> 1.0) at 1.0 (`0x10000` in 0.16 fixed point).
+            // Clamp all 3 extended range entries (> 1.0) at 1.0 (`0x10000` in 0.16 fixed point;
+            // ICL/TGL PRE_CSC_GAMC has 33 normal + 3 extended = 36 total entries).
+            self.wr(data_reg, 0x1_0000);
             self.wr(data_reg, 0x1_0000);
             self.wr(data_reg, 0x1_0000);
             self.wr(idx_reg, 0);
@@ -2060,6 +2106,7 @@ impl DisplayInner {
             self.wr(ILK_DPFC_CONTROL_A, 0);
             self.wr(GLK_FBC_STRIDE_A, 0);
             self.fbc_active = false;
+            self.fbc_dims = (0, 0, 0);
         }
     }
 
@@ -2072,6 +2119,7 @@ impl DisplayInner {
         let eligible = self.fbc_cfb_ready
             && self.pipes[0].enabled
             && !self.pipes[0].overlay_active
+            && !lp.bo.is_dumb()
             && tiled
             && !is_ccs
             && lp.format != FORMAT_XRGB2101010
@@ -2081,20 +2129,42 @@ impl DisplayInner {
             self.disable_fbc();
             return;
         }
+        let dims = (lp.width, lp.height, lp.pitch);
+        if self.fbc_active {
+            if self.fbc_dims == dims {
+                // BSpec forbids modifying `ILK_DPFC_CB_BASE` while FBC is enabled;
+                // hardware automatically nukes/recompresses on `PLANE_SURF_1_A` flips.
+                return;
+            }
+            self.disable_fbc();
+        }
+        let chicken = self.rd(ILK_DPFC_CHICKEN_A);
+        self.wr(
+            ILK_DPFC_CHICKEN_A,
+            chicken | DPFC_CHICKEN_COMP_DUMMY_PIXEL | DPFC_NUKE_ON_ANY_MODIFICATION,
+        );
         self.wr(ILK_DPFC_CB_BASE_A, FBC_CFB_STOLEN_OFFSET);
         self.wr(GLK_FBC_STRIDE_A, 0);
         self.wr(ILK_DPFC_CONTROL_A, DPFC_CTL_EN);
         self.fbc_active = true;
+        self.fbc_dims = dims;
     }
 
-    /// Enables eDP PSR1 on Transcoder A if the panel advertises PSR1 and VRR is off.
+    /// Enables eDP PSR1 on Transcoder A if explicitly enabled, panel supports PSR1, and VRR is off.
     fn enable_edp_psr1(&mut self) {
-        if !self.psr_supported || !self.pipes[0].enabled || self.pipes[0].vrr_enabled || self.psr_active {
+        if !self.psr_enabled
+            || !self.psr_supported
+            || !self.pipes[0].enabled
+            || self.pipes[0].vrr_enabled
+            || self.psr_active
+        {
             return;
         }
         if !self.dpcd_write(0x170, &[0x01]) {
             return;
         }
+        let dip_ctl = self.rd(HSW_VIDEO_DIP_CTL_A);
+        self.wr(HSW_VIDEO_DIP_CTL_A, dip_ctl | VIDEO_DIP_ENABLE_VSC_HSW);
         // Mask LPSP/MEMUP/HPD/MAX_SLEEP while keeping HW flip/cursor exit unmasked.
         self.wr(EDP_PSR_DEBUG_A, EDP_PSR_DEBUG_MASK_TGL);
         self.wr(EDP_PSR_CTL_A, EDP_PSR_ENABLE | 6);
@@ -2108,19 +2178,23 @@ impl DisplayInner {
         }
         self.wr(EDP_PSR_CTL_A, 0);
         let _ = self.wait_bits(EDP_PSR_STATUS_A, EDP_PSR_STATUS_STATE_MASK, 0, 50);
+        let dip_ctl = self.rd(HSW_VIDEO_DIP_CTL_A);
+        self.wr(HSW_VIDEO_DIP_CTL_A, dip_ctl & !VIDEO_DIP_ENABLE_VSC_HSW);
         let _ = self.dpcd_write(0x170, &[0x00]);
         self.psr_active = false;
     }
 
-    /// Configures Tiger Lake dual-engine VESA DSC 1.1 (8 bpp, 2 slices) on Pipe B/C/D
-    /// and transmits the 128-byte DSC PPS Secondary Data Packet over DisplayPort.
+    /// Configures Tiger Lake dual-engine VESA DSC 1.1 (8 bpc, 8 bpp, 2 slices) on Pipe B/C/D
+    /// using exact Gen12 `ICL_DSC0/1_PPS_*`, `RC_BUF_THRESH_*`, and `RC_RANGE_PARAMETERS_*`
+    /// layouts, and transmits the 128-byte DSC PPS Secondary Data Packet over DisplayPort.
     fn enable_vdsc(&mut self, pipe: usize, aux_ctl: usize, mode: &ModeTiming) {
         if pipe == 0 || pipe >= NUM_PIPES {
             return;
         }
         let pic_w = mode.hdisplay as u32;
         let pic_h = mode.vdisplay as u32;
-        let slice_w = (pic_w / 2).max(16);
+        let half_w = (pic_w / 2).max(16);
+        let slice_w = half_w; // 2 slices per line -> 1 slice per VDSC engine
         let slice_h = if pic_h % 8 == 0 { 8u32 } else { 4u32 };
         let bpp_x16 = 8u32 << 4; // 8.0 bpp (3:1 visual-lossless compression)
         let chunk_size = slice_w; // 8 bpp -> 1 byte per pixel
@@ -2134,6 +2208,32 @@ impl DisplayInner {
         let init_offset = 6144u32;
         let final_offset = 4336u32;
         let rc_model_size = 8192u32;
+        let final_scale = (8 * rc_model_size) / (rc_model_size - final_offset);
+        let scale_inc_int = if final_scale > 9 {
+            ((final_offset << 11) / ((nfl_bpg_ofs + slice_bpg_ofs) * (final_scale - 9))).min(0xffff)
+        } else {
+            0
+        };
+
+        // Standard VESA DSC 1.1 8 bpc / 8 bpp rate-control tables.
+        const RC_BUF_THRESH: [u8; 14] = [14, 28, 42, 56, 70, 84, 98, 105, 112, 119, 121, 123, 125, 126];
+        const RC_RANGES: [(u8, u8, i8); 15] = [
+            (0, 4, 2),
+            (0, 4, 0),
+            (1, 5, 0),
+            (1, 6, -2),
+            (3, 7, -4),
+            (3, 7, -6),
+            (3, 7, -8),
+            (3, 8, -8),
+            (3, 9, -8),
+            (3, 10, -10),
+            (5, 11, -10),
+            (5, 12, -12),
+            (5, 13, -12),
+            (7, 13, -12),
+            (13, 15, -12),
+        ];
 
         // Build standard 128-byte VESA DSC 1.1 PPS packet.
         let mut pps = [0u8; 128];
@@ -2149,6 +2249,7 @@ impl DisplayInner {
         pps[16..18].copy_from_slice(&(init_xmit_delay as u16).to_be_bytes());
         pps[18..20].copy_from_slice(&(init_dec_delay as u16).to_be_bytes());
         pps[21] = init_scale_val as u8;
+        pps[22..24].copy_from_slice(&(scale_inc_int as u16).to_be_bytes());
         pps[24..26].copy_from_slice(&(scale_dec_int as u16).to_be_bytes());
         pps[27] = first_line_bpg_ofs as u8;
         pps[28..30].copy_from_slice(&(nfl_bpg_ofs as u16).to_be_bytes());
@@ -2162,43 +2263,59 @@ impl DisplayInner {
         pps[41] = 11; // rc_quant_incr_limit0
         pps[42] = 11; // rc_quant_incr_limit1
         pps[43] = 0x33; // rc_tgt_offset_hi=3, lo=3
-        const RC_BUF_THRESH: [u8; 14] = [14, 28, 42, 56, 70, 84, 98, 105, 112, 119, 121, 123, 125, 126];
         pps[44..58].copy_from_slice(&RC_BUF_THRESH);
-        const RC_RANGE: [u16; 15] = [
-            0x0102, 0x0104, 0x0906, 0x0908, 0x110a, 0x190c, 0x190e, 0x1910,
-            0x1912, 0x1914, 0x2116, 0x2118, 0x291a, 0x391c, 0x611e,
-        ];
-        for (i, &r) in RC_RANGE.iter().enumerate() {
-            pps[58 + i * 2..60 + i * 2].copy_from_slice(&r.to_be_bytes());
+        for (i, &(min_q, max_q, bpg)) in RC_RANGES.iter().enumerate() {
+            let wire: u16 = (((min_q as u16) & 0x1f) << 11)
+                | (((max_q as u16) & 0x1f) << 6)
+                | ((bpg as u8 as u16) & 0x3f);
+            pps[58 + i * 2..60 + i * 2].copy_from_slice(&wire.to_be_bytes());
         }
 
         // Enable sink DSC via DPCD 0x160.
         let _ = self.dpcd_write_ch(aux_ctl, 0x160, &[0x01]);
 
-        // Program both Tiger Lake VDSC engines (VDSC0 + VDSC1) on Pipe B/C/D.
+        // Program both Tiger Lake VDSC engines (VDSC0 + VDSC1) on Pipe B/C/D per `intel_vdsc.c`.
         let pipe_off = (pipe - 1) * 0x200;
-        let dsc_pps_words: [u32; 17] = [
-            0x0001_1011 | (8 << 8) | (1 << 16) | (1 << 17),
-            bpp_x16,
-            (pic_w << 16) | pic_h,
-            (slice_w << 16) | slice_h,
-            (init_dec_delay << 16) | init_xmit_delay,
-            (scale_dec_int << 16),
-            init_scale_val | (3 << 8) | (12 << 16),
-            (nfl_bpg_ofs << 16) | slice_bpg_ofs,
-            (init_offset << 16) | final_offset,
-            rc_model_size | (6 << 16) | (11 << 20) | (11 << 24),
-            u32::from_le_bytes([RC_BUF_THRESH[0], RC_BUF_THRESH[1], RC_BUF_THRESH[2], RC_BUF_THRESH[3]]),
-            u32::from_le_bytes([RC_BUF_THRESH[4], RC_BUF_THRESH[5], RC_BUF_THRESH[6], RC_BUF_THRESH[7]]),
-            u32::from_le_bytes([RC_BUF_THRESH[8], RC_BUF_THRESH[9], RC_BUF_THRESH[10], RC_BUF_THRESH[11]]),
-            u32::from_le_bytes([RC_BUF_THRESH[12], RC_BUF_THRESH[13], 0, 0]),
-            0,
-            0,
-            chunk_size | (slice_w << 16),
-        ];
-        for (i, &w) in dsc_pps_words.iter().enumerate() {
-            self.wr(ICL_DSC0_PPS_0_PB + pipe_off + i * 4, w);
-            self.wr(ICL_DSC1_PPS_0_PB + pipe_off + i * 4, w);
+        let write_pps = |idx: usize, val: u32| {
+            self.wr(ICL_DSC0_PPS_0_PB + pipe_off + idx * 4, val);
+            self.wr(ICL_DSC1_PPS_0_PB + pipe_off + idx * 4, val);
+        };
+        // PPS 0..10 + PPS 16
+        write_pps(0, 1 | (1 << 4) | (8 << 8) | (9 << 12) | (1 << 16) | (1 << 17));
+        write_pps(1, bpp_x16 & 0x3ff);
+        write_pps(2, (half_w << 16) | (pic_h & 0xffff));
+        write_pps(3, (slice_w << 16) | (slice_h & 0xffff));
+        write_pps(4, (init_dec_delay << 16) | (init_xmit_delay & 0x3ff));
+        write_pps(5, ((scale_dec_int & 0xfff) << 16) | (scale_inc_int & 0xffff));
+        write_pps(6, (init_scale_val & 0x3f) | ((first_line_bpg_ofs & 0x1f) << 8) | (3 << 16) | (12 << 24));
+        write_pps(7, (nfl_bpg_ofs << 16) | (slice_bpg_ofs & 0xffff));
+        write_pps(8, (init_offset << 16) | (final_offset & 0xffff));
+        write_pps(9, (rc_model_size & 0xffff) | (6 << 16));
+        write_pps(10, 11 | (11 << 8) | (3 << 16) | (3 << 20));
+        let slice_rows = (pic_h / slice_h).min(0xfff);
+        write_pps(16, (chunk_size & 0xffff) | (1 << 16) | (slice_rows << 20));
+
+        // Program `ICL_DSC0/1_RC_BUF_THRESH_0/1` (4 dwords, 14 threshold bytes).
+        let mut thresh_dw = [0u32; 4];
+        for (i, &t) in RC_BUF_THRESH.iter().enumerate() {
+            thresh_dw[i / 4] |= (t as u32) << ((i % 4) * 8);
+        }
+        for (i, &w) in thresh_dw.iter().enumerate() {
+            self.wr(ICL_DSC0_RC_BUF_THRESH_0_PB + pipe_off + i * 4, w);
+            self.wr(ICL_DSC1_RC_BUF_THRESH_0_PB + pipe_off + i * 4, w);
+        }
+
+        // Program `ICL_DSC0/1_RC_RANGE_PARAMETERS_0..3` (8 dwords, 15 range entries).
+        let mut range_dw = [0u32; 8];
+        for (i, &(min_q, max_q, bpg)) in RC_RANGES.iter().enumerate() {
+            let entry = (((bpg as u8 as u32) & 0x3f) << 10)
+                | (((max_q as u32) & 0x1f) << 5)
+                | ((min_q as u32) & 0x1f);
+            range_dw[i / 2] |= entry << ((i % 2) * 16);
+        }
+        for (i, &w) in range_dw.iter().enumerate() {
+            self.wr(ICL_DSC0_RC_RANGE_PARAM_0_PB + pipe_off + i * 4, w);
+            self.wr(ICL_DSC1_RC_RANGE_PARAM_0_PB + pipe_off + i * 4, w);
         }
 
         // Transmit 4-byte DP SDP header [0x00, 0x10, 0x7f, 0x00] + 128-byte PPS via DIP.
@@ -2236,6 +2353,7 @@ impl DisplayInner {
         if pipe >= 2 {
             let aux_ctl = DP_AUX_CTL_TC1 + (pipe - 2) * 0x100;
             let _ = self.dpcd_write_ch(aux_ctl, 0x160, &[0x00]);
+            let _ = self.dpcd_write_ch(aux_ctl, 0x120, &[0x00]);
         }
         self.pipes[pipe].dsc_enabled = false;
     }
@@ -2692,7 +2810,7 @@ impl DisplayInner {
             fsleep(Delta::from_millis(2));
         }
 
-        // Read sink DPCD capabilities (0x000..0x00f, MST cap 0x021, DSC cap 0x060).
+        // Read sink DPCD capabilities (0x000..0x00f, MST cap 0x021, DSC cap 0x060, FEC cap 0x090).
         let mut dpcd = [0u8; 16];
         let _ = self.dpcd_write_ch(aux_ctl, 0x600, &[0x01]);
         fsleep(Delta::from_millis(5));
@@ -2700,7 +2818,12 @@ impl DisplayInner {
         let mut mst_cap = [0u8; 1];
         self.pipes[pipe].mst_capable = self.dpcd_read_ch(aux_ctl, 0x021, &mut mst_cap) && (mst_cap[0] & 0x01) != 0;
         let mut dsc_cap = [0u8; 2];
-        let dsc_supported = self.dpcd_read_ch(aux_ctl, 0x060, &mut dsc_cap) && (dsc_cap[0] & 0x01) != 0;
+        let mut fec_cap = [0u8; 1];
+        // DP 1.4 SST requires sink FEC (DPCD 0x090 bit 0) alongside DSC (DPCD 0x060 bit 0).
+        let dsc_supported = self.dpcd_read_ch(aux_ctl, 0x060, &mut dsc_cap)
+            && (dsc_cap[0] & 0x01) != 0
+            && self.dpcd_read_ch(aux_ctl, 0x090, &mut fec_cap)
+            && (fec_cap[0] & 0x01) != 0;
 
         let sink_max_rate_byte = if have_dpcd && dpcd[1] >= 0x06 { dpcd[1] } else { 0x14 };
         let sink_max_lanes = if have_dpcd && (dpcd[2] & 0x1f) >= 1 {
@@ -2715,7 +2838,7 @@ impl DisplayInner {
         let max_lanes = sink_max_lanes.min(fia_max_lanes).max(1);
 
         // Pick lowest standard DP link rate & lane count fitting uncompressed 24 bpp (3 B/px);
-        // if uncompressed exceeds link bandwidth and sink supports DSC 1.1/1.2, engage 8 bpp VDSC (1 B/px).
+        // if uncompressed exceeds link bandwidth and sink supports DSC + FEC, engage 8 bpp VDSC.
         let req_bw_kbps = (mode.clock_khz as u64) * 3;
         const RATES: [(u8, u32); 4] = [
             (0x06, 162_000),
@@ -2737,7 +2860,8 @@ impl DisplayInner {
         }
         let mut use_dsc = false;
         if chosen.is_none() && dsc_supported && mode.hdisplay >= 1920 {
-            let dsc_bw_kbps = mode.clock_khz as u64; // 8 bpp = 1 byte/px
+            // 8 bpp = 1 B/px plus ~2.4% DP 1.4 FEC overhead (~3% margin).
+            let dsc_bw_kbps = (mode.clock_khz as u64) * 103 / 100;
             'pick_dsc: for &lanes in &[max_lanes.min(2), max_lanes] {
                 if lanes == 0 {
                     continue;
@@ -2883,7 +3007,13 @@ impl DisplayInner {
 
         self.wr(tp_ctl, DP_TP_ENABLE | DP_TP_ENHANCED | DP_TP_IDLE);
         let _ = self.wait_bits(tp_status, 1 << 25, 1 << 25, 10);
-        self.wr(tp_ctl, DP_TP_ENABLE | DP_TP_ENHANCED | DP_TP_NORMAL);
+        let fec_bit = if use_dsc {
+            let _ = self.dpcd_write_ch(aux_ctl, 0x120, &[0x01]);
+            DP_TP_FEC_ENABLE
+        } else {
+            0
+        };
+        self.wr(tp_ctl, DP_TP_ENABLE | DP_TP_ENHANCED | fec_bit | DP_TP_NORMAL);
         let _ = self.dpcd_write_ch(aux_ctl, 0x102, &[0x00]);
 
         // 8. Transcoder C/D timings, VDSC (if needed), DDB/watermarks, M/N, and enable Transcoder.
@@ -3041,7 +3171,6 @@ impl DisplayInner {
         self.pipes[pipe].active_cursor_bo = None;
         self.pipes[pipe].prev_cursor_bo = None;
         self.pipes[pipe].cursor_ggtt = 0;
-        self.maybe_downclock_cdclk();
     }
 
     fn map_ggtt_slot(&self, bo: &Bo, ggtt_base: u32, max_bytes: usize) -> Result {
@@ -3178,19 +3307,29 @@ impl DisplayInner {
         let h = lp.dst_h.min(lp.height).min(max_h).max(1);
 
         let main_surf = (main_base.wrapping_add(lp.offset)) & !0xfff;
-        let aux_dist = if is_ccs {
+        let (aux_dist, ccs_ok) = if is_ccs {
             let aux_surf = (aux_base.wrapping_add(lp.aux_offset)) & !0xfff;
-            aux_surf.wrapping_sub(main_surf) & !0xfff
+            if aux_surf > main_surf {
+                ((aux_surf - main_surf) & !0xfff, true)
+            } else {
+                (0, false)
+            }
         } else {
-            0
+            (0, false)
+        };
+        let eff_tile = if is_ccs && !ccs_ok {
+            tile_bits & !PLANE_CTL_RENDER_DECOMPRESSION_ENABLE
+        } else {
+            tile_bits
         };
 
-        let ctl = (1u32 << 31) | fmt_bits | tile_bits;
+        let ctl = (1u32 << 31) | fmt_bits | eff_tile;
         self.wr(pipe_reg(PLANE_STRIDE_1_A, pipe), stride_units);
         self.wr(pipe_reg(PLANE_POS_1_A, pipe), 0);
         self.wr(pipe_reg(PLANE_SIZE_1_A, pipe), ((h - 1) << 16) | (w - 1));
         self.wr(pipe_reg(PLANE_OFFSET_1_A, pipe), (lp.src_y << 16) | lp.src_x);
         self.wr(pipe_reg(PLANE_AUX_DIST_1_A, pipe), aux_dist);
+        self.wr(pipe_reg(PLANE_AUX_OFFSET_1_A, pipe), 0);
         self.wr(pipe_reg(PLANE_CTL_1_A, pipe), ctl);
         self.wr(pipe_reg(PLANE_SURF_1_A, pipe), main_surf);
         if self.pipes[pipe].vrr_enabled {
@@ -3215,15 +3354,32 @@ impl DisplayInner {
         }
         let is_planar = matches!(lp.format, FORMAT_NV12 | FORMAT_P010);
         let is_yuv = is_planar || lp.format == FORMAT_YUYV;
-        let ddb_changed = !self.pipes[pipe].overlay_active || self.pipes[pipe].overlay_planar != is_planar;
-        self.pipes[pipe].overlay_active = true;
-        self.pipes[pipe].overlay_planar = is_planar;
-        if ddb_changed {
+        let was_active = self.pipes[pipe].overlay_active;
+        let ddb_changed = !was_active || self.pipes[pipe].overlay_planar != is_planar;
+        if ddb_changed && self.pipes[pipe].enabled {
+            // BSpec DDB split sequencing: if switching overlay layout while active, disable
+            // overlay planes and wait one vblank before reassigning blocks; then shrink Primary
+            // DDB and wait one vblank so Primary releases blocks before Overlay starts scanning.
+            if was_active {
+                self.wr(pipe_reg(PLANE_CTL_2_A, pipe), 0);
+                self.wr(pipe_reg(PLANE_SURF_2_A, pipe), 0);
+                self.wr(pipe_reg(PLANE_CTL_6_A, pipe), 0);
+                self.wr(pipe_reg(PLANE_SURF_6_A, pipe), 0);
+                fsleep(Delta::from_millis(20));
+            }
+            self.pipes[pipe].overlay_active = true;
+            self.pipes[pipe].overlay_planar = is_planar;
             self.program_pipe_watermarks_and_ddb(pipe);
-            // Re-arm primary surface so primary DDB reduction latches cleanly.
             let pri_surf = self.rd(pipe_reg(PLANE_SURF_1_A, pipe));
             if pri_surf != 0 {
                 self.wr(pipe_reg(PLANE_SURF_1_A, pipe), pri_surf);
+                fsleep(Delta::from_millis(20));
+            }
+        } else {
+            self.pipes[pipe].overlay_active = true;
+            self.pipes[pipe].overlay_planar = is_planar;
+            if ddb_changed {
+                self.program_pipe_watermarks_and_ddb(pipe);
             }
         }
 
@@ -3322,6 +3478,7 @@ impl DisplayInner {
             self.wr(pipe_reg(PLANE_SIZE_2_A, pipe), ((uv_h - 1) << 16) | (uv_w - 1));
             self.wr(pipe_reg(PLANE_OFFSET_2_A, pipe), ((lp.src_y / 2) << 16) | (lp.src_x / 2));
             self.wr(pipe_reg(PLANE_AUX_DIST_2_A, pipe), 0);
+            self.wr(pipe_reg(PLANE_AUX_OFFSET_2_A, pipe), 0);
             self.wr(pipe_reg(PLANE_CUS_CTL_2_A, pipe), cus_ctl);
             self.wr(pipe_reg(PLANE_COLOR_CTL_2_A, pipe), color_ctl);
             self.wr(pipe_reg(PLANE_CTL_2_A, pipe), uv_ctl);
@@ -3334,13 +3491,22 @@ impl DisplayInner {
 
             let stride_units = lp.pitch.div_ceil(stride_unit).max(1);
             let main_surf = main_base.wrapping_add(lp.offset) & !0xfff;
-            let aux_dist = if is_ccs {
+            let (aux_dist, ccs_ok) = if is_ccs && !is_yuv {
                 let aux_surf = aux_base.wrapping_add(lp.aux_offset) & !0xfff;
-                aux_surf.wrapping_sub(main_surf) & !0xfff
+                if aux_surf > main_surf {
+                    ((aux_surf - main_surf) & !0xfff, true)
+                } else {
+                    (0, false)
+                }
             } else {
-                0
+                (0, false)
             };
-            let ctl = (1u32 << 31) | fmt_bits | tile_bits;
+            let eff_tile = if is_ccs && !ccs_ok {
+                tile_bits & !PLANE_CTL_RENDER_DECOMPRESSION_ENABLE
+            } else {
+                tile_bits
+            };
+            let ctl = (1u32 << 31) | fmt_bits | eff_tile;
             self.wr(pipe_reg(PLANE_STRIDE_2_A, pipe), stride_units);
             self.wr(
                 pipe_reg(PLANE_POS_2_A, pipe),
@@ -3349,6 +3515,7 @@ impl DisplayInner {
             self.wr(pipe_reg(PLANE_SIZE_2_A, pipe), ((src_h - 1) << 16) | (src_w - 1));
             self.wr(pipe_reg(PLANE_OFFSET_2_A, pipe), (lp.src_y << 16) | lp.src_x);
             self.wr(pipe_reg(PLANE_AUX_DIST_2_A, pipe), aux_dist);
+            self.wr(pipe_reg(PLANE_AUX_OFFSET_2_A, pipe), 0);
             self.wr(pipe_reg(PLANE_COLOR_CTL_2_A, pipe), color_ctl);
             self.wr(pipe_reg(PLANE_CTL_2_A, pipe), ctl);
             self.wr(pipe_reg(PLANE_SURF_2_A, pipe), main_surf);
@@ -3380,6 +3547,9 @@ impl DisplayInner {
         self.pipes[pipe].active_overlay_bo = None;
         self.pipes[pipe].active_overlay_aux_bo = None;
         if was_active && self.pipes[pipe].enabled {
+            // Wait one vblank so Overlay planes finish scanning out and release DDB blocks
+            // before expanding Primary DDB into the reclaimed range.
+            fsleep(Delta::from_millis(20));
             self.program_pipe_watermarks_and_ddb(pipe);
             let pri_surf = self.rd(pipe_reg(PLANE_SURF_1_A, pipe));
             if pri_surf != 0 {
@@ -3507,7 +3677,9 @@ impl DisplayBridge {
             audio_rate: [0; NUM_PIPES],
             fbc_cfb_ready: false,
             fbc_active: false,
+            fbc_dims: (0, 0, 0),
             psr_supported: false,
+            psr_enabled: false,
             psr_active: false,
         };
         inner.detect_initial_state();
@@ -3545,6 +3717,7 @@ impl DisplayBridge {
                     d.disable_pipe(p);
                 }
             }
+            d.maybe_downclock_cdclk();
         }
     }
 
@@ -3622,14 +3795,16 @@ impl DisplayBridge {
                 d.wr(DC_STATE_EN, dc & !0x0f);
                 d.init_gen12_mbus_and_ipc();
                 d.enable_hpd_irqs();
-                // Proactively raise CDCLK before enabling any pipes if any restored mode needs >340 MHz.
+                // Proactively restore CDCLK to at least 307.2 MHz (533.25 MHz pixel clock tier)
+                // before enabling any pipe so hotplugging 4K@60 later never needs all pipes off.
                 let max_clk = d
                     .pipes
                     .iter()
                     .filter(|p| p.last_plane.is_some())
                     .map(|p| p.mode.clock_khz)
                     .max()
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .max(533_250);
                 d.ensure_cdclk_for(max_clk);
                 for p in 0..NUM_PIPES {
                     if let Some(lp) = d.pipes[p].last_plane.clone() {
@@ -3949,7 +4124,11 @@ impl DisplayCallbacks for DisplayBridge {
         }
         let mut guard = self.inner.lock();
         let Some(d) = (&mut *guard).as_mut() else { return };
-        d.pipes[pipe].hdr_metadata = payload.copied();
+        let next = payload.copied();
+        if d.pipes[pipe].hdr_metadata == next {
+            return;
+        }
+        d.pipes[pipe].hdr_metadata = next;
         if d.pipes[pipe].enabled {
             d.apply_hdr_metadata(pipe, payload);
         }
@@ -3961,6 +4140,9 @@ impl DisplayCallbacks for DisplayBridge {
         }
         let mut guard = self.inner.lock();
         let Some(d) = (&mut *guard).as_mut() else { return };
+        if d.pipes[pipe].vrr_enabled == enabled {
+            return;
+        }
         d.pipes[pipe].vrr_enabled = enabled;
         if d.pipes[pipe].enabled {
             if pipe == 0 && enabled {

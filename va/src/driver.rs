@@ -1546,11 +1546,15 @@ impl Driver {
     /// Ensures `surface` has an 8-bit Y-tiled NV12 buffer of at least `width x height`
     /// in `target.processed` and returns `(width, height)`.
     fn ensure_legacy_surface(&mut self, id: u32, width: u32, height: u32) -> i915_rs::Result<()> {
-        let layout = Nv12Layout::new(width.next_multiple_of(16), height.next_multiple_of(16));
-        let need = self
+        let target = self
             .surfaces
             .get(&id)
-            .ok_or(i915_rs::Error::Invalid("unknown target surface"))?
+            .ok_or(i915_rs::Error::Invalid("unknown target surface"))?;
+        if target.rgb {
+            return Err(i915_rs::Error::Unsupported("legacy MFX decode into RGB surface"));
+        }
+        let layout = Nv12Layout::new(width.next_multiple_of(16), height.next_multiple_of(16));
+        let need = target
             .processed
             .as_ref()
             .is_none_or(|(bo, l, bd)| *bd != 8 || *l != layout || bo.size() < layout.size());
@@ -1595,7 +1599,10 @@ impl Driver {
             let sz = std::mem::size_of::<crate::legacy::JpegSliceParameters>();
             for elem in batch.parameters.chunks_exact(sz) {
                 let s: crate::legacy::JpegSliceParameters = read(elem).map_err(bad)?;
-                slices.push(crate::legacy::jpeg_slice(&s, base));
+                if slices.len() >= MAX_SLICES {
+                    return Err(Invalid("too many JPEG slices"));
+                }
+                slices.push(crate::legacy::jpeg_slice(&s, base)?);
             }
         }
         self.ensure_legacy_surface(target, params.width, params.height)?;
@@ -1673,7 +1680,10 @@ impl Driver {
             let sz = std::mem::size_of::<crate::legacy::Mpeg2SliceParameters>();
             for elem in batch.parameters.chunks_exact(sz) {
                 let s: crate::legacy::Mpeg2SliceParameters = read(elem).map_err(bad)?;
-                slices.push(crate::legacy::mpeg2_slice(&s, base));
+                if slices.len() >= MAX_SLICES {
+                    return Err(Invalid("too many MPEG-2 slices"));
+                }
+                slices.push(crate::legacy::mpeg2_slice(&s, base)?);
             }
         }
         self.ensure_legacy_surface(target, params.width, params.height)?;
