@@ -42,7 +42,7 @@ use crate::{
 
 pub(crate) struct I915RsPciDriver;
 pub(crate) struct I915RsDrmDriver;
-pub(crate) type VdecDevice<Ctx = drm::Normal> = drm::Device<I915RsDrmDriver, Ctx>;
+pub(crate) type I915RsDevice<Ctx = drm::Normal> = drm::Device<I915RsDrmDriver, Ctx>;
 
 /// What ioctls can reach while the device is registered.
 #[pin_data]

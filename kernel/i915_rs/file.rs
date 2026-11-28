@@ -44,16 +44,20 @@ use kernel::{
 
 use crate::{
     driver::{
-        RegData,
-        VdecDevice,
-        I915RsDrmDriver, //
+        I915RsDevice,
+        I915RsDrmDriver,
+        RegData, //
     },
     engine::{
         ContextImage,
         Job,
-        Which, //
+        Which,
+        NUM_ENGINES, //
     },
-    gem::Bo,
+    gem::{
+        self,
+        Bo, //
+    },
     vm::{
         wedged,
         Vm,
@@ -84,7 +88,7 @@ const PARAM_C6_RESIDENCY: i32 = 0x7664_0003;
 struct Context {
     /// Engine classes by index, if the client set a map.
     engines: Option<KVec<Which>>,
-    images: [Option<Arc<Mutex<ContextImage>>>; 3],
+    images: [Option<Arc<Mutex<ContextImage>>>; NUM_ENGINES],
     /// Jobs of a context with a higher priority go ahead of others' that
     /// are waiting for an engine (-1023 to 1023; 0 unless set).
     priority: i32,
@@ -92,7 +96,7 @@ struct Context {
 
 impl Context {
     fn new() -> Self {
-        Self { engines: None, images: [None, None, None], priority: 0 }
+        Self { engines: None, images: [None, None, None, None], priority: 0 }
     }
 }
 
@@ -117,7 +121,7 @@ pub(crate) type DrmFile = drm::File<File>;
 impl drm::file::DriverFile for File {
     type Driver = I915RsDrmDriver;
 
-    fn open(_dev: &VdecDevice) -> Result<Pin<KBox<Self>>> {
+    fn open(_dev: &I915RsDevice) -> Result<Pin<KBox<Self>>> {
         let tgid = kernel::current!().tgid();
         let mut contexts = RBTree::new();
         // Context 0 exists from the start.
@@ -172,6 +176,7 @@ fn user(address: u64, length: usize) -> UserSlice {
 fn class(number: u16) -> Result<Which> {
     match number as i32 {
         uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_RENDER => Ok(Which::Render),
+        uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_COPY => Ok(Which::Copy),
         uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_VIDEO => Ok(Which::Video),
         uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_VIDEO_ENHANCE => Ok(Which::Enhance),
         _ => Err(EINVAL),
@@ -187,7 +192,7 @@ impl File {
     }
 
     pub(crate) fn getparam(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         reg: &RegData<'_>,
         req: &mut uapi::drm_i915_getparam,
         _file: &DrmFile,
@@ -196,8 +201,10 @@ impl File {
             uapi::I915_PARAM_CHIPSET_ID => reg.pdev.device_id().into(),
             uapi::I915_PARAM_REVISION => reg.pdev.revision_id().into(),
             uapi::I915_PARAM_HAS_EXECBUF2
+            | uapi::I915_PARAM_HAS_BLT
             | uapi::I915_PARAM_HAS_BSD
             | uapi::I915_PARAM_HAS_VEBOX
+            | uapi::I915_PARAM_HAS_PAGEFLIPPING
             | uapi::I915_PARAM_HAS_RELAXED_FENCING
             | uapi::I915_PARAM_HAS_LLC
             | uapi::I915_PARAM_HAS_WAIT_TIMEOUT
@@ -229,8 +236,7 @@ impl File {
             // Ticks per second of the engines' timestamp counters.
             uapi::I915_PARAM_CS_TIMESTAMP_FREQUENCY => 19_200_000,
             uapi::I915_PARAM_HUC_STATUS => reg.engine.lock().huc_status(),
-            uapi::I915_PARAM_HAS_BLT
-            | uapi::I915_PARAM_HAS_BSD2
+            uapi::I915_PARAM_HAS_BSD2
             | uapi::I915_PARAM_HAS_SECURE_BATCHES
             | uapi::I915_PARAM_HAS_PINNED_BATCHES
             | uapi::I915_PARAM_HAS_RESOURCE_STREAMER
@@ -240,7 +246,6 @@ impl File {
             | uapi::I915_PARAM_HAS_USERPTR_PROBE
             | uapi::I915_PARAM_NUM_FENCES_AVAIL
             | uapi::I915_PARAM_HAS_OVERLAY
-            | uapi::I915_PARAM_HAS_PAGEFLIPPING
             | uapi::I915_PARAM_HAS_WT => 0,
             _ if req.param == PARAM_SELF_CHECK => {
                 reg.engine.lock().self_check()?;
@@ -257,7 +262,7 @@ impl File {
         Ok(0)
     }
 
-    fn new_object(dev: &VdecDevice<Registered>, size: u64, file: &DrmFile) -> Result<u32> {
+    fn new_object(dev: &I915RsDevice<Registered>, size: u64, file: &DrmFile) -> Result<u32> {
         let size = usize::try_from(size).map_err(|_| EINVAL)?;
         let size = page::page_align(size).filter(|&s| s > 0 && s as u64 <= VA_SIZE / 2).ok_or(EINVAL)?;
         let bo = Bo::new(dev, size, shmem::ObjectConfig::default(), ())?;
@@ -265,7 +270,7 @@ impl File {
     }
 
     pub(crate) fn gem_create(
-        dev: &VdecDevice<Registered>,
+        dev: &I915RsDevice<Registered>,
         _reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_create,
         file: &DrmFile,
@@ -276,7 +281,7 @@ impl File {
     }
 
     pub(crate) fn gem_create_ext(
-        dev: &VdecDevice<Registered>,
+        dev: &I915RsDevice<Registered>,
         _reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_create_ext,
         file: &DrmFile,
@@ -309,7 +314,7 @@ impl File {
     }
 
     pub(crate) fn mmap_offset(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         _reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_mmap_offset,
         file: &DrmFile,
@@ -387,7 +392,7 @@ impl File {
     }
 
     pub(crate) fn context_create_ext(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_context_create_ext,
         file: &DrmFile,
@@ -433,7 +438,7 @@ impl File {
     }
 
     pub(crate) fn context_destroy(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         _reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_context_destroy,
         file: &DrmFile,
@@ -453,7 +458,7 @@ impl File {
     }
 
     pub(crate) fn context_setparam(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_context_param,
         file: &DrmFile,
@@ -463,7 +468,7 @@ impl File {
     }
 
     pub(crate) fn context_getparam(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_context_param,
         file: &DrmFile,
@@ -487,7 +492,7 @@ impl File {
     }
 
     pub(crate) fn vm_create(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         _reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_vm_control,
         _file: &DrmFile,
@@ -498,7 +503,7 @@ impl File {
     }
 
     pub(crate) fn vm_destroy(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         _reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_vm_control,
         _file: &DrmFile,
@@ -507,7 +512,7 @@ impl File {
     }
 
     pub(crate) fn execbuffer2(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_execbuffer2,
         file: &DrmFile,
@@ -620,6 +625,7 @@ impl File {
                 Some(engines) => *engines.get(selector).ok_or(EINVAL)?,
                 None => match selector as u32 {
                     uapi::I915_EXEC_DEFAULT | uapi::I915_EXEC_RENDER => Which::Render,
+                    uapi::I915_EXEC_BLT => Which::Copy,
                     uapi::I915_EXEC_BSD => Which::Video,
                     uapi::I915_EXEC_VEBOX => Which::Enhance,
                     _ => return Err(EINVAL),
@@ -648,7 +654,7 @@ impl File {
         // that is a job of this device, the new job is made to follow it
         // (on its own engine, by not being put ahead of it); a job of
         // another device is waited for here.
-        let mut after = [0u64; 3];
+        let mut after = [0u64; NUM_ENGINES];
         for &(handle, what, point) in fences.iter() {
             if what & uapi::I915_EXEC_FENCE_WAIT == 0 {
                 continue;
@@ -712,6 +718,9 @@ impl File {
             let mut vm = vm.lock();
             for (i, &(handle, address, _)) in wanted.iter().enumerate() {
                 let bo = Bo::lookup_handle(file, handle)?;
+                if bo.is_purged() {
+                    return Err(EFAULT);
+                }
                 if i == batch && bo.is_dumb() {
                     return Err(ENOENT);
                 }
@@ -807,7 +816,7 @@ impl File {
     }
 
     pub(crate) fn gem_wait(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_wait,
         file: &DrmFile,
@@ -819,7 +828,7 @@ impl File {
     }
 
     pub(crate) fn gem_busy(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_busy,
         file: &DrmFile,
@@ -832,7 +841,7 @@ impl File {
     }
 
     pub(crate) fn set_domain(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_set_domain,
         file: &DrmFile,
@@ -846,19 +855,37 @@ impl File {
     }
 
     pub(crate) fn madvise(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         _reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_madvise,
         file: &DrmFile,
     ) -> Result<u32> {
-        // Buffers are never purged, whatever the client says it needs.
-        Bo::lookup_handle(file, req.handle)?;
+        let bo = Bo::lookup_handle(file, req.handle)?;
+        if req.madv != uapi::I915_MADV_WILLNEED && req.madv != uapi::I915_MADV_DONTNEED {
+            return Err(EINVAL);
+        }
+        if bo.is_purged() {
+            req.retained = 0;
+            return Ok(0);
+        }
+        if req.madv == uapi::I915_MADV_DONTNEED {
+            bo.set_madv(gem::MADV_DONTNEED);
+            if !fence::busy(&*bo) && gem::over_pressure() {
+                file.inner().unbind(&bo);
+                bo.unpin_accounting();
+                bo.set_madv(gem::MADV_PURGED);
+                req.retained = 0;
+                return Ok(0);
+            }
+        } else {
+            bo.set_madv(gem::MADV_WILLNEED);
+        }
         req.retained = 1;
         Ok(0)
     }
 
     pub(crate) fn get_tiling(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         _reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_get_tiling,
         file: &DrmFile,
@@ -871,7 +898,7 @@ impl File {
     }
 
     pub(crate) fn set_tiling(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         _reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_set_tiling,
         file: &DrmFile,
@@ -888,7 +915,7 @@ impl File {
     }
 
     pub(crate) fn get_aperture(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         _reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_get_aperture,
         _file: &DrmFile,
@@ -899,22 +926,25 @@ impl File {
     }
 
     pub(crate) fn reg_read(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         reg: &RegData<'_>,
         req: &mut uapi::drm_i915_reg_read,
         _file: &DrmFile,
     ) -> Result<u32> {
-        // The one register user space may read: the render engine's timestamp.
+        // Timestamps user space may read: RCS0 (`0x2358`) and BCS0 (`0x22358`).
         const RENDER_TIMESTAMP: u64 = 0x2358;
-        if req.offset & !3 != RENDER_TIMESTAMP {
-            return Err(EINVAL);
-        }
-        req.val = reg.engine.lock().timestamp(Which::Render)?;
+        const COPY_TIMESTAMP: u64 = 0x22358;
+        let which = match req.offset & !3 {
+            RENDER_TIMESTAMP => Which::Render,
+            COPY_TIMESTAMP => Which::Copy,
+            _ => return Err(EINVAL),
+        };
+        req.val = reg.engine.lock().timestamp(which)?;
         Ok(0)
     }
 
     pub(crate) fn reset_stats(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         _reg: &RegData<'_>,
         req: &mut uapi::drm_i915_reset_stats,
         file: &DrmFile,
@@ -934,7 +964,7 @@ impl File {
     }
 
     pub(crate) fn query(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         reg: &RegData<'_>,
         req: &mut uapi::drm_i915_query,
         _file: &DrmFile,
@@ -970,6 +1000,7 @@ impl File {
                 // A 16-byte header, then 56 bytes per engine.
                 let engines = [
                     uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_RENDER,
+                    uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_COPY,
                     uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_VIDEO,
                     uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_VIDEO_ENHANCE,
                 ];
@@ -992,6 +1023,30 @@ impl File {
                     writer.write(&[0u64; 4])?; // logical instance, reserved
                 }
                 Ok(size as i32)
+            }
+            uapi::DRM_I915_QUERY_MEMORY_REGIONS => {
+                // 16-byte header + 1 system memory region (`drm_i915_memory_region_info`, 88 bytes).
+                const REGION_SIZE: usize = 88;
+                const SIZE: usize = 16 + REGION_SIZE;
+                if length == 0 {
+                    return Ok(SIZE as i32);
+                }
+                if (length as usize) < SIZE {
+                    return Err(EINVAL);
+                }
+                let total = kernel::meminfo::total_ram();
+                let used = (gem::held_pages() as u64).saturating_mul(page::PAGE_SIZE as u64);
+                let avail = total.saturating_sub(used);
+                let mut writer = user(data, SIZE).writer();
+                writer.write(&1u32)?; // num_regions
+                writer.write(&[0u32; 3])?; // rsvd
+                writer.write(&(uapi::drm_i915_gem_memory_class_I915_MEMORY_CLASS_SYSTEM as u16))?;
+                writer.write(&0u16)?; // memory_instance
+                writer.write(&0u32)?; // rsvd0
+                writer.write(&total)?; // probed_size
+                writer.write(&avail)?; // unallocated_size
+                writer.write(&[total, avail, 0, 0, 0, 0, 0, 0])?; // cpu_visible + rsvd1
+                Ok(SIZE as i32)
             }
             uapi::DRM_I915_QUERY_TOPOLOGY_INFO => {
                 // Eight 16-bit fields, then bit masks: slices, subslices of
@@ -1019,8 +1074,7 @@ impl File {
             // What memory there is (system memory only) and the blob of
             // hardware facts newer GPUs have: clients do without.
             // Nor are performance counters or firmware-based scheduling here.
-            uapi::DRM_I915_QUERY_MEMORY_REGIONS
-            | uapi::DRM_I915_QUERY_HWCONFIG_BLOB
+            uapi::DRM_I915_QUERY_HWCONFIG_BLOB
             | uapi::DRM_I915_QUERY_PERF_CONFIG
             | uapi::DRM_I915_QUERY_GUC_SUBMISSION_VERSION => Err(ENODEV),
             _ => Err(unknown(reg, "query", id)),
@@ -1029,7 +1083,7 @@ impl File {
 
     /// For the numbers of the i915 interface that have no meaning here.
     pub(crate) fn unused(
-        _dev: &VdecDevice<Registered>,
+        _dev: &I915RsDevice<Registered>,
         _reg: &RegData<'_>,
         _req: &mut uapi::drm_i915_rs_unused,
         _file: &DrmFile,

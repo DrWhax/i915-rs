@@ -8,6 +8,7 @@ pub(crate) const BAR_SIZE: usize = 16 << 20;
 
 /// Register blocks of the engines this driver runs.
 pub(crate) const RCS0: usize = 0x2000;
+pub(crate) const BCS0: usize = 0x22000;
 pub(crate) const VCS0: usize = 0x1c0000;
 pub(crate) const VECS0: usize = 0x1c8000;
 // Registers every engine has, as offsets from its block.
@@ -49,6 +50,7 @@ pub(crate) const RP_STATE_CAP: usize = 0x145998;
 pub(crate) const GDRST: usize = 0x941c;
 pub(crate) const GRDOM_FULL: u32 = 1 << 0;
 pub(crate) const GRDOM_RENDER: u32 = 1 << 1;
+pub(crate) const GRDOM_BLT: u32 = 1 << 2;
 pub(crate) const GRDOM_MEDIA: u32 = 1 << 5;
 pub(crate) const GRDOM_VECS: u32 = 1 << 13;
 pub(crate) const PAT_INDEX: usize = 0x4800;
@@ -63,6 +65,7 @@ pub(crate) const GEOMETRY_DSS_ENABLE: usize = 0x913c;
 pub(crate) const GFX_TLB_INV_CR: usize = 0xced8;
 pub(crate) const VD_TLB_INV_CR: usize = 0xcedc;
 pub(crate) const VE_TLB_INV_CR: usize = 0xcee0;
+pub(crate) const BLT_TLB_INV_CR: usize = 0xcee4;
 
 /// Memory object control table for Gen12 (Tiger Lake / Alder Lake-N), as i915
 /// programs it: `(index, value)`. Unused entries get `MOCS_UNUSED_TGL` (`0x00`,
@@ -136,6 +139,7 @@ pub(crate) const VCS_VECS_INTR_ENABLE: usize = 0x190034;
 pub(crate) const INTR_IDENTITY_REG: usize = 0x190060;
 pub(crate) const IIR_REG_SELECTOR: usize = 0x190070;
 pub(crate) const RCS0_INTR_MASK: usize = 0x190090;
+pub(crate) const BCS0_INTR_MASK: usize = 0x1900a0;
 pub(crate) const VCS0_INTR_MASK: usize = 0x1900a8;
 pub(crate) const VECS0_INTR_MASK: usize = 0x1900d0;
 
