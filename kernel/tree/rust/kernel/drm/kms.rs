@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! Atomic DRM KMS abstraction for a dual-pipe Gen12 display driver:
+//! Atomic DRM KMS abstraction for a multi-pipe Gen12 display driver:
 //! - Pipe 0: `eDP-1` (primary plane, CRTC 0 with hardware vblank, encoder 0, backlight)
 //! - Pipe 1: `HDMI-A-1` (primary plane, CRTC 1 with hardware vblank, encoder 1, hotplug)
+//! - Pipe 2: `DP-1` (USB-C / Type-C DP Alt-Mode, CRTC 2 with hardware vblank, encoder 2, hotplug)
 //! Plus fbdev client setup and driver-managed dumb buffer allocation.
 
 use crate::{
@@ -41,8 +42,9 @@ use core::{
     }, //
 };
 
-/// Number of hardware display pipes exposed (`0` = Pipe A / eDP-1, `1` = Pipe B / HDMI-A-1).
-pub const NUM_PIPES: usize = 2;
+/// Number of hardware display pipes exposed:
+/// `0` = Pipe A (`eDP-1`), `1` = Pipe B (`HDMI-A-1`), `2` = Pipe C (`DP-1` USB-C).
+pub const NUM_PIPES: usize = 3;
 
 /// `DRM_FORMAT_XRGB8888` fourcc.
 pub const FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
@@ -333,6 +335,7 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         let conn_types = [
             bindings::DRM_MODE_CONNECTOR_eDP as c_int,
             bindings::DRM_MODE_CONNECTOR_HDMIA as c_int,
+            bindings::DRM_MODE_CONNECTOR_DisplayPort as c_int,
         ];
 
         for i in 0..NUM_PIPES {
@@ -397,7 +400,7 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
             // SAFETY: `slot.connector` was just initialized; helper vtable is `'static`.
             unsafe {
                 bindings::drm_connector_helper_add(slot.connector.get(), &Self::CONNECTOR_HELPER_FUNCS);
-                if i == 1 {
+                if i >= 1 {
                     (*slot.connector.get()).polled = bindings::DRM_CONNECTOR_POLL_HPD as u8;
                 }
             }

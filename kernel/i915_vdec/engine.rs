@@ -362,6 +362,7 @@ fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; 3], u8, bool)> {
         for (pipe, bit) in [
             (0usize, crate::display::GEN11_DE_PIPE_A_IRQ),
             (1usize, crate::display::GEN11_DE_PIPE_B_IRQ),
+            (2usize, crate::display::GEN11_DE_PIPE_C_IRQ),
         ] {
             if disp_ctl & bit != 0 {
                 let iir_reg = crate::display::GEN8_DE_PIPE_IIR_BASE + pipe * 0x10;
@@ -374,6 +375,17 @@ fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; 3], u8, bool)> {
                 }
             }
         }
+        if disp_ctl & crate::display::GEN11_DE_HPD_IRQ != 0 {
+            let hpd_iir = bar.try_read32(crate::display::GEN11_DE_HPD_IIR)?;
+            if hpd_iir != 0 {
+                bar.try_write32(hpd_iir, crate::display::GEN11_DE_HPD_IIR)?;
+                if hpd_iir & crate::display::GEN11_TC_HPD_MASK != 0 {
+                    let ctl = bar.try_read32(crate::display::TC_HOTPLUG_CTL)?;
+                    bar.try_write32(ctl, crate::display::TC_HOTPLUG_CTL)?;
+                    hotplug = true;
+                }
+            }
+        }
         if disp_ctl & crate::display::GEN11_DE_PCH_IRQ != 0 {
             let sde_iir = bar.try_read32(crate::display::SDEIIR)?;
             if sde_iir != 0 {
@@ -381,6 +393,11 @@ fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; 3], u8, bool)> {
                 if sde_iir & crate::display::SDE_DDI_B_HPD != 0 {
                     let ctl = bar.try_read32(crate::display::SHOTPLUG_CTL_DDI)?;
                     bar.try_write32(ctl, crate::display::SHOTPLUG_CTL_DDI)?;
+                    hotplug = true;
+                }
+                if sde_iir & crate::display::SDE_TC_HPD_MASK != 0 {
+                    let ctl = bar.try_read32(crate::display::SHOTPLUG_CTL_TC)?;
+                    bar.try_write32(ctl, crate::display::SHOTPLUG_CTL_TC)?;
                     hotplug = true;
                 }
             }
