@@ -914,11 +914,16 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                 return None;
             }
             let obj = H::Object::from_raw(raw_obj);
-            let raw_aux = bindings::drm_gem_fb_get_obj(fb, 1);
-            let aux_obj = if raw_aux.is_null() {
-                None
+            let num_planes = if !(*fb).format.is_null() { (*(*fb).format).num_planes } else { 1 };
+            let aux_obj = if num_planes > 1 {
+                let raw_aux = bindings::drm_gem_fb_get_obj(fb, 1);
+                if raw_aux.is_null() {
+                    None
+                } else {
+                    Some(H::Object::from_raw(raw_aux))
+                }
             } else {
-                Some(H::Object::from_raw(raw_aux))
+                None
             };
             let dst_w = ((*new_state).dst.x2 - (*new_state).dst.x1).max(0) as u32;
             let dst_h = ((*new_state).dst.y2 - (*new_state).dst.y1).max(0) as u32;

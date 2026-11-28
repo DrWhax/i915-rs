@@ -959,7 +959,10 @@ impl<'bound> Engine<'bound> {
     /// Registers of a well that sleeps read as zero and ignore writes, so
     /// everything that touches an engine happens between the two.
     fn forcewake(&mut self, only: Option<Which>) -> Result {
-        let engines = LAYOUTS.iter().enumerate().filter(|(i, _)| only.is_none_or(|which| which as usize == *i));
+        let engines = LAYOUTS
+            .iter()
+            .enumerate()
+            .filter(|(i, l)| l.forcewake != FORCEWAKE_GT && only.is_none_or(|which| which as usize == *i));
         let engines = engines.map(|(_, l)| (l.forcewake, l.forcewake_ack));
         let domains = Iterator::chain([(FORCEWAKE_GT, FORCEWAKE_ACK_GT)].into_iter(), engines);
         for (request, ack) in domains {
@@ -982,7 +985,9 @@ impl<'bound> Engine<'bound> {
         let mut busy = false;
         for (layout, lane) in LAYOUTS.iter().zip(&self.lanes) {
             if lane.flying.is_empty() {
-                let _ = self.wr(layout.forcewake, masked_disable(1));
+                if layout.forcewake != FORCEWAKE_GT {
+                    let _ = self.wr(layout.forcewake, masked_disable(1));
+                }
             } else {
                 busy = true;
             }
@@ -2082,11 +2087,15 @@ impl<'bound> Engine<'bound> {
             let invalidate = 1 << 29 | tlb | 1 << 11 | 1 << 10 | 1 << 4 | 1 << 3 | 1 << 2;
             emit(&[PIPE_CONTROL, invalidate | CS_STALL | STORE_DATA_INDEX | QW_WRITE, 0x34 * 4, 0, 0, 0, 0, 0]);
         } else if tlb_dirty {
-            // The media engines' flush: forget cached translations (the
+            // The media/copy engines' flush: forget cached translations (the
             // client may have placed buffers since the job before), noting
             // completion in the same scratch slot.
-            let video = if which == Which::Video { 1 << 7 } else { 0 };
-            emit(&[0x26 << 23 | 1 << 21 | TLB_INVALIDATE | 1 << 14 | video | 2, 0x34 * 4, 0, 0]);
+            let extra = match which {
+                Which::Video => 1 << 7, // MI_INVALIDATE_BSD
+                Which::Copy => 1 << 16, // MI_FLUSH_DW_CCS (required before BCS0 AUX_INV)
+                _ => 0,
+            };
+            emit(&[0x26 << 23 | 1 << 21 | TLB_INVALIDATE | 1 << 14 | extra | 2, 0x34 * 4, 0, 0]);
         }
         // Have the engine drop what it cached of the tables that locate
         // compression data, and wait until it has.
