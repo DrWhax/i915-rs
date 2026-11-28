@@ -44,20 +44,16 @@ use kernel::{
 
 use crate::{
     driver::{
+        RegData,
         I915RsDevice,
-        I915RsDrmDriver,
-        RegData, //
+        I915RsDrmDriver, //
     },
     engine::{
         ContextImage,
         Job,
-        Which,
-        NUM_ENGINES, //
+        Which, //
     },
-    gem::{
-        self,
-        Bo, //
-    },
+    gem::Bo,
     vm::{
         wedged,
         Vm,
@@ -88,7 +84,7 @@ const PARAM_C6_RESIDENCY: i32 = 0x7664_0003;
 struct Context {
     /// Engine classes by index, if the client set a map.
     engines: Option<KVec<Which>>,
-    images: [Option<Arc<Mutex<ContextImage>>>; NUM_ENGINES],
+    images: [Option<Arc<Mutex<ContextImage>>>; 3],
     /// Jobs of a context with a higher priority go ahead of others' that
     /// are waiting for an engine (-1023 to 1023; 0 unless set).
     priority: i32,
@@ -96,7 +92,7 @@ struct Context {
 
 impl Context {
     fn new() -> Self {
-        Self { engines: None, images: [None, None, None, None], priority: 0 }
+        Self { engines: None, images: [None, None, None], priority: 0 }
     }
 }
 
@@ -176,7 +172,6 @@ fn user(address: u64, length: usize) -> UserSlice {
 fn class(number: u16) -> Result<Which> {
     match number as i32 {
         uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_RENDER => Ok(Which::Render),
-        uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_COPY => Ok(Which::Copy),
         uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_VIDEO => Ok(Which::Video),
         uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_VIDEO_ENHANCE => Ok(Which::Enhance),
         _ => Err(EINVAL),
@@ -201,11 +196,8 @@ impl File {
             uapi::I915_PARAM_CHIPSET_ID => reg.pdev.device_id().into(),
             uapi::I915_PARAM_REVISION => reg.pdev.revision_id().into(),
             uapi::I915_PARAM_HAS_EXECBUF2
-            | uapi::I915_PARAM_HAS_BLT
             | uapi::I915_PARAM_HAS_BSD
             | uapi::I915_PARAM_HAS_VEBOX
-            | uapi::I915_PARAM_HAS_PAGEFLIPPING
-            | uapi::I915_PARAM_HAS_OVERLAY
             | uapi::I915_PARAM_HAS_RELAXED_FENCING
             | uapi::I915_PARAM_HAS_LLC
             | uapi::I915_PARAM_HAS_WAIT_TIMEOUT
@@ -237,7 +229,8 @@ impl File {
             // Ticks per second of the engines' timestamp counters.
             uapi::I915_PARAM_CS_TIMESTAMP_FREQUENCY => 19_200_000,
             uapi::I915_PARAM_HUC_STATUS => reg.engine.lock().huc_status(),
-            uapi::I915_PARAM_HAS_BSD2
+            uapi::I915_PARAM_HAS_BLT
+            | uapi::I915_PARAM_HAS_BSD2
             | uapi::I915_PARAM_HAS_SECURE_BATCHES
             | uapi::I915_PARAM_HAS_PINNED_BATCHES
             | uapi::I915_PARAM_HAS_RESOURCE_STREAMER
@@ -246,6 +239,8 @@ impl File {
             | uapi::I915_PARAM_HAS_EXEC_SUBMIT_FENCE
             | uapi::I915_PARAM_HAS_USERPTR_PROBE
             | uapi::I915_PARAM_NUM_FENCES_AVAIL
+            | uapi::I915_PARAM_HAS_OVERLAY
+            | uapi::I915_PARAM_HAS_PAGEFLIPPING
             | uapi::I915_PARAM_HAS_WT => 0,
             _ if req.param == PARAM_SELF_CHECK => {
                 reg.engine.lock().self_check()?;
@@ -625,7 +620,6 @@ impl File {
                 Some(engines) => *engines.get(selector).ok_or(EINVAL)?,
                 None => match selector as u32 {
                     uapi::I915_EXEC_DEFAULT | uapi::I915_EXEC_RENDER => Which::Render,
-                    uapi::I915_EXEC_BLT => Which::Copy,
                     uapi::I915_EXEC_BSD => Which::Video,
                     uapi::I915_EXEC_VEBOX => Which::Enhance,
                     _ => return Err(EINVAL),
@@ -654,7 +648,7 @@ impl File {
         // that is a job of this device, the new job is made to follow it
         // (on its own engine, by not being put ahead of it); a job of
         // another device is waited for here.
-        let mut after = [0u64; NUM_ENGINES];
+        let mut after = [0u64; 3];
         for &(handle, what, point) in fences.iter() {
             if what & uapi::I915_EXEC_FENCE_WAIT == 0 {
                 continue;
@@ -857,15 +851,8 @@ impl File {
         req: &mut uapi::drm_i915_gem_madvise,
         file: &DrmFile,
     ) -> Result<u32> {
-        let bo = Bo::lookup_handle(file, req.handle)?;
-        match req.madv {
-            uapi::I915_MADV_WILLNEED => bo.set_madv(gem::MADV_WILLNEED),
-            uapi::I915_MADV_DONTNEED => bo.set_madv(gem::MADV_DONTNEED),
-            _ => return Err(EINVAL),
-        }
-        // `drm_gem_shmem_object` backing pages stay pinned until object drop,
-        // so the backing store is always retained (never falsely drops HELD accounting
-        // or purges shared dma-buf / active scanout BOs).
+        // Buffers are never purged, whatever the client says it needs.
+        Bo::lookup_handle(file, req.handle)?;
         req.retained = 1;
         Ok(0)
     }
@@ -917,15 +904,12 @@ impl File {
         req: &mut uapi::drm_i915_reg_read,
         _file: &DrmFile,
     ) -> Result<u32> {
-        // Timestamps user space may read: RCS0 (`0x2358`) and BCS0 (`0x22358`).
+        // The one register user space may read: the render engine's timestamp.
         const RENDER_TIMESTAMP: u64 = 0x2358;
-        const COPY_TIMESTAMP: u64 = 0x22358;
-        let which = match req.offset & !3 {
-            RENDER_TIMESTAMP => Which::Render,
-            COPY_TIMESTAMP => Which::Copy,
-            _ => return Err(EINVAL),
-        };
-        req.val = reg.engine.lock().timestamp(which)?;
+        if req.offset & !3 != RENDER_TIMESTAMP {
+            return Err(EINVAL);
+        }
+        req.val = reg.engine.lock().timestamp(Which::Render)?;
         Ok(0)
     }
 
@@ -986,7 +970,6 @@ impl File {
                 // A 16-byte header, then 56 bytes per engine.
                 let engines = [
                     uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_RENDER,
-                    uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_COPY,
                     uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_VIDEO,
                     uapi::drm_i915_gem_engine_class_I915_ENGINE_CLASS_VIDEO_ENHANCE,
                 ];
@@ -1009,30 +992,6 @@ impl File {
                     writer.write(&[0u64; 4])?; // logical instance, reserved
                 }
                 Ok(size as i32)
-            }
-            uapi::DRM_I915_QUERY_MEMORY_REGIONS => {
-                // 16-byte header + 1 system memory region (`drm_i915_memory_region_info`, 88 bytes).
-                const REGION_SIZE: usize = 88;
-                const SIZE: usize = 16 + REGION_SIZE;
-                if length == 0 {
-                    return Ok(SIZE as i32);
-                }
-                if (length as usize) < SIZE {
-                    return Err(EINVAL);
-                }
-                let total = kernel::meminfo::total_ram();
-                let used = (gem::held_pages() as u64).saturating_mul(page::PAGE_SIZE as u64);
-                let avail = total.saturating_sub(used);
-                let mut writer = user(data, SIZE).writer();
-                writer.write(&1u32)?; // num_regions
-                writer.write(&[0u32; 3])?; // rsvd
-                writer.write(&(uapi::drm_i915_gem_memory_class_I915_MEMORY_CLASS_SYSTEM as u16))?;
-                writer.write(&0u16)?; // memory_instance
-                writer.write(&0u32)?; // rsvd0
-                writer.write(&total)?; // probed_size
-                writer.write(&avail)?; // unallocated_size
-                writer.write(&[total, avail, 0, 0, 0, 0, 0, 0])?; // cpu_visible + rsvd1
-                Ok(SIZE as i32)
             }
             uapi::DRM_I915_QUERY_TOPOLOGY_INFO => {
                 // Eight 16-bit fields, then bit masks: slices, subslices of
@@ -1060,7 +1019,8 @@ impl File {
             // What memory there is (system memory only) and the blob of
             // hardware facts newer GPUs have: clients do without.
             // Nor are performance counters or firmware-based scheduling here.
-            uapi::DRM_I915_QUERY_HWCONFIG_BLOB
+            uapi::DRM_I915_QUERY_MEMORY_REGIONS
+            | uapi::DRM_I915_QUERY_HWCONFIG_BLOB
             | uapi::DRM_I915_QUERY_PERF_CONFIG
             | uapi::DRM_I915_QUERY_GUC_SUBMISSION_VERSION => Err(ENODEV),
             _ => Err(unknown(reg, "query", id)),

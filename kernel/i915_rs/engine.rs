@@ -62,16 +62,12 @@ const CONTEXT_REGS: usize = PAGE / 4;
 /// How long a short hardware handshake may take.
 const HANDSHAKE: Delta = Delta::from_millis(50);
 
-/// Number of hardware GPU engines driven (`VCS0`, `VECS0`, `RCS0`, `BCS0`).
-pub(crate) const NUM_ENGINES: usize = 4;
-
 /// Which engine a batch is for; the values are the user-space interface's.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Which {
     Video = 0,
     Enhance = 1,
     Render = 2,
-    Copy = 3,
 }
 
 
@@ -95,9 +91,9 @@ struct Layout {
 }
 
 /// The engines in the order of [`LAYOUTS`] (and of the lanes).
-const LAYOUTS_WHICH: [Which; NUM_ENGINES] = [Which::Video, Which::Enhance, Which::Render, Which::Copy];
+const LAYOUTS_WHICH: [Which; 3] = [Which::Video, Which::Enhance, Which::Render];
 
-const LAYOUTS: [Layout; NUM_ENGINES] = [
+const LAYOUTS: [Layout; 3] = [
     Layout {
         name: "video",
         base: VCS0,
@@ -133,18 +129,6 @@ const LAYOUTS: [Layout; NUM_ENGINES] = [
         reset_domain: GRDOM_RENDER,
         context_pages: RENDER_CONTEXT_PAGES,
         class: 0,
-    },
-    Layout {
-        name: "copy",
-        base: BCS0,
-        forcewake: FORCEWAKE_GT,
-        forcewake_ack: FORCEWAKE_ACK_GT,
-        tlb_invalidate: BLT_TLB_INV_CR,
-        aux_invalidate: 0x4248,
-        tlb_masked: false,
-        reset_domain: GRDOM_BLT,
-        context_pages: CONTEXT_PAGES,
-        class: 3,
     },
 ];
 
@@ -279,7 +263,7 @@ pub(crate) struct Job {
     /// before this one starts: jobs that wrote what this one reads, or
     /// that use what this one writes. (On its own engine this only decides
     /// which waiting jobs it may be put ahead of: see `Engine::submit`.)
-    pub(crate) after: [u64; NUM_ENGINES],
+    pub(crate) after: [u64; 3],
     /// The priority of the job's context: higher goes first.
     pub(crate) priority: i32,
     /// Process (TGID) that submitted this job, for per-client fairness across FDs.
@@ -352,10 +336,10 @@ struct Lane {
 
 /// State shared with the hard-IRQ handler under a `SpinLockIrq`.
 struct SignalState {
-    waiting: [[Option<(u32, Fence)>; MAX_FLYING]; NUM_ENGINES],
+    waiting: [[Option<(u32, Fence)>; MAX_FLYING]; 3],
     /// Non-completion events (`WATCHDOG | COMMAND_ERROR`) raised in hard-IRQ,
     /// drained by the threaded handler.
-    raised: [u32; NUM_ENGINES],
+    raised: [u32; 3],
     /// True while any lane has queued jobs, untold ring updates, or pending VM reaps.
     needs_pump: bool,
     /// True while GPU interrupts are armed (cleared before suspend/shutdown).
@@ -371,8 +355,8 @@ struct SignalState {
 /// Clears what the GPU has raised so that it can interrupt again, and
 /// returns `(raised_engines, vblank_pipe_mask, hotplug_fired, underrun_mask, tc_hpd_ctl)`.
 /// Safe in hard-IRQ.
-fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; NUM_ENGINES], u8, bool, u8, u32)> {
-    let mut raised = [0; NUM_ENGINES];
+fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; 3], u8, bool, u8, u32)> {
+    let mut raised = [0; 3];
     let mut vblank_mask = 0u8;
     let mut hotplug = false;
     let mut underrun_mask = 0u8;
@@ -475,20 +459,20 @@ fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; NUM_ENGINES], u8, bool, u8, u32)> {
 #[pin_data]
 pub(crate) struct Signals<'bound> {
     bar: Arc<Bar0<'bound>>,
-    pages: [Arc<Coherent<[u32]>>; NUM_ENGINES],
+    pages: [Arc<Coherent<[u32]>>; 3],
     #[pin]
     state: SpinLockIrq<SignalState>,
 }
 
 impl<'bound> Signals<'bound> {
-    fn new(bar: Arc<Bar0<'bound>>, pages: [Arc<Coherent<[u32]>>; NUM_ENGINES]) -> Result<Arc<Self>> {
+    fn new(bar: Arc<Bar0<'bound>>, pages: [Arc<Coherent<[u32]>>; 3]) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
                 bar,
                 pages,
                 state <- new_spinlock_irq!(SignalState {
                     waiting: core::array::from_fn(|_| core::array::from_fn(|_| None)),
-                    raised: [0; NUM_ENGINES],
+                    raised: [0; 3],
                     needs_pump: false,
                     irq_enabled: false,
                     hotplug_pending: false,
@@ -536,7 +520,7 @@ impl<'bound> Signals<'bound> {
     fn arm(&self) -> Result {
         let mut st = self.state.lock();
         st.irq_enabled = true;
-        st.raised = [0; NUM_ENGINES];
+        st.raised = [0; 3];
         ack_irq(&self.bar).map(|_| ())
     }
 
@@ -549,11 +533,11 @@ impl<'bound> Signals<'bound> {
 
     /// Consumes raised error/watchdog events; if `poll_hw` is true (fallback
     /// from `wait_idle` / `suspend`), also acknowledges hardware interrupts.
-    fn take_raised(&self, poll_hw: bool) -> [u32; NUM_ENGINES] {
+    fn take_raised(&self, poll_hw: bool) -> [u32; 3] {
         let mut st = self.state.lock();
         if poll_hw && st.irq_enabled {
             if let Ok((hw, _, hp, underrun, tc_hpd)) = ack_irq(&self.bar) {
-                for lane in 0..NUM_ENGINES {
+                for lane in 0..3 {
                     st.raised[lane] |= hw[lane];
                 }
                 if hp {
@@ -564,7 +548,7 @@ impl<'bound> Signals<'bound> {
             }
         }
         let raised = st.raised;
-        st.raised = [0; NUM_ENGINES];
+        st.raised = [0; 3];
         raised
     }
 
@@ -587,7 +571,7 @@ impl<'bound> Signals<'bound> {
             return (false, 0);
         }
         let (raised, vblank_mask, hotplug, underrun, tc_hpd) =
-            ack_irq(&self.bar).unwrap_or(([0; NUM_ENGINES], 0, false, 0, 0));
+            ack_irq(&self.bar).unwrap_or(([0; 3], 0, false, 0, 0));
         let mut wake = st.needs_pump;
         if hotplug {
             st.hotplug_pending = true;
@@ -790,7 +774,7 @@ impl Rps {
 pub(crate) struct Engine<'bound> {
     pdev: &'bound pci::Device<Bound>,
     bar: Arc<Bar0<'bound>>,
-    rings: [Ring; NUM_ENGINES],
+    rings: [Ring; 3],
     /// What every global GTT entry other than ours points at.
     ggtt_scratch: Coherent<[u32]>,
     /// Batches that did not finish, for rationing the log.
@@ -798,7 +782,7 @@ pub(crate) struct Engine<'bound> {
     /// Set when the GPU could not be brought back after a hang, or the
     /// driver is being unbound. Nothing runs after that.
     dead: bool,
-    lanes: [Lane; NUM_ENGINES],
+    lanes: [Lane; 3],
     /// Address spaces with enough given-up buffers that the engines are
     /// brought to a halt to release them (see `Engine::reap`).
     reap: KVec<Arc<Mutex<Vm>>>,
@@ -812,7 +796,7 @@ pub(crate) struct Engine<'bound> {
     /// Set while the system sleeps: nothing is given to the GPU.
     asleep: bool,
     /// The state new contexts start from, per engine.
-    defaults: [Option<ContextImage>; NUM_ENGINES],
+    defaults: [Option<ContextImage>; 3],
     /// Which subslices the GPU has, and which execution units in each.
     subslices: u8,
     units: u16,
@@ -872,16 +856,8 @@ impl<'bound> Engine<'bound> {
             })
         };
         let bar = Arc::new(bar, GFP_KERNEL)?;
-        let rings = [ring(0)?, ring(1)?, ring(2)?, ring(3)?];
-        let signals = Signals::new(
-            bar.clone(),
-            [
-                rings[0].hwsp.clone(),
-                rings[1].hwsp.clone(),
-                rings[2].hwsp.clone(),
-                rings[3].hwsp.clone(),
-            ],
-        )?;
+        let rings = [ring(0)?, ring(1)?, ring(2)?];
+        let signals = Signals::new(bar.clone(), [rings[0].hwsp.clone(), rings[1].hwsp.clone(), rings[2].hwsp.clone()])?;
         let uc = match Uc::new(pdev) {
             Ok(uc) => uc,
             Err(e) => {
@@ -897,8 +873,8 @@ impl<'bound> Engine<'bound> {
             ggtt_scratch: words(1)?,
             hangs: 0,
             dead: false,
-            defaults: [None, None, None, None],
-            lanes: [lane()?, lane()?, lane()?, lane()?],
+            defaults: [None, None, None],
+            lanes: [lane()?, lane()?, lane()?],
             reap: KVec::with_capacity(PREALLOC_JOBS, GFP_KERNEL)?,
             retired_jobs: KVec::with_capacity(PREALLOC_JOBS, GFP_KERNEL)?,
             interrupts: false,
@@ -959,10 +935,7 @@ impl<'bound> Engine<'bound> {
     /// Registers of a well that sleeps read as zero and ignore writes, so
     /// everything that touches an engine happens between the two.
     fn forcewake(&mut self, only: Option<Which>) -> Result {
-        let engines = LAYOUTS
-            .iter()
-            .enumerate()
-            .filter(|(i, l)| l.forcewake != FORCEWAKE_GT && only.is_none_or(|which| which as usize == *i));
+        let engines = LAYOUTS.iter().enumerate().filter(|(i, _)| only.is_none_or(|which| which as usize == *i));
         let engines = engines.map(|(_, l)| (l.forcewake, l.forcewake_ack));
         let domains = Iterator::chain([(FORCEWAKE_GT, FORCEWAKE_ACK_GT)].into_iter(), engines);
         for (request, ack) in domains {
@@ -985,9 +958,7 @@ impl<'bound> Engine<'bound> {
         let mut busy = false;
         for (layout, lane) in LAYOUTS.iter().zip(&self.lanes) {
             if lane.flying.is_empty() {
-                if layout.forcewake != FORCEWAKE_GT {
-                    let _ = self.wr(layout.forcewake, masked_disable(1));
-                }
+                let _ = self.wr(layout.forcewake, masked_disable(1));
             } else {
                 busy = true;
             }
@@ -1133,10 +1104,10 @@ impl<'bound> Engine<'bound> {
                 dev_warn!(self.pdev, "GuC/HuC load failed ({:?}); continuing without HuC\n", e);
             }
         }
-        for which in LAYOUTS_WHICH {
-            self.start_engine(which)?;
-        }
-        for which in LAYOUTS_WHICH {
+        self.start_engine(Which::Video)?;
+        self.start_engine(Which::Enhance)?;
+        self.start_engine(Which::Render)?;
+        for which in [Which::Video, Which::Enhance, Which::Render] {
             self.record_default_state(which)?;
         }
         if self.interrupts {
@@ -1949,9 +1920,9 @@ impl<'bound> Engine<'bound> {
         }
         // One enable and one mask register per pair of engine classes; the
         // first engine of each pair has the upper half.
-        self.wr(RENDER_COPY_INTR_ENABLE, EVENTS << 16 | EVENTS)?;
+        self.wr(RENDER_COPY_INTR_ENABLE, EVENTS << 16)?;
         self.wr(VCS_VECS_INTR_ENABLE, EVENTS << 16 | EVENTS)?;
-        for mask in [RCS0_INTR_MASK, BCS0_INTR_MASK, VCS0_INTR_MASK, VECS0_INTR_MASK] {
+        for mask in [RCS0_INTR_MASK, VCS0_INTR_MASK, VECS0_INTR_MASK] {
             self.wr(mask, !(EVENTS << 16))?;
         }
         // Whatever was raised before now (by a driver bound before this
@@ -2087,15 +2058,11 @@ impl<'bound> Engine<'bound> {
             let invalidate = 1 << 29 | tlb | 1 << 11 | 1 << 10 | 1 << 4 | 1 << 3 | 1 << 2;
             emit(&[PIPE_CONTROL, invalidate | CS_STALL | STORE_DATA_INDEX | QW_WRITE, 0x34 * 4, 0, 0, 0, 0, 0]);
         } else if tlb_dirty {
-            // The media/copy engines' flush: forget cached translations (the
+            // The media engines' flush: forget cached translations (the
             // client may have placed buffers since the job before), noting
             // completion in the same scratch slot.
-            let extra = match which {
-                Which::Video => 1 << 7, // MI_INVALIDATE_BSD
-                Which::Copy => 1 << 16, // MI_FLUSH_DW_CCS (required before BCS0 AUX_INV)
-                _ => 0,
-            };
-            emit(&[0x26 << 23 | 1 << 21 | TLB_INVALIDATE | 1 << 14 | extra | 2, 0x34 * 4, 0, 0]);
+            let video = if which == Which::Video { 1 << 7 } else { 0 };
+            emit(&[0x26 << 23 | 1 << 21 | TLB_INVALIDATE | 1 << 14 | video | 2, 0x34 * 4, 0, 0]);
         }
         // Have the engine drop what it cached of the tables that locate
         // compression data, and wait until it has.
@@ -2106,19 +2073,22 @@ impl<'bound> Engine<'bound> {
             emit(&[READ_AHEAD_ON, 0]);
         }
         if let Some(batch) = batch {
-            // The engine's watchdog runs while the batch does, and
-            // interrupts if the batch is still at it after the time allowed
+            // The engine's watchdog runs while the batch and its post-batch
+            // flush drain, and interrupts if either stalls past the limit
             // (see `Engine::interrupt`). Batches cannot reach its registers.
             let base = layout.base as u32;
             let ticks = (BATCH_TIMEOUT.as_millis() as u32) * (WATCHDOG_HZ / 1000);
             emit(&[0x22 << 23 | 3, base + RING_WATCHDOG_THRESHOLD as u32, ticks, base + RING_WATCHDOG_CONTROL as u32, 0, 0]);
             emit(&[0x31 << 23 | 1 << 8 | 1, batch as u32, (batch >> 32) as u32, 0]);
-            emit(&[0x22 << 23 | 1, base + RING_WATCHDOG_CONTROL as u32, 1, 0]);
         }
         if which == Which::Render {
             // Flush the tile, L3, render target, depth and data caches with post-sync write.
             let flush = 1 << 28 | 1 << 27 | 1 << 13 | 1 << 12 | 1 << 7 | 1 << 5 | 1 << 0;
             emit(&[PIPE_CONTROL | 1 << 9, flush | CS_STALL | STORE_DATA_INDEX | QW_WRITE, 0x34 * 4, 0, 0, 0]);
+        }
+        if batch.is_some() {
+            let base = layout.base as u32;
+            emit(&[0x22 << 23 | 1, base + RING_WATCHDOG_CONTROL as u32, 1, 0]);
         }
         // The job's marker in the status page. A media engine writes it as
         // part of a flush, so that it stands there only once everything
