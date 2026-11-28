@@ -57,6 +57,12 @@ pub const FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 pub const FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
 /// `DRM_FORMAT_XRGB2101010` fourcc (10-bit per channel scanout).
 pub const FORMAT_XRGB2101010: u32 = u32::from_le_bytes(*b"XR30");
+/// `DRM_FORMAT_NV12` fourcc (8-bit 4:2:0 semi-planar YUV).
+pub const FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+/// `DRM_FORMAT_P010` fourcc (10-bit 4:2:0 semi-planar YUV).
+pub const FORMAT_P010: u32 = u32::from_le_bytes(*b"P010");
+/// `DRM_FORMAT_YUYV` fourcc (8-bit 4:2:2 packed YUV).
+pub const FORMAT_YUYV: u32 = u32::from_le_bytes(*b"YUYV");
 
 /// `DRM_FORMAT_MOD_LINEAR`.
 pub const MOD_LINEAR: u64 = 0;
@@ -64,6 +70,8 @@ pub const MOD_LINEAR: u64 = 0;
 pub const MOD_INTEL_X_TILED: u64 = 0x0100_0000_0000_0001;
 /// `I915_FORMAT_MOD_Y_TILED`.
 pub const MOD_INTEL_Y_TILED: u64 = 0x0100_0000_0000_0002;
+/// `I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS`.
+pub const MOD_INTEL_Y_TILED_GEN12_RC_CCS: u64 = 0x0100_0000_0000_0006;
 const MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 /// `DRM_MODE_FLAG_PHSYNC` (positive horizontal sync polarity).
@@ -100,28 +108,51 @@ pub struct ModeTiming {
     pub flags: u32,
 }
 
-/// Active primary-plane scanout state passed to [`DisplayCallbacks::update_plane`].
+/// Active primary or overlay scanout state passed to [`DisplayCallbacks::update_plane`]
+/// and [`DisplayCallbacks::update_overlay`].
 pub struct ScanoutPlane<'a, O: IntoGEMObject> {
-    /// Backing GEM object of the framebuffer.
+    /// Backing GEM object of plane 0 (RGB or Y plane).
     pub obj: &'a O,
+    /// Optional backing GEM object of plane 1 (UV plane for NV12/P010 or AUX CCS plane).
+    pub aux_obj: Option<&'a O>,
+    /// Byte offset of plane 0 within `obj`.
+    pub offset: u32,
+    /// Byte offset of plane 1 (UV or CCS AUX) within `aux_obj` (or `obj`).
+    pub aux_offset: u32,
+    /// Stride in bytes of plane 1 (UV or CCS AUX).
+    pub aux_pitch: u32,
     /// Framebuffer width in pixels.
     pub width: u32,
     /// Framebuffer height in pixels.
     pub height: u32,
-    /// Framebuffer stride in bytes.
+    /// Framebuffer stride in bytes (plane 0).
     pub pitch: u32,
     /// Fourcc pixel format.
     pub format: u32,
-    /// Format modifier (linear / X-tiled / Y-tiled).
+    /// Format modifier (linear / X-tiled / Y-tiled / Gen12 RC_CCS).
     pub modifier: u64,
     /// Source X crop offset in pixels.
     pub src_x: u32,
     /// Source Y crop offset in pixels.
     pub src_y: u32,
+    /// Source crop width in pixels.
+    pub src_w: u32,
+    /// Source crop height in pixels.
+    pub src_h: u32,
+    /// Destination X offset on the CRTC.
+    pub dst_x: i32,
+    /// Destination Y offset on the CRTC.
+    pub dst_y: i32,
     /// Visible destination width on the CRTC.
     pub dst_w: u32,
     /// Visible destination height on the CRTC.
     pub dst_h: u32,
+    /// DRM color encoding (`0`=BT.601, `1`=BT.709, `2`=BT.2020).
+    pub color_encoding: u32,
+    /// DRM color range (`0`=limited, `1`=full).
+    pub color_range: u32,
+    /// DRM pixel blend mode (`0`=premultiplied, `1`=coverage, `2`=none).
+    pub blend_mode: u16,
 }
 
 /// Active hardware cursor plane state passed to [`DisplayCallbacks::update_cursor`].
@@ -161,12 +192,33 @@ pub trait DisplayCallbacks: Send + Sync + 'static {
     /// Programs the primary scanout plane for `pipe`, or disables it when `None`.
     fn update_plane(&self, pipe: usize, plane: Option<ScanoutPlane<'_, Self::Object>>);
 
+    /// Programs the hardware overlay/sprite plane for `pipe`, or disables it when `None`.
+    fn update_overlay(&self, _pipe: usize, _plane: Option<ScanoutPlane<'_, Self::Object>>) {}
+
     /// Programs the hardware cursor plane for `pipe`, or hides it when `None`.
     fn update_cursor(&self, pipe: usize, cursor: Option<CursorPlane<'_, Self::Object>>);
+
+    /// Programs the 33-entry 16-bit pre-CSC degamma LUT for `pipe`, or disables it when `None`.
+    fn set_degamma_lut(&self, _pipe: usize, _lut: Option<&[u16; 33]>) {}
+
+    /// Programs the 3x3 S31.32 Color Transformation Matrix (CTM) for `pipe`, or bypasses it when `None`.
+    fn set_ctm(&self, _pipe: usize, _ctm: Option<&[u64; 9]>) {}
 
     /// Programs the 256-entry 8-bit RGB hardware gamma LUT (`0x00RRGGBB`) for `pipe`,
     /// or disables gamma LUT bypass when `None`.
     fn set_gamma_lut(&self, pipe: usize, lut: Option<&[u32; 256]>);
+
+    /// Programs CTA-861.3 HDR static metadata InfoFrame payload (`26` bytes) for `pipe`,
+    /// or disables HDR InfoFrame emission when `None`.
+    fn set_hdr_metadata(&self, _pipe: usize, _payload: Option<&[u8; 26]>) {}
+
+    /// Enables or disables Variable Refresh Rate (VRR / Adaptive Sync) on `pipe`.
+    fn set_vrr(&self, _pipe: usize, _enabled: bool) {}
+
+    /// Returns `(min_hz, max_hz)` if the sink connected to `pipe` advertises a VRR range.
+    fn vrr_range(&self, _pipe: usize) -> Option<(u16, u16)> {
+        None
+    }
 
     /// Arms hardware vblank interrupts on `pipe`.
     fn enable_vblank(&self, pipe: usize) -> Result;
@@ -215,6 +267,8 @@ struct PipeSlot {
     #[pin]
     plane: Opaque<bindings::drm_plane>,
     #[pin]
+    overlay: Opaque<bindings::drm_plane>,
+    #[pin]
     cursor: Opaque<bindings::drm_plane>,
     #[pin]
     crtc: Opaque<bindings::drm_crtc>,
@@ -250,7 +304,21 @@ unsafe impl<H: DisplayCallbacks> Sync for DualPipeKms<H> {}
 
 impl<H: DisplayCallbacks> DualPipeKms<H> {
     const FORMATS: [u32; 3] = [FORMAT_XRGB8888, FORMAT_ARGB8888, FORMAT_XRGB2101010];
-    const MODIFIERS: [u64; 4] = [MOD_LINEAR, MOD_INTEL_X_TILED, MOD_INTEL_Y_TILED, MOD_INVALID];
+    const OVERLAY_FORMATS: [u32; 6] = [
+        FORMAT_XRGB8888,
+        FORMAT_ARGB8888,
+        FORMAT_XRGB2101010,
+        FORMAT_NV12,
+        FORMAT_P010,
+        FORMAT_YUYV,
+    ];
+    const MODIFIERS: [u64; 5] = [
+        MOD_LINEAR,
+        MOD_INTEL_X_TILED,
+        MOD_INTEL_Y_TILED,
+        MOD_INTEL_Y_TILED_GEN12_RC_CCS,
+        MOD_INVALID,
+    ];
     const CURSOR_FORMATS: [u32; 1] = [FORMAT_ARGB8888];
     const CURSOR_MODIFIERS: [u64; 2] = [MOD_LINEAR, MOD_INVALID];
 
@@ -281,6 +349,15 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         f.atomic_check = Some(Self::plane_atomic_check);
         f.atomic_update = Some(Self::plane_atomic_update);
         f.atomic_disable = Some(Self::plane_atomic_disable);
+        f
+    };
+
+    const OVERLAY_HELPER_FUNCS: bindings::drm_plane_helper_funcs = {
+        // SAFETY: zero-initialized vtable with explicit callbacks below.
+        let mut f: bindings::drm_plane_helper_funcs = unsafe { core::mem::zeroed() };
+        f.atomic_check = Some(Self::overlay_atomic_check);
+        f.atomic_update = Some(Self::overlay_atomic_update);
+        f.atomic_disable = Some(Self::overlay_atomic_disable);
         f
     };
 
@@ -380,6 +457,7 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
             pin_init!(Self {
                 pipes <- pin_init::pin_init_array_from_fn(|i| pin_init!(PipeSlot {
                     plane <- Opaque::init_zeroed(),
+                    overlay <- Opaque::init_zeroed(),
                     cursor <- Opaque::init_zeroed(),
                     crtc <- Opaque::init_zeroed(),
                     encoder <- Opaque::init_zeroed(),
@@ -458,6 +536,39 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                 let _ = bindings::drm_plane_create_blend_mode_property(slot.plane.get(), blend_modes);
             }
 
+            // Hardware overlay/sprite plane for pipe `i` (RGB + NV12/P010/YUYV + HW scaling).
+            // SAFETY: `slot.overlay` lives inside `Arc<Self>` kept alive past `drm_mode_config_cleanup`.
+            to_result(unsafe {
+                bindings::drm_universal_plane_init(
+                    raw_dev,
+                    slot.overlay.get(),
+                    1u32 << i,
+                    &Self::PLANE_FUNCS,
+                    Self::OVERLAY_FORMATS.as_ptr(),
+                    Self::OVERLAY_FORMATS.len() as u32,
+                    Self::MODIFIERS.as_ptr(),
+                    bindings::drm_plane_type_DRM_PLANE_TYPE_OVERLAY,
+                    ptr::null(),
+                )
+            })?;
+            // SAFETY: `slot.overlay` was just initialized; helper vtable is `'static`.
+            unsafe {
+                bindings::drm_plane_helper_add(slot.overlay.get(), &Self::OVERLAY_HELPER_FUNCS);
+                let _ = bindings::drm_plane_create_blend_mode_property(slot.overlay.get(), blend_modes);
+                let enc_mask = (1u32 << bindings::drm_color_encoding_DRM_COLOR_YCBCR_BT601)
+                    | (1u32 << bindings::drm_color_encoding_DRM_COLOR_YCBCR_BT709)
+                    | (1u32 << bindings::drm_color_encoding_DRM_COLOR_YCBCR_BT2020);
+                let range_mask = (1u32 << bindings::drm_color_range_DRM_COLOR_YCBCR_LIMITED_RANGE)
+                    | (1u32 << bindings::drm_color_range_DRM_COLOR_YCBCR_FULL_RANGE);
+                let _ = bindings::drm_plane_create_color_properties(
+                    slot.overlay.get(),
+                    enc_mask,
+                    range_mask,
+                    bindings::drm_color_encoding_DRM_COLOR_YCBCR_BT709,
+                    bindings::drm_color_range_DRM_COLOR_YCBCR_LIMITED_RANGE,
+                );
+            }
+
             // Hardware cursor plane for pipe `i` (64x64 / 128x128 / 256x256 linear ARGB8888).
             // SAFETY: `slot.cursor` lives inside `Arc<Self>` kept alive past `drm_mode_config_cleanup`.
             to_result(unsafe {
@@ -495,7 +606,8 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
             unsafe {
                 bindings::drm_crtc_helper_add(slot.crtc.get(), &Self::CRTC_HELPER_FUNCS);
                 let _ = bindings::drm_mode_crtc_set_gamma_size(slot.crtc.get(), 256);
-                bindings::drm_crtc_enable_color_mgmt(slot.crtc.get(), 0, false, 256);
+                // 33-entry pre-CSC degamma LUT + 3x3 CTM + 256-entry post-CSC gamma LUT.
+                bindings::drm_crtc_enable_color_mgmt(slot.crtc.get(), 33, true, 256);
             }
 
             // Encoder for pipe `i` (bound exclusively to CRTC `i`).
@@ -527,6 +639,10 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                 bindings::drm_connector_helper_add(slot.connector.get(), &Self::CONNECTOR_HELPER_FUNCS);
                 if i >= 1 {
                     (*slot.connector.get()).polled = bindings::DRM_CONNECTOR_POLL_HPD as u8;
+                    bindings::drm_connector_attach_hdr_output_metadata_property(slot.connector.get());
+                }
+                if i == 0 || i >= 2 {
+                    let _ = bindings::drm_connector_attach_vrr_capable_property(slot.connector.get());
                 }
             }
             // SAFETY: `slot.connector` and `slot.encoder` are initialized.
@@ -701,6 +817,14 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         }
     }
 
+    unsafe fn from_overlay<'a>(plane: *mut bindings::drm_plane) -> (&'a Self, usize) {
+        // SAFETY: `plane` is embedded in `PipeSlot::overlay` whose `owner` points to `DualPipeKms<H>`.
+        unsafe {
+            let slot = &*container_of!(plane.cast::<Opaque<bindings::drm_plane>>(), PipeSlot, overlay);
+            (&*slot.owner.load(Ordering::Acquire).cast::<Self>(), slot.index)
+        }
+    }
+
     unsafe fn from_cursor<'a>(plane: *mut bindings::drm_plane) -> (&'a Self, usize) {
         // SAFETY: `plane` is embedded in `PipeSlot::cursor` whose `owner` points to `DualPipeKms<H>`.
         unsafe {
@@ -750,6 +874,53 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         }
     }
 
+    unsafe fn build_scanout_plane<'a>(
+        new_state: *mut bindings::drm_plane_state,
+    ) -> Option<ScanoutPlane<'a, H::Object>> {
+        // SAFETY: caller guarantees `new_state` is valid and non-null with a live `fb`.
+        unsafe {
+            let fb = (*new_state).fb;
+            let raw_obj = bindings::drm_gem_fb_get_obj(fb, 0);
+            if raw_obj.is_null() {
+                return None;
+            }
+            let obj = H::Object::from_raw(raw_obj);
+            let raw_aux = bindings::drm_gem_fb_get_obj(fb, 1);
+            let aux_obj = if raw_aux.is_null() {
+                None
+            } else {
+                Some(H::Object::from_raw(raw_aux))
+            };
+            let dst_w = ((*new_state).dst.x2 - (*new_state).dst.x1).max(0) as u32;
+            let dst_h = ((*new_state).dst.y2 - (*new_state).dst.y1).max(0) as u32;
+            let src_w = (((*new_state).src.x2 - (*new_state).src.x1).max(0) as u32) >> 16;
+            let src_h = (((*new_state).src.y2 - (*new_state).src.y1).max(0) as u32) >> 16;
+            Some(ScanoutPlane {
+                obj,
+                aux_obj,
+                offset: (*fb).offsets[0],
+                aux_offset: (*fb).offsets[1],
+                aux_pitch: (*fb).pitches[1],
+                width: (*fb).width,
+                height: (*fb).height,
+                pitch: (*fb).pitches[0],
+                format: bindings::drm_fb_fourcc(fb),
+                modifier: (*fb).modifier,
+                src_x: ((*new_state).src.x1.max(0) as u32) >> 16,
+                src_y: ((*new_state).src.y1.max(0) as u32) >> 16,
+                src_w: if src_w > 0 { src_w } else { (*fb).width },
+                src_h: if src_h > 0 { src_h } else { (*fb).height },
+                dst_x: (*new_state).dst.x1,
+                dst_y: (*new_state).dst.y1,
+                dst_w: if dst_w > 0 { dst_w } else { (*fb).width },
+                dst_h: if dst_h > 0 { dst_h } else { (*fb).height },
+                color_encoding: (*new_state).color_encoding,
+                color_range: (*new_state).color_range,
+                blend_mode: (*new_state).pixel_blend_mode,
+            })
+        }
+    }
+
     unsafe extern "C" fn plane_atomic_update(
         plane: *mut bindings::drm_plane,
         state: *mut bindings::drm_atomic_commit,
@@ -762,28 +933,8 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                 kms.callbacks.update_plane(pipe, None);
                 return;
             }
-            let fb = (*new_state).fb;
-            let raw_obj = bindings::drm_gem_fb_get_obj(fb, 0);
-            if raw_obj.is_null() {
-                kms.callbacks.update_plane(pipe, None);
-                return;
-            }
-            let obj = H::Object::from_raw(raw_obj);
-            let dst_w = ((*new_state).dst.x2 - (*new_state).dst.x1).max(0) as u32;
-            let dst_h = ((*new_state).dst.y2 - (*new_state).dst.y1).max(0) as u32;
-            let scanout = ScanoutPlane {
-                obj,
-                width: (*fb).width,
-                height: (*fb).height,
-                pitch: (*fb).pitches[0],
-                format: bindings::drm_fb_fourcc(fb),
-                modifier: (*fb).modifier,
-                src_x: ((*new_state).src.x1.max(0) as u32) >> 16,
-                src_y: ((*new_state).src.y1.max(0) as u32) >> 16,
-                dst_w: if dst_w > 0 { dst_w } else { (*fb).width },
-                dst_h: if dst_h > 0 { dst_h } else { (*fb).height },
-            };
-            kms.callbacks.update_plane(pipe, Some(scanout));
+            let scanout = Self::build_scanout_plane(new_state);
+            kms.callbacks.update_plane(pipe, scanout);
         }
     }
 
@@ -794,6 +945,58 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         // SAFETY: `plane` is embedded in `PipeSlot`.
         let (kms, pipe) = unsafe { Self::from_plane(plane) };
         kms.callbacks.update_plane(pipe, None);
+    }
+
+    unsafe extern "C" fn overlay_atomic_check(
+        plane: *mut bindings::drm_plane,
+        state: *mut bindings::drm_atomic_commit,
+    ) -> c_int {
+        // SAFETY: `plane` and `state` are valid pointers provided by DRM atomic check.
+        unsafe {
+            let new_plane_state = bindings::drm_atomic_get_new_plane_state(state, plane);
+            if new_plane_state.is_null() || (*new_plane_state).crtc.is_null() {
+                return 0;
+            }
+            let new_crtc_state = bindings::drm_atomic_get_new_crtc_state(state, (*new_plane_state).crtc);
+            if new_crtc_state.is_null() {
+                return 0;
+            }
+            // Gen12 pipe scaler supports 0.25x..3.0x scaling on overlay planes.
+            bindings::drm_atomic_helper_check_plane_state(
+                new_plane_state,
+                new_crtc_state,
+                1 << 14, // min_scale = 0.25x (16.16 fixed point)
+                3 << 16, // max_scale = 3.0x
+                true,
+                true,
+            )
+        }
+    }
+
+    unsafe extern "C" fn overlay_atomic_update(
+        plane: *mut bindings::drm_plane,
+        state: *mut bindings::drm_atomic_commit,
+    ) {
+        // SAFETY: `plane` and `state` are valid pointers provided by DRM atomic commit.
+        unsafe {
+            let (kms, pipe) = Self::from_overlay(plane);
+            let new_state = bindings::drm_atomic_get_new_plane_state(state, plane);
+            if new_state.is_null() || !(*new_state).visible || (*new_state).fb.is_null() {
+                kms.callbacks.update_overlay(pipe, None);
+                return;
+            }
+            let scanout = Self::build_scanout_plane(new_state);
+            kms.callbacks.update_overlay(pipe, scanout);
+        }
+    }
+
+    unsafe extern "C" fn overlay_atomic_disable(
+        plane: *mut bindings::drm_plane,
+        _state: *mut bindings::drm_atomic_commit,
+    ) {
+        // SAFETY: `plane` is embedded in `PipeSlot::overlay`.
+        let (kms, pipe) = unsafe { Self::from_overlay(plane) };
+        kms.callbacks.update_overlay(pipe, None);
     }
 
     unsafe extern "C" fn cursor_atomic_check(
@@ -871,13 +1074,47 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         kms.callbacks.update_cursor(pipe, None);
     }
 
-    /// Reads the CRTC's 256-entry `gamma_lut` blob (if any) and forwards it to `callbacks`.
+    /// Reads the CRTC's degamma LUT, 3x3 CTM, and 256-entry gamma LUT blobs and forwards them.
     unsafe fn apply_crtc_gamma(kms: &Self, pipe: usize, crtc_state: *mut bindings::drm_crtc_state) {
         if crtc_state.is_null() {
             return;
         }
         // SAFETY: `crtc_state` is valid during atomic enable/flush.
         unsafe {
+            // 1. Pre-CSC Degamma LUT (33 entries, 16-bit).
+            let degamma = (*crtc_state).degamma_lut;
+            if degamma.is_null() || (*degamma).data.is_null() {
+                kms.callbacks.set_degamma_lut(pipe, None);
+            } else {
+                let elem_sz = core::mem::size_of::<bindings::drm_color_lut>();
+                let count = (*degamma).length / elem_sz;
+                if count == 0 {
+                    kms.callbacks.set_degamma_lut(pipe, None);
+                } else {
+                    let entries =
+                        core::slice::from_raw_parts((*degamma).data.cast::<bindings::drm_color_lut>(), count);
+                    let mut lut = [0u16; 33];
+                    for i in 0..33 {
+                        let idx = (i * (count - 1)) / 32;
+                        lut[i] = entries[idx].red;
+                    }
+                    kms.callbacks.set_degamma_lut(pipe, Some(&lut));
+                }
+            }
+
+            // 2. 3x3 Color Transformation Matrix (S31.32 signed-magnitude).
+            let ctm_blob = (*crtc_state).ctm;
+            if ctm_blob.is_null()
+                || (*ctm_blob).data.is_null()
+                || (*ctm_blob).length < core::mem::size_of::<bindings::drm_color_ctm>()
+            {
+                kms.callbacks.set_ctm(pipe, None);
+            } else {
+                let ctm = &*(*ctm_blob).data.cast::<bindings::drm_color_ctm>();
+                kms.callbacks.set_ctm(pipe, Some(&ctm.matrix));
+            }
+
+            // 3. Post-CSC Gamma LUT (256 entries, 8-bit RGB).
             let blob = (*crtc_state).gamma_lut;
             if blob.is_null() || (*blob).data.is_null() {
                 kms.callbacks.set_gamma_lut(pipe, None);
@@ -899,6 +1136,63 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                     | ((e.blue >> 8) as u32);
             }
             kms.callbacks.set_gamma_lut(pipe, Some(&lut));
+        }
+    }
+
+    /// Reads the connector's `HDR_OUTPUT_METADATA` blob (if attached) and builds a
+    /// 26-byte CTA-861.3 static HDR10 DRM InfoFrame payload for `pipe`.
+    unsafe fn apply_connector_hdr(kms: &Self, pipe: usize, state: *mut bindings::drm_atomic_commit) {
+        if pipe == 0 || pipe >= NUM_PIPES || state.is_null() {
+            return;
+        }
+        // SAFETY: `kms.pipes[pipe].connector` and `state` are valid during atomic commit.
+        unsafe {
+            let conn = kms.pipes[pipe].connector.get();
+            // `drm_atomic_helper_swap_state` has already swapped the new state into `conn->state`.
+            let conn_state = (*conn).state;
+            if conn_state.is_null() {
+                return;
+            }
+            let blob = (*conn_state).hdr_output_metadata;
+            if blob.is_null()
+                || (*blob).data.is_null()
+                || (*blob).length < core::mem::size_of::<bindings::hdr_output_metadata>()
+            {
+                kms.callbacks.set_hdr_metadata(pipe, None);
+                return;
+            }
+            let meta = &*(*blob).data.cast::<bindings::hdr_output_metadata>();
+            if meta.metadata_type != 0 {
+                kms.callbacks.set_hdr_metadata(pipe, None);
+                return;
+            }
+            let s = meta.__bindgen_anon_1.hdmi_metadata_type1;
+            let mut payload = [0u8; 26];
+            payload[0] = s.eotf;
+            payload[1] = s.metadata_type;
+            for i in 0..3 {
+                let x = s.display_primaries[i].x.to_le_bytes();
+                let y = s.display_primaries[i].y.to_le_bytes();
+                payload[2 + i * 4] = x[0];
+                payload[3 + i * 4] = x[1];
+                payload[4 + i * 4] = y[0];
+                payload[5 + i * 4] = y[1];
+            }
+            let wx = s.white_point.x.to_le_bytes();
+            let wy = s.white_point.y.to_le_bytes();
+            payload[14] = wx[0];
+            payload[15] = wx[1];
+            payload[16] = wy[0];
+            payload[17] = wy[1];
+            let max_d = s.max_display_mastering_luminance.to_le_bytes();
+            let min_d = s.min_display_mastering_luminance.to_le_bytes();
+            let max_c = s.max_cll.to_le_bytes();
+            let max_f = s.max_fall.to_le_bytes();
+            payload[18..20].copy_from_slice(&max_d);
+            payload[20..22].copy_from_slice(&min_d);
+            payload[22..24].copy_from_slice(&max_c);
+            payload[24..26].copy_from_slice(&max_f);
+            kms.callbacks.set_hdr_metadata(pipe, Some(&payload));
         }
     }
 
@@ -933,6 +1227,10 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                 kms.callbacks.enable_pipe(pipe, &mode);
             }
             Self::apply_crtc_gamma(kms, pipe, new_state);
+            Self::apply_connector_hdr(kms, pipe, state);
+            if !new_state.is_null() {
+                kms.callbacks.set_vrr(pipe, (*new_state).vrr_enabled);
+            }
             bindings::drm_crtc_vblank_on(crtc);
             let port = kms.callbacks.audio_port_for_pipe(pipe);
             kms.notify_audio_port(port);
@@ -970,6 +1268,10 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
             let new_state = bindings::drm_atomic_get_new_crtc_state(state, crtc);
             if !new_state.is_null() && (*new_state).color_mgmt_changed() {
                 Self::apply_crtc_gamma(kms, pipe, new_state);
+            }
+            Self::apply_connector_hdr(kms, pipe, state);
+            if !new_state.is_null() {
+                kms.callbacks.set_vrr(pipe, (*new_state).vrr_enabled);
             }
             if !(*crtc).state.is_null() {
                 let event = (*(*crtc).state).event;
@@ -1027,6 +1329,10 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                     let _ = bindings::drm_edid_connector_update(connector, edid);
                     let count = bindings::drm_edid_connector_add_modes(connector);
                     bindings::drm_edid_free(edid);
+                    if pipe == 0 || pipe >= 2 {
+                        let vrr_ok = kms.callbacks.vrr_range(pipe).is_some();
+                        bindings::drm_connector_set_vrr_capable_property(connector, vrr_ok);
+                    }
                     if count > 0 {
                         return count;
                     }

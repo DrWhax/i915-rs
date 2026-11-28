@@ -29,11 +29,16 @@ use kernel::{
             DisplayCallbacks,
             ModeTiming,
             ScanoutPlane,
+            FORMAT_ARGB8888,
+            FORMAT_NV12,
+            FORMAT_P010,
             FORMAT_XRGB2101010,
+            FORMAT_YUYV,
             MODE_FLAG_PHSYNC,
             MODE_FLAG_PVSYNC,
             MOD_INTEL_X_TILED,
             MOD_INTEL_Y_TILED,
+            MOD_INTEL_Y_TILED_GEN12_RC_CCS,
             NUM_PIPES, //
         }, //
     },
@@ -64,13 +69,16 @@ use crate::{
     }, //
 };
 
-// Display GGTT reservation (544 MiB at low GGTT, well below GT `GGTT_BASE = 0x8000_0000`):
+// Display GGTT reservation (960 MiB at low GGTT, well below GT `GGTT_BASE = 0x8000_0000`):
 //   [0x0000_0000 .. 0x0100_0000) : 16 MiB preserved for UEFI GOP until first KMS flip
-//   [0x0100_0000 .. 0x0900_0000) : Pipe A (eDP-1) ping-pong slots (2 x 64 MiB)
-//   [0x0900_0000 .. 0x1100_0000) : Pipe B (HDMI-A-1) ping-pong slots (2 x 64 MiB)
-//   [0x1100_0000 .. 0x1900_0000) : Pipe C (DP-1 USB-C TC1) ping-pong slots (2 x 64 MiB)
-//   [0x1900_0000 .. 0x2100_0000) : Pipe D (DP-2 USB-C TC2) ping-pong slots (2 x 64 MiB)
-pub(crate) const DISPLAY_GGTT_END_PAGE: usize = 0x2200_0000 >> 12;
+//   [0x0100_0000 .. 0x0900_0000) : Pipe A (eDP-1) primary ping-pong slots (2 x 64 MiB)
+//   [0x0900_0000 .. 0x1100_0000) : Pipe B (HDMI-A-1) primary ping-pong slots (2 x 64 MiB)
+//   [0x1100_0000 .. 0x1900_0000) : Pipe C (DP-1 USB-C TC1) primary ping-pong slots (2 x 64 MiB)
+//   [0x1900_0000 .. 0x2100_0000) : Pipe D (DP-2 USB-C TC2) primary ping-pong slots (2 x 64 MiB)
+//   [0x2100_0000 .. 0x2140_0000) : Cursor ping-pong slots (4 pipes x 2 x 512 KiB)
+//   [0x2140_0000 .. 0x3940_0000) : Overlay plane ping-pong slots (4 pipes x 2 x 48 MiB)
+//   [0x3940_0000 .. 0x3c00_0000) : FBC compressed framebuffer (44 MiB)
+pub(crate) const DISPLAY_GGTT_END_PAGE: usize = 0x3c00_0000 >> 12;
 const SCANOUT_SLOTS: [[u32; 2]; NUM_PIPES] = [
     [0x0100_0000, 0x0500_0000],
     [0x0900_0000, 0x0d00_0000],
@@ -86,6 +94,14 @@ const CURSOR_SLOTS: [[u32; 2]; NUM_PIPES] = [
     [0x2130_0000, 0x2138_0000],
 ];
 const CURSOR_SLOT_BYTES: usize = 512 << 10;
+// Hardware overlay plane ping-pong slots inside `[0x2140_0000 .. 0x3940_0000)` (48 MiB each).
+const OVERLAY_SLOTS: [[u32; 2]; NUM_PIPES] = [
+    [0x2140_0000, 0x2440_0000],
+    [0x2740_0000, 0x2a40_0000],
+    [0x2d40_0000, 0x3040_0000],
+    [0x3340_0000, 0x3640_0000],
+];
+const OVERLAY_SLOT_BYTES: usize = 48 << 20;
 
 // Power wells, DBUF slices, MBUS/IPC, DC state, CDCLK, PCODE mailbox, & clocks.
 const DISP_ARB_CTL2: usize = 0x45004;
@@ -234,14 +250,48 @@ const TGL_DP_TP_STATUS_A: usize = 0x60544;
 const TRANS_CONF_A: usize = 0x70008;
 const PIPE_MISC_A: usize = 0x70030;
 const PIPE_FRMCOUNT_A: usize = 0x70040;
-// Hardware Gamma LUT & mode registers (stride 0x800 per pipe on Gen12).
+// Hardware Degamma LUT, 3x3 Pipe CSC (CTM), & Gamma LUT registers on Gen12.
 const LGC_PALETTE_A: usize = 0x4a000;
 const GAMMA_MODE_A: usize = 0x4a480;
+const PRE_CSC_GAMC_INDEX_A: usize = 0x4a484;
+const PRE_CSC_GAMC_DATA_A: usize = 0x4a488;
+const PRE_CSC_GAMC_AUTO_INCREMENT: u32 = 1 << 10;
+const PRE_CSC_GAMMA_ENABLE: u32 = 1 << 31;
 const POST_CSC_GAMMA_ENABLE: u32 = 1 << 30;
-// HDMI AVI InfoFrame registers on Transcoder B.
+// 3x3 Pipe Color Transformation Matrix (stride 0x100 per pipe).
+const PIPE_CSC_COEFF_RY_GY_A: usize = 0x49010;
+const PIPE_CSC_COEFF_BY_A: usize = 0x49014;
+const PIPE_CSC_COEFF_RU_GU_A: usize = 0x49018;
+const PIPE_CSC_COEFF_BU_A: usize = 0x4901c;
+const PIPE_CSC_COEFF_RV_GV_A: usize = 0x49020;
+const PIPE_CSC_COEFF_BV_A: usize = 0x49024;
+const PIPE_CSC_MODE_A: usize = 0x49028;
+const PIPE_CSC_PREOFF_HI_A: usize = 0x49030;
+const PIPE_CSC_PREOFF_ME_A: usize = 0x49034;
+const PIPE_CSC_PREOFF_LO_A: usize = 0x49038;
+const PIPE_CSC_POSTOFF_HI_A: usize = 0x49040;
+const PIPE_CSC_POSTOFF_ME_A: usize = 0x49044;
+const PIPE_CSC_POSTOFF_LO_A: usize = 0x49048;
+const ICL_CSC_ENABLE: u32 = 1 << 31;
+// Video DIP (HDMI AVI & CTA-861.3 HDR DRM InfoFrame; stride 0x1000 per pipe).
+const HSW_VIDEO_DIP_CTL_A: usize = 0x60200;
 const HSW_VIDEO_DIP_CTL_B: usize = 0x61200;
 const HSW_VIDEO_DIP_AVI_DATA_B: usize = 0x61220;
+const GLK_VIDEO_DIP_DRM_DATA_A: usize = 0x60440;
 const VIDEO_DIP_ENABLE_AVI_HSW: u32 = 1 << 12;
+const VIDEO_DIP_ENABLE_DRM_GLK: u32 = 1 << 28;
+// Variable Refresh Rate (VRR / Adaptive Sync; stride 0x1000 per pipe).
+const TRANS_VRR_CTL_A: usize = 0x60420;
+const TRANS_VRR_VMAX_A: usize = 0x60424;
+const TRANS_VRR_VMIN_A: usize = 0x60434;
+const TRANS_VRR_FLIPLINE_A: usize = 0x60438;
+const TRANS_PUSH_A: usize = 0x60a70;
+const VRR_CTL_VRR_ENABLE: u32 = 1 << 31;
+const VRR_CTL_IGN_MAX_SHIFT: u32 = 1 << 30;
+const VRR_CTL_FLIP_LINE_EN: u32 = 1 << 29;
+const VRR_CTL_PIPELINE_FULL_OVERRIDE: u32 = 1 << 0;
+const TRANS_PUSH_EN: u32 = 1 << 31;
+const TRANS_PUSH_SEND: u32 = 1 << 30;
 
 // Gen12 Display Audio registers (per-transcoder stride 0x100 from 0x65000).
 const HSW_AUD_CONFIG_A: usize = 0x65000;
@@ -282,10 +332,62 @@ const PLANE_POS_1_A: usize = 0x7018c;
 const PLANE_SIZE_1_A: usize = 0x70190;
 const PLANE_SURF_1_A: usize = 0x7019c;
 const PLANE_OFFSET_1_A: usize = 0x701a4;
+const PLANE_AUX_DIST_1_A: usize = 0x701c0;
 const PLANE_COLOR_CTL_1_A: usize = 0x701cc;
 const PLANE_WM_1_A_0: usize = 0x70240;
 const PLANE_WM_TRANS_1_A: usize = 0x70268;
 const PLANE_BUF_CFG_1_A: usize = 0x7027c;
+
+// Overlay Plane 2 (HDR plane, stride 0x100 from Plane 1 -> 0x70280 + pipe*0x1000)
+// and linked Planar Y-Plane 6 (0x70680 + pipe*0x1000 for NV12 / P010).
+const PLANE_CTL_2_A: usize = 0x70280;
+const PLANE_STRIDE_2_A: usize = 0x70288;
+const PLANE_POS_2_A: usize = 0x7028c;
+const PLANE_SIZE_2_A: usize = 0x70290;
+const PLANE_SURF_2_A: usize = 0x7029c;
+const PLANE_OFFSET_2_A: usize = 0x702a4;
+const PLANE_AUX_DIST_2_A: usize = 0x702c0;
+const PLANE_CUS_CTL_2_A: usize = 0x702c8;
+const PLANE_COLOR_CTL_2_A: usize = 0x702cc;
+const PLANE_WM_2_A_0: usize = 0x70340;
+const PLANE_WM_TRANS_2_A: usize = 0x70368;
+const PLANE_BUF_CFG_2_A: usize = 0x7037c;
+
+const PLANE_CTL_6_A: usize = 0x70680;
+const PLANE_STRIDE_6_A: usize = 0x70688;
+const PLANE_POS_6_A: usize = 0x7068c;
+const PLANE_SIZE_6_A: usize = 0x70690;
+const PLANE_SURF_6_A: usize = 0x7069c;
+const PLANE_OFFSET_6_A: usize = 0x706a4;
+const PLANE_COLOR_CTL_6_A: usize = 0x706cc;
+const PLANE_WM_6_A_0: usize = 0x70740;
+const PLANE_WM_TRANS_6_A: usize = 0x70768;
+const PLANE_BUF_CFG_6_A: usize = 0x7077c;
+
+const PLANE_CTL_YUV420_Y_PLANE: u32 = 1 << 19;
+const PLANE_CTL_RENDER_DECOMPRESSION_ENABLE: u32 = 1 << 15;
+const PLANE_CTL_CLEAR_COLOR_DISABLE: u32 = 1 << 13;
+const PLANE_CUS_ENABLE: u32 = 1 << 31;
+const PLANE_CUS_Y_PLANE_6_ICL: u32 = 0 << 30;
+const PLANE_CUS_VPHASE_SIGN_NEGATIVE: u32 = 1 << 15;
+const PLANE_CUS_VPHASE_0_25: u32 = 1 << 12;
+const PLANE_COLOR_YUV_RANGE_CORRECTION_DISABLE: u32 = 1 << 28;
+const PLANE_COLOR_CSC_YUV601_TO_RGB: u32 = 1 << 17;
+const PLANE_COLOR_CSC_YUV709_TO_RGB: u32 = 2 << 17;
+const PLANE_COLOR_CSC_YUV2020_TO_RGB: u32 = 3 << 17;
+const PLANE_COLOR_PLANE_GAMMA_DISABLE: u32 = 1 << 13;
+const PLANE_COLOR_ALPHA_DISABLE: u32 = 0 << 4;
+const PLANE_COLOR_ALPHA_SW_PREMULTIPLY: u32 = 2 << 4;
+const PLANE_COLOR_ALPHA_HW_PREMULTIPLY: u32 = 3 << 4;
+
+// Gen12 Pipe Scaler 1 (stride 0x800 per pipe).
+const PS_WIN_POS_1A: usize = 0x68170;
+const PS_WIN_SZ_1A: usize = 0x68174;
+const PS_CTRL_1A: usize = 0x68180;
+const PS_VPHASE_1A: usize = 0x68188;
+const PS_HPHASE_1A: usize = 0x6818c;
+const PS_SCALER_EN: u32 = 1 << 31;
+const PS_BINDING_PLANE_2: u32 = 2 << 25;
 
 // Panel Power Sequencer & PCH eDP Backlight PWM.
 const PP_STATUS: usize = 0xc7200;
@@ -494,6 +596,10 @@ fn calc_tgl_hdmi_dpll(clock_khz: u32) -> Option<(u32, u32)> {
 #[derive(Clone)]
 struct LastPlane {
     bo: ARef<Bo>,
+    aux_bo: Option<ARef<Bo>>,
+    offset: u32,
+    aux_offset: u32,
+    aux_pitch: u32,
     width: u32,
     height: u32,
     pitch: u32,
@@ -501,8 +607,15 @@ struct LastPlane {
     modifier: u64,
     src_x: u32,
     src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    dst_x: i32,
+    dst_y: i32,
     dst_w: u32,
     dst_h: u32,
+    color_encoding: u32,
+    color_range: u32,
+    blend_mode: u16,
 }
 
 #[derive(Clone)]
@@ -519,13 +632,28 @@ struct PipeState {
     next_slot: usize,
     active_bo: Option<ARef<Bo>>,
     prev_bo: Option<ARef<Bo>>,
+    active_aux_bo: Option<ARef<Bo>>,
+    prev_aux_bo: Option<ARef<Bo>>,
     last_plane: Option<LastPlane>,
+    overlay_next_slot: usize,
+    active_overlay_bo: Option<ARef<Bo>>,
+    prev_overlay_bo: Option<ARef<Bo>>,
+    active_overlay_aux_bo: Option<ARef<Bo>>,
+    prev_overlay_aux_bo: Option<ARef<Bo>>,
+    last_overlay: Option<LastPlane>,
+    overlay_active: bool,
+    overlay_planar: bool,
     cursor_next_slot: usize,
     cursor_ggtt: u32,
     active_cursor_bo: Option<ARef<Bo>>,
     prev_cursor_bo: Option<ARef<Bo>>,
     last_cursor: Option<LastCursor>,
+    degamma_lut: Option<KBox<[u16; 33]>>,
+    ctm: Option<KBox<[u64; 9]>>,
     gamma_lut: Option<KBox<[u32; 256]>>,
+    hdr_metadata: Option<[u8; 26]>,
+    vrr_range: Option<(u16, u16)>,
+    vrr_enabled: bool,
     has_audio: bool,
     enabled: bool,
 }
@@ -537,13 +665,28 @@ impl PipeState {
             next_slot: 0,
             active_bo: None,
             prev_bo: None,
+            active_aux_bo: None,
+            prev_aux_bo: None,
             last_plane: None,
+            overlay_next_slot: 0,
+            active_overlay_bo: None,
+            prev_overlay_bo: None,
+            active_overlay_aux_bo: None,
+            prev_overlay_aux_bo: None,
+            last_overlay: None,
+            overlay_active: false,
+            overlay_planar: false,
             cursor_next_slot: 0,
             cursor_ggtt: 0,
             active_cursor_bo: None,
             prev_cursor_bo: None,
             last_cursor: None,
+            degamma_lut: None,
+            ctm: None,
             gamma_lut: None,
+            hdr_metadata: None,
+            vrr_range: None,
+            vrr_enabled: false,
             has_audio: false,
             enabled: false,
         }
@@ -1208,10 +1351,34 @@ impl DisplayInner {
         buf.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)) == 0
     }
 
+    /// Parses EDID 1.4 Display Range Limits descriptor (`0x00 0x00 0x00 0xfd`) for VRR `(min_hz, max_hz)`.
+    fn edid_vrr_range(edid: &[u8]) -> Option<(u16, u16)> {
+        if edid.len() < 128 {
+            return None;
+        }
+        // Only treat continuous-frequency monitors (EDID 1.4 byte 24 bit 0) as VRR-capable.
+        if (edid[24] & 0x01) == 0 {
+            return None;
+        }
+        for i in 0..4 {
+            let off = 54 + i * 18;
+            if edid[off] == 0 && edid[off + 1] == 0 && edid[off + 2] == 0 && edid[off + 3] == 0xfd {
+                let flags = edid[off + 4];
+                let min_v = edid[off + 5] as u16 + if (flags & 0x01) != 0 { 255 } else { 0 };
+                let max_v = edid[off + 6] as u16 + if (flags & 0x02) != 0 { 255 } else { 0 };
+                if min_v >= 24 && max_v > min_v && max_v <= 500 {
+                    return Some((min_v, max_v));
+                }
+            }
+        }
+        None
+    }
+
     /// Reads 128-byte EDID over DP AUX CH A (eDP-1).
     fn read_edid_aux(&mut self, out: &mut [u8; 256]) -> usize {
         if let Some(cached) = self.cached_edp_edid {
             out[..128].copy_from_slice(&cached);
+            self.pipes[0].vrr_range = Self::edid_vrr_range(&cached);
             return 128;
         }
         self.ensure_aux_a_power();
@@ -1221,6 +1388,7 @@ impl DisplayInner {
             return 0;
         }
         self.cached_edp_edid = Some(buf);
+        self.pipes[0].vrr_range = Self::edid_vrr_range(&buf);
         out[..128].copy_from_slice(&buf);
         128
     }
@@ -1272,6 +1440,7 @@ impl DisplayInner {
         }
         if 2 + tc < NUM_PIPES {
             self.pipes[2 + tc].has_audio = Self::edid_has_audio(&out[..len]);
+            self.pipes[2 + tc].vrr_range = Self::edid_vrr_range(&out[..len]);
         }
         len
     }
@@ -1403,49 +1572,27 @@ impl DisplayInner {
         len
     }
 
-    fn program_pipe_watermarks_and_ddb(&self, pipe: usize) {
-        // Intel TGL 4-pipe DBUF allocation (matches Linux `tgl_allowed_dbufs`):
-        // - Slice 0 (blocks 0..1023): Pipe A (0..511) & Pipe B (512..1023)
-        // - Slice 1 (blocks 1024..2047):
-        //     * When Pipe D is off: Pipe C gets the full Slice 1 (1008 pri + 16 cur)
-        //       so 4K@60 Y-tiled has 2x FIFO depth (250+ us of buffered scanlines).
-        //     * When Pipe D is active: Pipe C (1024..1535) & Pipe D (1536..2047) split Slice 1.
-        let (pri_ddb, cur_ddb, pri_blocks) = if pipe < 2 {
-            let s0 = (self.rd(DBUF_CTL_S0) & !DBUF_TRACKER_STATE_SERVICE_MASK)
-                | DBUF_TRACKER_STATE_SERVICE_8;
-            self.wr(DBUF_CTL_S0, s0 | (1 << 31));
-            let _ = self.wait_bits(DBUF_CTL_S0, 1 << 30, 1 << 30, 10);
-            if pipe == 0 {
-                (0x01ef_0000u32, 0x01ff_01f0u32, 496u32)
-            } else {
-                (0x03ef_0200u32, 0x03ff_03f0u32, 496u32)
+    /// Programs Gen12 Y-tiled watermarks (levels 0..7 + transition WM) for one plane.
+    fn program_plane_wms(
+        &self,
+        pipe: usize,
+        wm_base: usize,
+        wm_trans_reg: usize,
+        ddb_blocks: u32,
+        bpp_bytes: u32,
+    ) {
+        if ddb_blocks < 8 {
+            for i in 0..8usize {
+                self.wr(wm_base + i * 4, 0);
             }
-        } else {
-            let s1 = (self.rd(DBUF_CTL_S1) & !DBUF_TRACKER_STATE_SERVICE_MASK)
-                | DBUF_TRACKER_STATE_SERVICE_8;
-            self.wr(DBUF_CTL_S1, s1 | (1 << 31));
-            let _ = self.wait_bits(DBUF_CTL_S1, 1 << 30, 1 << 30, 10);
-            if pipe == 2 && !self.pipes[3].enabled {
-                (0x07ef_0400u32, 0x07ff_07f0u32, 1008u32)
-            } else if pipe == 2 {
-                (0x05ef_0400u32, 0x05ff_05f0u32, 496u32)
-            } else {
-                (0x07ef_0600u32, 0x07ff_07f0u32, 496u32)
-            }
-        };
-        self.wr(pipe_reg(PLANE_BUF_CFG_1_A, pipe), pri_ddb);
-        self.wr(pipe_reg(CUR_BUF_CFG_A, pipe), cur_ddb);
-
-        // Compute Intel Gen12 Y-tiled (`min_scanlines = 4`, 4 B/px) primary watermarks
-        // from the active mode, PCODE latencies, and Tiger Lake SAGV block time
-        // (`tgl_compute_sagv_wm` / `use_sagv_wm`: on Gen12 without HW SAGV WM regs,
-        // WM0 must absorb `wm_latency_us[0] + sagv_block_time_us` so DRAM frequency
-        // transitions never starve high-bandwidth pipes like 4K@60).
+            self.wr(wm_trans_reg, 0);
+            return;
+        }
         let mode = &self.pipes[pipe].mode;
         let hdisp = (mode.hdisplay as u32).max(640);
         let htot = (mode.htotal as u32).max(hdisp + 16);
         let clk_khz = mode.clock_khz.max(25_000);
-        let blocks_per_line = (hdisp * 4).div_ceil(512).max(1);
+        let blocks_per_line = (hdisp * bpp_bytes).div_ceil(512).max(1);
         let y_min_lines = 4u32;
         let y_tile_min = y_min_lines * blocks_per_line;
 
@@ -1460,14 +1607,13 @@ impl DisplayInner {
                 y_min_lines * 2 - (lines % y_min_lines)
             };
             let min_ddb_alloc = ((lines + extra_lines) * blocks_per_line).max(blocks) + 1;
-            if lines <= 31 && min_ddb_alloc <= pri_blocks && blocks < pri_blocks {
+            if lines <= 31 && min_ddb_alloc <= ddb_blocks && blocks < ddb_blocks {
                 Some((blocks, lines))
             } else {
                 None
             }
         };
 
-        let wm_base = pipe_reg(PLANE_WM_1_A_0, pipe);
         let mut prev_blocks = 0u32;
         let mut prev_lines = 0u32;
         let mut wm0_blocks = y_tile_min + 1;
@@ -1478,7 +1624,6 @@ impl DisplayInner {
                 wm_regs[level] = 0;
                 continue;
             }
-            // Level 0 uses SAGV-aware latency if it fits in our DDB allocation.
             let chosen = if level == 0 && self.sagv_block_time_us > 0 {
                 calc_level(lat_us.max(4) + self.sagv_block_time_us, 0, 0)
                     .or_else(|| calc_level(lat_us.max(4), 0, 0))
@@ -1500,16 +1645,87 @@ impl DisplayInner {
             self.wr(wm_base + i * 4, wm);
         }
 
-        // Gen12 transition watermark (`skl_compute_transition_wm`):
-        // trans_y_tile_min = 2 * y_tile_min, trans_offset = trans_min(4) + trans_amount(10).
         let trans_blocks = (wm0_blocks.saturating_sub(1)).max(2 * y_tile_min) + 14 + 1;
-        let wm_trans = if trans_blocks + 1 <= pri_blocks {
+        let wm_trans = if trans_blocks + 1 <= ddb_blocks {
             (1u32 << 31) | (trans_blocks & 0xfff)
         } else {
             0
         };
-        self.wr(pipe_reg(PLANE_WM_TRANS_1_A, pipe), wm_trans);
-        self.wr(pipe_reg(PLANE_COLOR_CTL_1_A, pipe), 0x0000_2000);
+        self.wr(wm_trans_reg, wm_trans);
+    }
+
+    fn program_pipe_watermarks_and_ddb(&self, pipe: usize) {
+        // Intel TGL 4-pipe DBUF allocation (matches Linux `tgl_allowed_dbufs`):
+        // - Slice 0 (blocks 0..1023): Pipe A (0..511) & Pipe B (512..1023)
+        // - Slice 1 (blocks 1024..2047):
+        //     * When Pipe D is off: Pipe C gets the full Slice 1 (1008 non-cursor + 16 cur)
+        //     * When Pipe D is active: Pipe C (1024..1535) & Pipe D (1536..2047) split Slice 1.
+        let (base, total_non_cur, cur_ddb) = if pipe < 2 {
+            let s0 = (self.rd(DBUF_CTL_S0) & !DBUF_TRACKER_STATE_SERVICE_MASK)
+                | DBUF_TRACKER_STATE_SERVICE_8;
+            self.wr(DBUF_CTL_S0, s0 | (1 << 31));
+            let _ = self.wait_bits(DBUF_CTL_S0, 1 << 30, 1 << 30, 10);
+            if pipe == 0 {
+                (0x0000u32, 496u32, 0x01ff_01f0u32)
+            } else {
+                (0x0200u32, 496u32, 0x03ff_03f0u32)
+            }
+        } else {
+            let s1 = (self.rd(DBUF_CTL_S1) & !DBUF_TRACKER_STATE_SERVICE_MASK)
+                | DBUF_TRACKER_STATE_SERVICE_8;
+            self.wr(DBUF_CTL_S1, s1 | (1 << 31));
+            let _ = self.wait_bits(DBUF_CTL_S1, 1 << 30, 1 << 30, 10);
+            if pipe == 2 && !self.pipes[3].enabled {
+                (0x0400u32, 1008u32, 0x07ff_07f0u32)
+            } else if pipe == 2 {
+                (0x0400u32, 496u32, 0x05ff_05f0u32)
+            } else {
+                (0x0600u32, 496u32, 0x07ff_07f0u32)
+            }
+        };
+
+        let pack_ddb = |start: u32, count: u32| -> u32 {
+            if count == 0 { 0 } else { ((start + count - 1) << 16) | start }
+        };
+
+        let (pri_blocks, ovl_blocks, y_blocks) = if !self.pipes[pipe].overlay_active {
+            (total_non_cur, 0u32, 0u32)
+        } else if self.pipes[pipe].overlay_planar {
+            let pri = (total_non_cur * 52) / 100;
+            let ovl = (total_non_cur * 20) / 100;
+            (pri, ovl, total_non_cur - pri - ovl)
+        } else {
+            let pri = (total_non_cur * 58) / 100;
+            (pri, total_non_cur - pri, 0u32)
+        };
+
+        self.wr(pipe_reg(PLANE_BUF_CFG_1_A, pipe), pack_ddb(base, pri_blocks));
+        self.wr(pipe_reg(PLANE_BUF_CFG_2_A, pipe), pack_ddb(base + pri_blocks, ovl_blocks));
+        self.wr(pipe_reg(PLANE_BUF_CFG_6_A, pipe), pack_ddb(base + pri_blocks + ovl_blocks, y_blocks));
+        self.wr(pipe_reg(CUR_BUF_CFG_A, pipe), cur_ddb);
+
+        self.program_plane_wms(
+            pipe,
+            pipe_reg(PLANE_WM_1_A_0, pipe),
+            pipe_reg(PLANE_WM_TRANS_1_A, pipe),
+            pri_blocks,
+            4,
+        );
+        self.program_plane_wms(
+            pipe,
+            pipe_reg(PLANE_WM_2_A_0, pipe),
+            pipe_reg(PLANE_WM_TRANS_2_A, pipe),
+            ovl_blocks,
+            if self.pipes[pipe].overlay_planar { 2 } else { 4 },
+        );
+        self.program_plane_wms(
+            pipe,
+            pipe_reg(PLANE_WM_6_A_0, pipe),
+            pipe_reg(PLANE_WM_TRANS_6_A, pipe),
+            y_blocks,
+            2,
+        );
+        self.wr(pipe_reg(PLANE_COLOR_CTL_1_A, pipe), PLANE_COLOR_PLANE_GAMMA_DISABLE);
 
         // Cursor watermarks (max 12 blocks < 16-block cursor DBUF allocation).
         const CUR_WMS: [u32; 8] = [
@@ -1529,21 +1745,193 @@ impl DisplayInner {
         self.wr(pipe_reg(CUR_WM_TRANS_A, pipe), 0x8000_0004);
     }
 
-    /// Programs or bypasses the 256-entry 8-bit hardware Gamma LUT (`LGC_PALETTE`) for `pipe`.
-    fn apply_gamma_lut(&self, pipe: usize, lut: Option<&[u32; 256]>) {
-        let mode_reg = GAMMA_MODE_A + pipe * 0x800;
-        match lut {
-            Some(table) => {
-                let pal_base = LGC_PALETTE_A + pipe * 0x800;
-                for (i, &entry) in table.iter().enumerate() {
-                    self.wr(pal_base + i * 4, entry & 0x00ff_ffff);
+    fn update_gamma_mode(&self, pipe: usize) {
+        let mut mode = 0u32;
+        if self.pipes[pipe].degamma_lut.is_some() {
+            mode |= PRE_CSC_GAMMA_ENABLE;
+        }
+        if self.pipes[pipe].gamma_lut.is_some() {
+            mode |= POST_CSC_GAMMA_ENABLE;
+        }
+        self.wr(GAMMA_MODE_A + pipe * 0x800, mode);
+    }
+
+    /// Programs or bypasses the 33-entry 16-bit hardware Degamma LUT (`PRE_CSC_GAMC`) for `pipe`.
+    fn apply_degamma_lut(&self, pipe: usize, lut: Option<&[u16; 33]>) {
+        if let Some(table) = lut {
+            let idx_reg = PRE_CSC_GAMC_INDEX_A + pipe * 0x800;
+            let data_reg = PRE_CSC_GAMC_DATA_A + pipe * 0x800;
+            // Reset index to 0 before setting auto-increment (Intel GLK/ICL/TGL hardware quirk).
+            self.wr(idx_reg, 0);
+            self.wr(idx_reg, PRE_CSC_GAMC_AUTO_INCREMENT);
+            for &entry in table.iter() {
+                self.wr(data_reg, entry as u32);
+            }
+            // Clamp extended range entries (> 1.0) at 1.0 (`0x10000` in 0.16 fixed point).
+            self.wr(data_reg, 0x1_0000);
+            self.wr(data_reg, 0x1_0000);
+            self.wr(idx_reg, 0);
+        }
+        self.update_gamma_mode(pipe);
+    }
+
+    /// Converts a DRM S31.32 CTM coefficient to Intel ILK/Gen12 16-bit floating CSC encoding
+    /// (exact port of Linux `ilk_csc_convert_ctm`).
+    fn encode_csc_coeff(input: u64) -> u16 {
+        const CTM_COEFF_0_125: u64 = 1u64 << 29;
+        const CTM_COEFF_0_25: u64 = 1u64 << 30;
+        const CTM_COEFF_0_5: u64 = 1u64 << 31;
+        const CTM_COEFF_1_0: u64 = 1u64 << 32;
+        const CTM_COEFF_2_0: u64 = 1u64 << 33;
+        const CTM_COEFF_4_0: u64 = 1u64 << 34;
+
+        let fp = |coeff: u64, fbits: u32| -> u16 {
+            let v = (coeff >> (32 - fbits - 3)) + 4;
+            (v.min(0xfff) as u16) & 0xff8
+        };
+
+        let abs = (input & ((1u64 << 63) - 1)).min(CTM_COEFF_4_0 - 1);
+        let sign = if (input >> 63) != 0 { 1u16 << 15 } else { 0 };
+        let mag = if abs < CTM_COEFF_0_125 {
+            (3 << 12) | fp(abs, 12)
+        } else if abs < CTM_COEFF_0_25 {
+            (2 << 12) | fp(abs, 11)
+        } else if abs < CTM_COEFF_0_5 {
+            (1 << 12) | fp(abs, 10)
+        } else if abs < CTM_COEFF_1_0 {
+            fp(abs, 9)
+        } else if abs < CTM_COEFF_2_0 {
+            (7 << 12) | fp(abs, 8)
+        } else {
+            (6 << 12) | fp(abs, 7)
+        };
+        sign | mag
+    }
+
+    /// Programs or bypasses the 3x3 hardware Pipe CSC matrix (`PIPE_CSC_COEFF_*`) for `pipe`.
+    fn apply_ctm(&self, pipe: usize, ctm: Option<&[u64; 9]>) {
+        let off = pipe * 0x100;
+        match ctm {
+            Some(m) => {
+                let mut c = [0u16; 9];
+                for i in 0..9 {
+                    c[i] = Self::encode_csc_coeff(m[i]);
                 }
-                self.wr(mode_reg, POST_CSC_GAMMA_ENABLE);
+                self.wr(PIPE_CSC_COEFF_RY_GY_A + off, ((c[0] as u32) << 16) | (c[1] as u32));
+                self.wr(PIPE_CSC_COEFF_BY_A + off, (c[2] as u32) << 16);
+                self.wr(PIPE_CSC_COEFF_RU_GU_A + off, ((c[3] as u32) << 16) | (c[4] as u32));
+                self.wr(PIPE_CSC_COEFF_BU_A + off, (c[5] as u32) << 16);
+                self.wr(PIPE_CSC_COEFF_RV_GV_A + off, ((c[6] as u32) << 16) | (c[7] as u32));
+                self.wr(PIPE_CSC_COEFF_BV_A + off, (c[8] as u32) << 16);
+                self.wr(PIPE_CSC_PREOFF_HI_A + off, 0);
+                self.wr(PIPE_CSC_PREOFF_ME_A + off, 0);
+                self.wr(PIPE_CSC_PREOFF_LO_A + off, 0);
+                self.wr(PIPE_CSC_POSTOFF_HI_A + off, 0);
+                self.wr(PIPE_CSC_POSTOFF_ME_A + off, 0);
+                self.wr(PIPE_CSC_POSTOFF_LO_A + off, 0);
+                self.wr(PIPE_CSC_MODE_A + off, ICL_CSC_ENABLE);
             }
             None => {
-                self.wr(mode_reg, 0);
+                self.wr(PIPE_CSC_MODE_A + off, 0);
             }
         }
+    }
+
+    /// Programs or bypasses the 256-entry 8-bit hardware Gamma LUT (`LGC_PALETTE`) for `pipe`.
+    fn apply_gamma_lut(&self, pipe: usize, lut: Option<&[u32; 256]>) {
+        if let Some(table) = lut {
+            let pal_base = LGC_PALETTE_A + pipe * 0x800;
+            for (i, &entry) in table.iter().enumerate() {
+                self.wr(pal_base + i * 4, entry & 0x00ff_ffff);
+            }
+        }
+        self.update_gamma_mode(pipe);
+    }
+
+    /// Programs or disables CTA-861.3 Static HDR Metadata InfoFrame / DP GMP SDP on `pipe`.
+    fn apply_hdr_metadata(&self, pipe: usize, payload: Option<&[u8; 26]>) {
+        if pipe == 0 || pipe >= NUM_PIPES {
+            return;
+        }
+        let dip_ctl = pipe_reg(HSW_VIDEO_DIP_CTL_A, pipe);
+        let ctl = self.rd(dip_ctl);
+        self.wr(dip_ctl, ctl & !VIDEO_DIP_ENABLE_DRM_GLK);
+        if let Some(pb) = payload {
+            let mut frame = [0u8; 32];
+            if pipe == 1 {
+                // HDMI Dynamic Range and Mastering InfoFrame (Type 0x87, Version 1, Length 26).
+                frame[0] = 0x87;
+                frame[1] = 0x01;
+                frame[2] = 26;
+                frame[3] = 0x00;
+                let sum = frame[0]
+                    .wrapping_add(frame[1])
+                    .wrapping_add(frame[2])
+                    .wrapping_add(pb.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)));
+                frame[4] = 0u8.wrapping_sub(sum);
+                frame[5..31].copy_from_slice(pb);
+            } else {
+                // DisplayPort 1.4 Dynamic Range and Mastering SDP (HB0=0, HB1=0x87, HB2=0x1d, HB3=0x13).
+                frame[0] = 0x00;
+                frame[1] = 0x87;
+                frame[2] = 0x1d;
+                frame[3] = 0x13;
+                frame[4] = 0x01; // Version 1
+                frame[5] = 26; // Length 26
+                frame[6..32].copy_from_slice(pb);
+            }
+            let data_reg = pipe_reg(GLK_VIDEO_DIP_DRM_DATA_A, pipe);
+            for i in 0..8 {
+                let word = u32::from_le_bytes([
+                    frame[i * 4],
+                    frame[i * 4 + 1],
+                    frame[i * 4 + 2],
+                    frame[i * 4 + 3],
+                ]);
+                self.wr(data_reg + i * 4, word);
+            }
+            self.wr(dip_ctl, (ctl & !VIDEO_DIP_ENABLE_DRM_GLK) | VIDEO_DIP_ENABLE_DRM_GLK);
+            let _ = self.rd(dip_ctl);
+        }
+    }
+
+    /// Enables or disables Tiger Lake Variable Refresh Rate (VRR / Adaptive Sync) on `pipe`.
+    fn apply_vrr(&self, pipe: usize, enabled: bool) {
+        if pipe == 1 || pipe >= NUM_PIPES {
+            return;
+        }
+        let ctl_reg = pipe_reg(TRANS_VRR_CTL_A, pipe);
+        let push_reg = pipe_reg(TRANS_PUSH_A, pipe);
+        if !enabled {
+            self.wr(ctl_reg, 0);
+            self.wr(push_reg, 0);
+            return;
+        }
+        let Some((min_hz, _max_hz)) = self.pipes[pipe].vrr_range else {
+            return;
+        };
+        let mode = &self.pipes[pipe].mode;
+        let htot = (mode.htotal as u64).max(1);
+        let vtot = (mode.vtotal as u32).max(mode.vdisplay as u32 + 4);
+        let vmin = vtot.saturating_sub(1);
+        let denom = htot.saturating_mul((min_hz as u64).max(1)).max(1);
+        let max_vtotal = (((mode.clock_khz as u64) * 1000) / denom)
+            .clamp(vtot as u64, 65_535) as u32;
+        let vmax = max_vtotal.saturating_sub(1);
+        let pipeline_full = (vtot.saturating_sub(mode.vdisplay as u32)).clamp(2, 255);
+
+        self.wr(pipe_reg(TRANS_VRR_VMIN_A, pipe), vmin);
+        self.wr(pipe_reg(TRANS_VRR_VMAX_A, pipe), vmax);
+        self.wr(pipe_reg(TRANS_VRR_FLIPLINE_A, pipe), vmin);
+        self.wr(push_reg, TRANS_PUSH_EN);
+        self.wr(
+            ctl_reg,
+            VRR_CTL_VRR_ENABLE
+                | VRR_CTL_IGN_MAX_SHIFT
+                | VRR_CTL_FLIP_LINE_EN
+                | ((pipeline_full & 0xff) << 3)
+                | VRR_CTL_PIPELINE_FULL_OVERRIDE,
+        );
     }
 
     /// Emits a standard HDMI AVI InfoFrame (Version 2, RGB Full Range, 16:9) on Pipe B.
@@ -1838,11 +2226,14 @@ impl DisplayInner {
 
         self.wr(TRANS_MSA_MISC_A, 0x0000_0021);
         self.wr(PIPE_MISC_A, 0x0080_0100);
+        self.apply_degamma_lut(0, self.pipes[0].degamma_lut.as_deref());
+        self.apply_ctm(0, self.pipes[0].ctm.as_deref());
         self.apply_gamma_lut(0, self.pipes[0].gamma_lut.as_deref());
         self.program_pipe_watermarks_and_ddb(0);
         self.wr(TRANS_DDI_FUNC_CTL_A, func_ctl | (1 << 31));
         self.wr(TRANS_CONF_A, 1 << 31);
         let _ = self.wait_bits(TRANS_CONF_A, 1 << 30, 1 << 30, 50);
+        self.apply_vrr(0, self.pipes[0].vrr_enabled);
 
         self.enable_backlight_hw();
         self.pipes[0].enabled = true;
@@ -1911,6 +2302,8 @@ impl DisplayInner {
         // 7. Program Transcoder B timings, DDB/watermarks, sync polarity, AVI InfoFrame, and enable Transcoder B + DDI B.
         self.program_transcoder_timings(1, mode);
         self.wr(pipe_reg(PIPE_MISC_A, 1), 0x0080_0100);
+        self.apply_degamma_lut(1, self.pipes[1].degamma_lut.as_deref());
+        self.apply_ctm(1, self.pipes[1].ctm.as_deref());
         self.apply_gamma_lut(1, self.pipes[1].gamma_lut.as_deref());
         self.program_pipe_watermarks_and_ddb(1);
 
@@ -1926,6 +2319,7 @@ impl DisplayInner {
         }
         self.wr(pipe_reg(TRANS_DDI_FUNC_CTL_A, 1), func_ctl);
         self.program_hdmi_avi_infoframe(mode);
+        self.apply_hdr_metadata(1, self.pipes[1].hdr_metadata.as_ref());
         self.wr(pipe_reg(TRANS_CONF_A, 1), 1 << 31);
         let _ = self.wait_bits(pipe_reg(TRANS_CONF_A, 1), 1 << 30, 1 << 30, 50);
         self.wr(DDI_BUF_CTL_B, 1 << 31);
@@ -2165,11 +2559,15 @@ impl DisplayInner {
 
         self.wr(pipe_reg(TRANS_MSA_MISC_A, pipe), 0x0000_0021); // 8 bpc RGB, sync clock
         self.wr(pipe_reg(PIPE_MISC_A, pipe), 0x0080_0100);
+        self.apply_degamma_lut(pipe, self.pipes[pipe].degamma_lut.as_deref());
+        self.apply_ctm(pipe, self.pipes[pipe].ctm.as_deref());
         self.apply_gamma_lut(pipe, self.pipes[pipe].gamma_lut.as_deref());
+        self.apply_hdr_metadata(pipe, self.pipes[pipe].hdr_metadata.as_ref());
         self.program_pipe_watermarks_and_ddb(pipe);
         self.wr(pipe_reg(TRANS_DDI_FUNC_CTL_A, pipe), func_ctl | (1 << 31));
         self.wr(pipe_reg(TRANS_CONF_A, pipe), 1 << 31);
         let _ = self.wait_bits(pipe_reg(TRANS_CONF_A, pipe), 1 << 30, 1 << 30, 50);
+        self.apply_vrr(pipe, self.pipes[pipe].vrr_enabled);
 
         self.pipes[pipe].enabled = true;
         self.arm_pipe_underrun_irq(pipe);
@@ -2228,6 +2626,9 @@ impl DisplayInner {
             self.disable_pipe_audio(pipe);
         }
         self.disable_cursor(pipe);
+        self.disable_overlay(pipe);
+        self.apply_vrr(pipe, false);
+        self.apply_hdr_metadata(pipe, None);
         self.wr(pipe_reg(PLANE_CTL_1_A, pipe), 0);
         self.wr(pipe_reg(PLANE_SURF_1_A, pipe), 0);
         fsleep(Delta::from_millis(20));
@@ -2277,6 +2678,12 @@ impl DisplayInner {
         self.pipes[pipe].enabled = false;
         self.pipes[pipe].active_bo = None;
         self.pipes[pipe].prev_bo = None;
+        self.pipes[pipe].active_aux_bo = None;
+        self.pipes[pipe].prev_aux_bo = None;
+        self.pipes[pipe].active_overlay_bo = None;
+        self.pipes[pipe].prev_overlay_bo = None;
+        self.pipes[pipe].active_overlay_aux_bo = None;
+        self.pipes[pipe].prev_overlay_aux_bo = None;
         self.pipes[pipe].active_cursor_bo = None;
         self.pipes[pipe].prev_cursor_bo = None;
         self.pipes[pipe].cursor_ggtt = 0;
@@ -2307,6 +2714,37 @@ impl DisplayInner {
         Ok(())
     }
 
+    /// Maps `bo` at `ggtt_base` and optionally a distinct `aux_bo` right after it within `max_bytes`.
+    fn map_ggtt_slot_pair(
+        &self,
+        bo: &Bo,
+        aux_bo: Option<&Bo>,
+        ggtt_base: u32,
+        max_bytes: usize,
+    ) -> Result<(u32, u32)> {
+        let main_size = bo.size();
+        if main_size == 0 || main_size > max_bytes {
+            return Err(EINVAL);
+        }
+        let main_aligned = main_size.div_ceil(PAGE) * PAGE;
+        match aux_bo {
+            Some(aux) if !core::ptr::eq(bo, aux) => {
+                let aux_size = aux.size();
+                if aux_size == 0 || main_aligned.saturating_add(aux_size) > max_bytes {
+                    return Err(EINVAL);
+                }
+                self.map_ggtt_slot(bo, ggtt_base, main_aligned)?;
+                let aux_ggtt = ggtt_base + main_aligned as u32;
+                self.map_ggtt_slot(aux, aux_ggtt, max_bytes - main_aligned)?;
+                Ok((ggtt_base, aux_ggtt))
+            }
+            _ => {
+                self.map_ggtt_slot(bo, ggtt_base, max_bytes)?;
+                Ok((ggtt_base, ggtt_base))
+            }
+        }
+    }
+
     fn clear_scanout_ggtt(&self) {
         for pair in &SCANOUT_SLOTS {
             for &slot in pair {
@@ -2326,30 +2764,53 @@ impl DisplayInner {
                 }
             }
         }
+        for pair in &OVERLAY_SLOTS {
+            for &slot in pair {
+                let first = (slot >> 12) as usize;
+                let pages = OVERLAY_SLOT_BYTES / PAGE;
+                for i in 0..pages {
+                    let _ = self.bar.try_write64(0, GGTT_PTES + (first + i) * 8);
+                }
+            }
+        }
         self.wr(GFX_FLSH_CNTL, 1);
         let _ = self.rd(GFX_FLSH_CNTL);
     }
 
-    fn program_plane(&mut self, pipe: usize, lp: &LastPlane) -> Result {
-        let slot_idx = self.pipes[pipe].next_slot & 1;
-        let ggtt = SCANOUT_SLOTS[pipe][slot_idx];
-        self.map_ggtt_slot(&lp.bo, ggtt, SCANOUT_SLOT_BYTES)?;
-        self.pipes[pipe].next_slot ^= 1;
-
-        let effective_mod = if lp.modifier != 0 {
-            lp.modifier
+    fn resolve_tiling(bo: &Bo, modifier: u64) -> (u32, u32, bool) {
+        let effective_mod = if modifier != 0 {
+            modifier
         } else {
-            match lp.bo.tiling() {
+            match bo.tiling() {
                 1 => MOD_INTEL_X_TILED,
                 2 => MOD_INTEL_Y_TILED,
                 _ => 0,
             }
         };
-        let (tile_bits, stride_unit) = match effective_mod {
-            MOD_INTEL_X_TILED => (1u32 << 10, 512u32),
-            MOD_INTEL_Y_TILED => ((4u32 << 10) | (1u32 << 13), 128u32),
-            _ => (0u32, 64u32),
-        };
+        match effective_mod {
+            MOD_INTEL_X_TILED => (1u32 << 10, 512u32, false),
+            MOD_INTEL_Y_TILED => ((4u32 << 10) | PLANE_CTL_CLEAR_COLOR_DISABLE, 128u32, false),
+            MOD_INTEL_Y_TILED_GEN12_RC_CCS => (
+                (4u32 << 10) | PLANE_CTL_RENDER_DECOMPRESSION_ENABLE | PLANE_CTL_CLEAR_COLOR_DISABLE,
+                128u32,
+                true,
+            ),
+            _ => (0u32, 64u32, false),
+        }
+    }
+
+    fn program_plane(&mut self, pipe: usize, lp: &LastPlane) -> Result {
+        let slot_idx = self.pipes[pipe].next_slot & 1;
+        let ggtt = SCANOUT_SLOTS[pipe][slot_idx];
+        let (main_base, aux_base) = self.map_ggtt_slot_pair(
+            &lp.bo,
+            lp.aux_bo.as_deref(),
+            ggtt,
+            SCANOUT_SLOT_BYTES,
+        )?;
+        self.pipes[pipe].next_slot ^= 1;
+
+        let (tile_bits, stride_unit, is_ccs) = Self::resolve_tiling(&lp.bo, lp.modifier);
         let fmt_bits = if lp.format == FORMAT_XRGB2101010 {
             2u32 << 24 // PLANE_CTL_FORMAT_XRGB_2101010
         } else {
@@ -2361,17 +2822,209 @@ impl DisplayInner {
         let w = lp.dst_w.min(lp.width).min(max_w).max(1);
         let h = lp.dst_h.min(lp.height).min(max_h).max(1);
 
+        let main_surf = (main_base.wrapping_add(lp.offset)) & !0xfff;
+        let aux_dist = if is_ccs {
+            let aux_surf = (aux_base.wrapping_add(lp.aux_offset)) & !0xfff;
+            aux_surf.wrapping_sub(main_surf) & !0xfff
+        } else {
+            0
+        };
+
         let ctl = (1u32 << 31) | fmt_bits | tile_bits;
         self.wr(pipe_reg(PLANE_STRIDE_1_A, pipe), stride_units);
         self.wr(pipe_reg(PLANE_POS_1_A, pipe), 0);
         self.wr(pipe_reg(PLANE_SIZE_1_A, pipe), ((h - 1) << 16) | (w - 1));
         self.wr(pipe_reg(PLANE_OFFSET_1_A, pipe), (lp.src_y << 16) | lp.src_x);
+        self.wr(pipe_reg(PLANE_AUX_DIST_1_A, pipe), aux_dist);
         self.wr(pipe_reg(PLANE_CTL_1_A, pipe), ctl);
-        self.wr(pipe_reg(PLANE_SURF_1_A, pipe), ggtt);
+        self.wr(pipe_reg(PLANE_SURF_1_A, pipe), main_surf);
+        if self.pipes[pipe].vrr_enabled {
+            self.wr(pipe_reg(TRANS_PUSH_A, pipe), TRANS_PUSH_EN | TRANS_PUSH_SEND);
+        }
 
         let prev = self.pipes[pipe].active_bo.replace(lp.bo.clone());
         self.pipes[pipe].prev_bo = prev;
+        let prev_aux = core::mem::replace(&mut self.pipes[pipe].active_aux_bo, lp.aux_bo.clone());
+        self.pipes[pipe].prev_aux_bo = prev_aux;
         Ok(())
+    }
+
+    /// Programs Hardware Overlay Plane 2 (with optional linked Planar Y-Plane 6 for NV12/P010
+    /// and Gen12 Pipe Scaler 1 when `dst != src`).
+    fn program_overlay(&mut self, pipe: usize, lp: &LastPlane) -> Result {
+        let is_planar = matches!(lp.format, FORMAT_NV12 | FORMAT_P010);
+        let is_yuv = is_planar || lp.format == FORMAT_YUYV;
+        let ddb_changed = !self.pipes[pipe].overlay_active || self.pipes[pipe].overlay_planar != is_planar;
+        self.pipes[pipe].overlay_active = true;
+        self.pipes[pipe].overlay_planar = is_planar;
+        if ddb_changed {
+            self.program_pipe_watermarks_and_ddb(pipe);
+            // Re-arm primary surface so primary DDB reduction latches cleanly.
+            let pri_surf = self.rd(pipe_reg(PLANE_SURF_1_A, pipe));
+            if pri_surf != 0 {
+                self.wr(pipe_reg(PLANE_SURF_1_A, pipe), pri_surf);
+            }
+        }
+
+        let slot_idx = self.pipes[pipe].overlay_next_slot & 1;
+        let ggtt = OVERLAY_SLOTS[pipe][slot_idx];
+        let (main_base, aux_base) = self.map_ggtt_slot_pair(
+            &lp.bo,
+            lp.aux_bo.as_deref(),
+            ggtt,
+            OVERLAY_SLOT_BYTES,
+        )?;
+        self.pipes[pipe].overlay_next_slot ^= 1;
+
+        let (tile_bits, stride_unit, is_ccs) = Self::resolve_tiling(&lp.bo, lp.modifier);
+        let fmt_bits = match lp.format {
+            FORMAT_YUYV => 0u32 << 24,
+            FORMAT_NV12 => 1u32 << 24,
+            FORMAT_XRGB2101010 => 2u32 << 24,
+            FORMAT_P010 => 3u32 << 24,
+            _ => 4u32 << 24,
+        };
+
+        let max_w = (self.pipes[pipe].mode.hdisplay as u32).max(1);
+        let max_h = (self.pipes[pipe].mode.vdisplay as u32).max(1);
+        let src_w = lp.src_w.min(lp.width).max(2);
+        let src_h = lp.src_h.min(lp.height).max(2);
+        let dst_x = lp.dst_x.max(0) as u32;
+        let dst_y = lp.dst_y.max(0) as u32;
+        let dst_w = lp.dst_w.min(max_w.saturating_sub(dst_x)).max(2);
+        let dst_h = lp.dst_h.min(max_h.saturating_sub(dst_y)).max(2);
+
+        let mut color_ctl = PLANE_COLOR_PLANE_GAMMA_DISABLE;
+        if is_yuv {
+            color_ctl |= match lp.color_encoding {
+                1 => PLANE_COLOR_CSC_YUV709_TO_RGB,
+                2 => PLANE_COLOR_CSC_YUV2020_TO_RGB,
+                _ => PLANE_COLOR_CSC_YUV601_TO_RGB,
+            };
+            if lp.color_range == 1 {
+                color_ctl |= PLANE_COLOR_YUV_RANGE_CORRECTION_DISABLE;
+            }
+        } else if lp.format == FORMAT_ARGB8888 {
+            color_ctl |= match lp.blend_mode {
+                0 => PLANE_COLOR_ALPHA_SW_PREMULTIPLY,
+                1 => PLANE_COLOR_ALPHA_HW_PREMULTIPLY,
+                _ => PLANE_COLOR_ALPHA_DISABLE,
+            };
+        }
+
+        // Enable Gen12 Pipe Scaler 1 if overlay destination differs from source dimensions.
+        let need_scale = dst_w != src_w || dst_h != src_h;
+        let ps_off = pipe * 0x800;
+        if need_scale {
+            self.wr(PS_CTRL_1A + ps_off, PS_SCALER_EN | PS_BINDING_PLANE_2);
+            self.wr(PS_VPHASE_1A + ps_off, 0);
+            self.wr(PS_HPHASE_1A + ps_off, 0);
+            self.wr(PS_WIN_POS_1A + ps_off, (dst_x << 16) | dst_y);
+            self.wr(PS_WIN_SZ_1A + ps_off, (dst_w << 16) | dst_h);
+        } else {
+            self.wr(PS_CTRL_1A + ps_off, 0);
+            self.wr(PS_WIN_SZ_1A + ps_off, 0);
+        }
+
+        if is_planar {
+            let y_w = (src_w & !1).max(2);
+            let y_h = (src_h & !1).max(2);
+            let uv_w = (y_w / 2).max(1);
+            let uv_h = (y_h / 2).max(1);
+            let y_stride = lp.pitch.div_ceil(stride_unit).max(1);
+            let uv_pitch = if lp.aux_pitch > 0 { lp.aux_pitch } else { lp.pitch };
+            let uv_stride = uv_pitch.div_ceil(stride_unit).max(1);
+            let y_surf = main_base.wrapping_add(lp.offset) & !0xfff;
+            let uv_surf = aux_base.wrapping_add(lp.aux_offset) & !0xfff;
+
+            // Linked Plane 6 carries the full-resolution Y plane (`PLANE_CTL_YUV420_Y_PLANE`).
+            let y_ctl = (1u32 << 31) | fmt_bits | PLANE_CTL_YUV420_Y_PLANE | (tile_bits & !PLANE_CTL_RENDER_DECOMPRESSION_ENABLE);
+            self.wr(pipe_reg(PLANE_STRIDE_6_A, pipe), y_stride);
+            self.wr(pipe_reg(PLANE_POS_6_A, pipe), 0);
+            self.wr(pipe_reg(PLANE_SIZE_6_A, pipe), ((y_h - 1) << 16) | (y_w - 1));
+            self.wr(pipe_reg(PLANE_OFFSET_6_A, pipe), ((lp.src_y & !1) << 16) | (lp.src_x & !1));
+            self.wr(pipe_reg(PLANE_COLOR_CTL_6_A, pipe), PLANE_COLOR_PLANE_GAMMA_DISABLE);
+            self.wr(pipe_reg(PLANE_CTL_6_A, pipe), y_ctl);
+            self.wr(pipe_reg(PLANE_SURF_6_A, pipe), y_surf);
+
+            // Overlay Plane 2 (HDR plane with CUS) carries the half-resolution UV plane.
+            let uv_ctl = (1u32 << 31) | fmt_bits | (tile_bits & !PLANE_CTL_RENDER_DECOMPRESSION_ENABLE);
+            let cus_ctl = PLANE_CUS_ENABLE
+                | PLANE_CUS_Y_PLANE_6_ICL
+                | PLANE_CUS_VPHASE_SIGN_NEGATIVE
+                | PLANE_CUS_VPHASE_0_25;
+            self.wr(pipe_reg(PLANE_STRIDE_2_A, pipe), uv_stride);
+            self.wr(
+                pipe_reg(PLANE_POS_2_A, pipe),
+                if need_scale { 0 } else { (dst_y << 16) | dst_x },
+            );
+            self.wr(pipe_reg(PLANE_SIZE_2_A, pipe), ((uv_h - 1) << 16) | (uv_w - 1));
+            self.wr(pipe_reg(PLANE_OFFSET_2_A, pipe), ((lp.src_y / 2) << 16) | (lp.src_x / 2));
+            self.wr(pipe_reg(PLANE_AUX_DIST_2_A, pipe), 0);
+            self.wr(pipe_reg(PLANE_CUS_CTL_2_A, pipe), cus_ctl);
+            self.wr(pipe_reg(PLANE_COLOR_CTL_2_A, pipe), color_ctl);
+            self.wr(pipe_reg(PLANE_CTL_2_A, pipe), uv_ctl);
+            self.wr(pipe_reg(PLANE_SURF_2_A, pipe), uv_surf);
+        } else {
+            // Ensure linked Y plane 6 and CUS are off for single-plane RGB/YUYV overlay.
+            self.wr(pipe_reg(PLANE_CTL_6_A, pipe), 0);
+            self.wr(pipe_reg(PLANE_SURF_6_A, pipe), 0);
+            self.wr(pipe_reg(PLANE_CUS_CTL_2_A, pipe), 0);
+
+            let stride_units = lp.pitch.div_ceil(stride_unit).max(1);
+            let main_surf = main_base.wrapping_add(lp.offset) & !0xfff;
+            let aux_dist = if is_ccs {
+                let aux_surf = aux_base.wrapping_add(lp.aux_offset) & !0xfff;
+                aux_surf.wrapping_sub(main_surf) & !0xfff
+            } else {
+                0
+            };
+            let ctl = (1u32 << 31) | fmt_bits | tile_bits;
+            self.wr(pipe_reg(PLANE_STRIDE_2_A, pipe), stride_units);
+            self.wr(
+                pipe_reg(PLANE_POS_2_A, pipe),
+                if need_scale { 0 } else { (dst_y << 16) | dst_x },
+            );
+            self.wr(pipe_reg(PLANE_SIZE_2_A, pipe), ((src_h - 1) << 16) | (src_w - 1));
+            self.wr(pipe_reg(PLANE_OFFSET_2_A, pipe), (lp.src_y << 16) | lp.src_x);
+            self.wr(pipe_reg(PLANE_AUX_DIST_2_A, pipe), aux_dist);
+            self.wr(pipe_reg(PLANE_COLOR_CTL_2_A, pipe), color_ctl);
+            self.wr(pipe_reg(PLANE_CTL_2_A, pipe), ctl);
+            self.wr(pipe_reg(PLANE_SURF_2_A, pipe), main_surf);
+        }
+
+        if self.pipes[pipe].vrr_enabled {
+            self.wr(pipe_reg(TRANS_PUSH_A, pipe), TRANS_PUSH_EN | TRANS_PUSH_SEND);
+        }
+
+        let prev = self.pipes[pipe].active_overlay_bo.replace(lp.bo.clone());
+        self.pipes[pipe].prev_overlay_bo = prev;
+        let prev_aux = core::mem::replace(&mut self.pipes[pipe].active_overlay_aux_bo, lp.aux_bo.clone());
+        self.pipes[pipe].prev_overlay_aux_bo = prev_aux;
+        Ok(())
+    }
+
+    fn disable_overlay(&mut self, pipe: usize) {
+        let was_active = self.pipes[pipe].overlay_active;
+        let ps_off = pipe * 0x800;
+        self.wr(PS_CTRL_1A + ps_off, 0);
+        self.wr(PS_WIN_SZ_1A + ps_off, 0);
+        self.wr(pipe_reg(PLANE_CUS_CTL_2_A, pipe), 0);
+        self.wr(pipe_reg(PLANE_CTL_2_A, pipe), 0);
+        self.wr(pipe_reg(PLANE_SURF_2_A, pipe), 0);
+        self.wr(pipe_reg(PLANE_CTL_6_A, pipe), 0);
+        self.wr(pipe_reg(PLANE_SURF_6_A, pipe), 0);
+        self.pipes[pipe].overlay_active = false;
+        self.pipes[pipe].overlay_planar = false;
+        self.pipes[pipe].active_overlay_bo = None;
+        self.pipes[pipe].active_overlay_aux_bo = None;
+        if was_active && self.pipes[pipe].enabled {
+            self.program_pipe_watermarks_and_ddb(pipe);
+            let pri_surf = self.rd(pipe_reg(PLANE_SURF_1_A, pipe));
+            if pri_surf != 0 {
+                self.wr(pipe_reg(PLANE_SURF_1_A, pipe), pri_surf);
+            }
+        }
     }
 
     fn program_cursor(&mut self, pipe: usize, lc: &LastCursor) -> Result {
@@ -2576,11 +3229,15 @@ impl DisplayBridge {
                     );
                     let mode = d.pipes[pipe].mode;
                     let lp = d.pipes[pipe].last_plane.clone();
+                    let lo = d.pipes[pipe].last_overlay.clone();
                     let lc = d.pipes[pipe].last_cursor.clone();
                     d.disable_pipe(pipe);
                     d.enable_tc_dp_pipe(pipe, tc, &mode);
                     if let Some(lp) = lp {
                         let _ = d.program_plane(pipe, &lp);
+                    }
+                    if let Some(lo) = lo {
+                        let _ = d.program_overlay(pipe, &lo);
                     }
                     if let Some(lc) = lc {
                         let _ = d.program_cursor(pipe, &lc);
@@ -2621,6 +3278,9 @@ impl DisplayBridge {
                         }
                         if d.pipes[p].enabled {
                             let _ = d.program_plane(p, &lp);
+                            if let Some(lo) = d.pipes[p].last_overlay.clone() {
+                                let _ = d.program_overlay(p, &lo);
+                            }
                             if let Some(lc) = d.pipes[p].last_cursor.clone() {
                                 let _ = d.program_cursor(p, &lc);
                             }
@@ -2656,8 +3316,16 @@ impl DisplayBridge {
         let mut guard = self.inner.lock();
         if let Some(mut d) = guard.take() {
             for p in 0..NUM_PIPES {
+                let ps_off = p * 0x800;
+                d.wr(PS_CTRL_1A + ps_off, 0);
+                d.wr(PS_WIN_SZ_1A + ps_off, 0);
                 d.wr(pipe_reg(CUR_CTL_A, p), 0);
                 d.wr(pipe_reg(CUR_BASE_A, p), 0);
+                d.wr(pipe_reg(PLANE_CUS_CTL_2_A, p), 0);
+                d.wr(pipe_reg(PLANE_CTL_2_A, p), 0);
+                d.wr(pipe_reg(PLANE_SURF_2_A, p), 0);
+                d.wr(pipe_reg(PLANE_CTL_6_A, p), 0);
+                d.wr(pipe_reg(PLANE_SURF_6_A, p), 0);
                 d.wr(pipe_reg(PLANE_CTL_1_A, p), 0);
                 d.wr(pipe_reg(PLANE_SURF_1_A, p), 0);
             }
@@ -2666,7 +3334,14 @@ impl DisplayBridge {
             for p in 0..NUM_PIPES {
                 d.pipes[p].active_bo = None;
                 d.pipes[p].prev_bo = None;
+                d.pipes[p].active_aux_bo = None;
+                d.pipes[p].prev_aux_bo = None;
                 d.pipes[p].last_plane = None;
+                d.pipes[p].active_overlay_bo = None;
+                d.pipes[p].prev_overlay_bo = None;
+                d.pipes[p].active_overlay_aux_bo = None;
+                d.pipes[p].prev_overlay_aux_bo = None;
+                d.pipes[p].last_overlay = None;
                 d.pipes[p].active_cursor_bo = None;
                 d.pipes[p].prev_cursor_bo = None;
                 d.pipes[p].last_cursor = None;
@@ -2764,6 +3439,10 @@ impl DisplayCallbacks for DisplayBridge {
             Some(p) => {
                 let lp = LastPlane {
                     bo: ARef::from(p.obj),
+                    aux_bo: p.aux_obj.map(ARef::from),
+                    offset: p.offset,
+                    aux_offset: p.aux_offset,
+                    aux_pitch: p.aux_pitch,
                     width: p.width,
                     height: p.height,
                     pitch: p.pitch,
@@ -2771,8 +3450,15 @@ impl DisplayCallbacks for DisplayBridge {
                     modifier: p.modifier,
                     src_x: p.src_x,
                     src_y: p.src_y,
+                    src_w: p.src_w,
+                    src_h: p.src_h,
+                    dst_x: p.dst_x,
+                    dst_y: p.dst_y,
                     dst_w: p.dst_w,
                     dst_h: p.dst_h,
+                    color_encoding: p.color_encoding,
+                    color_range: p.color_range,
+                    blend_mode: p.blend_mode,
                 };
                 if d.program_plane(pipe, &lp).is_ok() {
                     d.pipes[pipe].last_plane = Some(lp);
@@ -2782,7 +3468,50 @@ impl DisplayCallbacks for DisplayBridge {
                 d.wr(pipe_reg(PLANE_CTL_1_A, pipe), 0);
                 d.wr(pipe_reg(PLANE_SURF_1_A, pipe), 0);
                 d.pipes[pipe].active_bo = None;
+                d.pipes[pipe].active_aux_bo = None;
                 d.pipes[pipe].last_plane = None;
+            }
+        }
+    }
+
+    fn update_overlay(&self, pipe: usize, plane: Option<ScanoutPlane<'_, Bo>>) {
+        if pipe >= NUM_PIPES {
+            return;
+        }
+        let mut guard = self.inner.lock();
+        let Some(d) = (&mut *guard).as_mut() else { return };
+        match plane {
+            Some(p) => {
+                let lp = LastPlane {
+                    bo: ARef::from(p.obj),
+                    aux_bo: p.aux_obj.map(ARef::from),
+                    offset: p.offset,
+                    aux_offset: p.aux_offset,
+                    aux_pitch: p.aux_pitch,
+                    width: p.width,
+                    height: p.height,
+                    pitch: p.pitch,
+                    format: p.format,
+                    modifier: p.modifier,
+                    src_x: p.src_x,
+                    src_y: p.src_y,
+                    src_w: p.src_w,
+                    src_h: p.src_h,
+                    dst_x: p.dst_x,
+                    dst_y: p.dst_y,
+                    dst_w: p.dst_w,
+                    dst_h: p.dst_h,
+                    color_encoding: p.color_encoding,
+                    color_range: p.color_range,
+                    blend_mode: p.blend_mode,
+                };
+                if d.program_overlay(pipe, &lp).is_ok() {
+                    d.pipes[pipe].last_overlay = Some(lp);
+                }
+            }
+            None => {
+                d.disable_overlay(pipe);
+                d.pipes[pipe].last_overlay = None;
             }
         }
     }
@@ -2813,6 +3542,30 @@ impl DisplayCallbacks for DisplayBridge {
         }
     }
 
+    fn set_degamma_lut(&self, pipe: usize, lut: Option<&[u16; 33]>) {
+        if pipe >= NUM_PIPES {
+            return;
+        }
+        let mut guard = self.inner.lock();
+        let Some(d) = (&mut *guard).as_mut() else { return };
+        d.pipes[pipe].degamma_lut = lut.and_then(|t| KBox::new(*t, GFP_KERNEL).ok());
+        if d.pipes[pipe].enabled {
+            d.apply_degamma_lut(pipe, lut);
+        }
+    }
+
+    fn set_ctm(&self, pipe: usize, ctm: Option<&[u64; 9]>) {
+        if pipe >= NUM_PIPES {
+            return;
+        }
+        let mut guard = self.inner.lock();
+        let Some(d) = (&mut *guard).as_mut() else { return };
+        d.pipes[pipe].ctm = ctm.and_then(|m| KBox::new(*m, GFP_KERNEL).ok());
+        if d.pipes[pipe].enabled {
+            d.apply_ctm(pipe, ctm);
+        }
+    }
+
     fn set_gamma_lut(&self, pipe: usize, lut: Option<&[u32; 256]>) {
         if pipe >= NUM_PIPES {
             return;
@@ -2823,6 +3576,38 @@ impl DisplayCallbacks for DisplayBridge {
         if d.pipes[pipe].enabled {
             d.apply_gamma_lut(pipe, lut);
         }
+    }
+
+    fn set_hdr_metadata(&self, pipe: usize, payload: Option<&[u8; 26]>) {
+        if pipe >= NUM_PIPES {
+            return;
+        }
+        let mut guard = self.inner.lock();
+        let Some(d) = (&mut *guard).as_mut() else { return };
+        d.pipes[pipe].hdr_metadata = payload.copied();
+        if d.pipes[pipe].enabled {
+            d.apply_hdr_metadata(pipe, payload);
+        }
+    }
+
+    fn set_vrr(&self, pipe: usize, enabled: bool) {
+        if pipe >= NUM_PIPES {
+            return;
+        }
+        let mut guard = self.inner.lock();
+        let Some(d) = (&mut *guard).as_mut() else { return };
+        d.pipes[pipe].vrr_enabled = enabled;
+        if d.pipes[pipe].enabled {
+            d.apply_vrr(pipe, enabled);
+        }
+    }
+
+    fn vrr_range(&self, pipe: usize) -> Option<(u16, u16)> {
+        if pipe >= NUM_PIPES {
+            return None;
+        }
+        let guard = self.inner.lock();
+        (&*guard).as_ref().and_then(|d| d.pipes[pipe].vrr_range)
     }
 
     fn enable_vblank(&self, pipe: usize) -> Result {

@@ -205,6 +205,7 @@ impl File {
             | uapi::I915_PARAM_HAS_BSD
             | uapi::I915_PARAM_HAS_VEBOX
             | uapi::I915_PARAM_HAS_PAGEFLIPPING
+            | uapi::I915_PARAM_HAS_OVERLAY
             | uapi::I915_PARAM_HAS_RELAXED_FENCING
             | uapi::I915_PARAM_HAS_LLC
             | uapi::I915_PARAM_HAS_WAIT_TIMEOUT
@@ -245,7 +246,6 @@ impl File {
             | uapi::I915_PARAM_HAS_EXEC_SUBMIT_FENCE
             | uapi::I915_PARAM_HAS_USERPTR_PROBE
             | uapi::I915_PARAM_NUM_FENCES_AVAIL
-            | uapi::I915_PARAM_HAS_OVERLAY
             | uapi::I915_PARAM_HAS_WT => 0,
             _ if req.param == PARAM_SELF_CHECK => {
                 reg.engine.lock().self_check()?;
