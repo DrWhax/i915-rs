@@ -83,7 +83,18 @@ impl irq::ThreadedHandler for Interrupt<'_> {
     }
 
     fn handle_threaded(&self) -> irq::IrqReturn {
-        if self.signals.take_hotplug() {
+        let (hotplug, underrun_mask, tc_hpd_ctl) = self.signals.take_display_events();
+        if underrun_mask != 0 {
+            if let Some(kms) = &self.kms {
+                kms.callbacks().log_underrun(underrun_mask);
+            }
+        }
+        if tc_hpd_ctl != 0 {
+            if let Some(kms) = &self.kms {
+                kms.callbacks().log_tc_hpd(tc_hpd_ctl);
+            }
+        }
+        if hotplug {
             if let Some(kms) = &self.kms {
                 kms.notify_hotplug();
             }

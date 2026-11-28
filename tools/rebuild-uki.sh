@@ -169,7 +169,7 @@ if [ "$BUILD_VA" -eq 1 ]; then
     echo ""
     echo "[3b/6] Building and installing pure-Rust VA-API driver ..."
     cargo build --release --manifest-path "$REPO_DIR/va/Cargo.toml"
-    run_sudo install -Dm755 "$REPO_DIR/target/release/libi915_vdec_va.so" /usr/lib/dri/i915_vdec_drv_video.so
+    run_sudo install -Dm755 "$REPO_DIR/target/release/libi915_vdec_drv_video.so" /usr/lib/dri/i915_vdec_drv_video.so
 fi
 
 echo ""

@@ -87,9 +87,19 @@ const CURSOR_SLOTS: [[u32; 2]; NUM_PIPES] = [
 ];
 const CURSOR_SLOT_BYTES: usize = 512 << 10;
 
-// Power wells, DBUF slices, CDCLK, PCODE mailbox, & clocks.
+// Power wells, DBUF slices, MBUS/IPC, DC state, CDCLK, PCODE mailbox, & clocks.
+const DISP_ARB_CTL2: usize = 0x45004;
+const DISP_IPC_ENABLE: u32 = 1 << 3;
 const DBUF_CTL_S0: usize = 0x45008;
 const DBUF_CTL_S1: usize = 0x44fe8;
+const DBUF_TRACKER_STATE_SERVICE_MASK: u32 = 0x1f << 19;
+const DBUF_TRACKER_STATE_SERVICE_8: u32 = 8 << 19;
+const MBUS_ABOX0_CTL: usize = 0x45038;
+const MBUS_ABOX1_CTL: usize = 0x45048;
+const MBUS_ABOX2_CTL: usize = 0x4504c;
+const MBUS_ABOX_CTL_MASK: u32 = (0x3 << 20) | (0xf << 16) | (0x1f << 8) | 0x1f;
+const MBUS_ABOX_CTL_TGL: u32 = (1 << 20) | (1 << 16) | (16 << 8) | 16;
+const DC_STATE_EN: usize = 0x45504;
 const PWR_WELL_CTL2: usize = 0x45404;
 const ICL_PWR_WELL_CTL_AUX2: usize = 0x45444;
 const ICL_PWR_WELL_CTL_DDI2: usize = 0x45454;
@@ -111,6 +121,7 @@ const GEN6_PCODE_DATA: usize = 0x138128;
 const GEN6_PCODE_DATA1: usize = 0x13812c;
 const GEN9_PCODE_READ_MEM_LATENCY: u32 = 0x6;
 const SKL_PCODE_CDCLK_CONTROL: u32 = 0x7;
+const GEN12_PCODE_READ_SAGV_BLOCK_TIME_US: u32 = 0x23;
 const TGL_PCODE_TCCOLD: u32 = 0x26;
 
 // Display, DE HPD (TC), & PCH hotplug interrupts.
@@ -126,6 +137,7 @@ pub(crate) const GEN8_DE_PIPE_IMR_BASE: usize = 0x44404;
 pub(crate) const GEN8_DE_PIPE_IIR_BASE: usize = 0x44408;
 pub(crate) const GEN8_DE_PIPE_IER_BASE: usize = 0x4440c;
 pub(crate) const GEN8_PIPE_VBLANK: u32 = 1 << 0;
+pub(crate) const GEN8_PIPE_FIFO_UNDERRUN: u32 = 1 << 31;
 pub(crate) const GEN11_DE_HPD_ISR: usize = 0x44470;
 pub(crate) const GEN11_DE_HPD_IMR: usize = 0x44474;
 pub(crate) const GEN11_DE_HPD_IIR: usize = 0x44478;
@@ -548,6 +560,7 @@ struct DisplayInner {
     pwm_duty: u32,
     cached_edp_edid: Option<[u8; 128]>,
     wm_latency_us: [u16; 8],
+    sagv_block_time_us: u32,
     audio_freq_cntrl: u32,
     audio_rate: [i32; NUM_PIPES],
 }
@@ -659,7 +672,15 @@ impl DisplayInner {
             }
             self.ensure_cdclk_for(533_250);
         }
-        // Read hardware DRAM watermark latencies from PCODE (`GEN9_PCODE_READ_MEM_LATENCY`).
+        // Disable DC5/DC6/DC9 states so DMC never powers down display wells behind us.
+        let dc = self.rd(DC_STATE_EN);
+        self.wr(DC_STATE_EN, dc & !0x0f);
+        // Gen12 Tiger Lake core display arbiter setup (`icl_display_core_init`):
+        // - DBUF tracker state service = 8 on both slices (`gen12_dbuf_slices_config`)
+        // - MBUS ABOX0/1/2 credits (`icl_mbus_init`)
+        // - Isochronous Priority Control (`DISP_IPC_ENABLE`) so transition WMs work
+        self.init_gen12_mbus_and_ipc();
+        // Read hardware DRAM watermark latencies & SAGV block time from PCODE.
         self.read_wm_latencies();
         // Preserve BIOS AUD_FREQ_CNTRL unless it holds the known-broken TGL value (0x9010).
         let aud_init = self.rd(AUD_FREQ_CNTRL);
@@ -672,7 +693,35 @@ impl DisplayInner {
         self.enable_hpd_irqs();
     }
 
-    /// Reads Gen12 memory watermark latencies (levels 0..7, in microseconds) from PCODE.
+    /// Programs Tiger Lake `MBUS_ABOX_CTL(0..2)` credits, `DBUF_CTL_S0/S1` tracker
+    /// service = 8, and `DISP_ARB_CTL2` IPC enable (exact Linux `icl_display_core_init`).
+    fn init_gen12_mbus_and_ipc(&self) {
+        for reg in [DBUF_CTL_S0, DBUF_CTL_S1] {
+            let cur = self.rd(reg);
+            self.wr(reg, (cur & !DBUF_TRACKER_STATE_SERVICE_MASK) | DBUF_TRACKER_STATE_SERVICE_8);
+        }
+        for reg in [MBUS_ABOX0_CTL, MBUS_ABOX1_CTL, MBUS_ABOX2_CTL] {
+            let cur = self.rd(reg);
+            self.wr(reg, (cur & !MBUS_ABOX_CTL_MASK) | MBUS_ABOX_CTL_TGL);
+        }
+        let arb2 = self.rd(DISP_ARB_CTL2);
+        self.wr(DISP_ARB_CTL2, arb2 | DISP_IPC_ENABLE);
+    }
+
+    /// Arms the FIFO underrun interrupt on `pipe` so any starvation is logged in `dmesg`.
+    fn arm_pipe_underrun_irq(&self, pipe: usize) {
+        if pipe >= NUM_PIPES {
+            return;
+        }
+        let off = pipe * 0x10;
+        self.wr(GEN8_DE_PIPE_IIR_BASE + off, GEN8_PIPE_FIFO_UNDERRUN);
+        let ier = self.rd(GEN8_DE_PIPE_IER_BASE + off) | GEN8_PIPE_FIFO_UNDERRUN;
+        self.wr(GEN8_DE_PIPE_IER_BASE + off, ier);
+        let imr = self.rd(GEN8_DE_PIPE_IMR_BASE + off) & !GEN8_PIPE_FIFO_UNDERRUN;
+        self.wr(GEN8_DE_PIPE_IMR_BASE + off, imr);
+    }
+
+    /// Reads Gen12 memory watermark latencies (levels 0..7) and SAGV block time from PCODE.
     fn read_wm_latencies(&mut self) {
         const FALLBACK: [u16; 8] = [4, 15, 30, 50, 75, 100, 120, 150];
         let mut lat = [0u16; 8];
@@ -711,6 +760,19 @@ impl DisplayInner {
             }
             self.wm_latency_us = lat;
         }
+        self.sagv_block_time_us = self
+            .pcode_rw(GEN12_PCODE_READ_SAGV_BLOCK_TIME_US, 0, 0)
+            .map(|(v, _)| v.min(500))
+            .unwrap_or(30);
+        dev_info!(
+            self.pdev(),
+            "Gen12 display WM latencies={}us..{}us sagv_block={}us abox0={:#x} ipc={:#x}\n",
+            self.wm_latency_us[0],
+            self.wm_latency_us[7],
+            self.sagv_block_time_us,
+            self.rd(MBUS_ABOX0_CTL),
+            self.rd(DISP_ARB_CTL2),
+        );
     }
 
     fn enable_hpd_irqs(&self) {
@@ -1349,26 +1411,20 @@ impl DisplayInner {
         //       so 4K@60 Y-tiled has 2x FIFO depth (250+ us of buffered scanlines).
         //     * When Pipe D is active: Pipe C (1024..1535) & Pipe D (1536..2047) split Slice 1.
         let (pri_ddb, cur_ddb, pri_blocks) = if pipe < 2 {
-            let s0 = self.rd(DBUF_CTL_S0);
-            if (s0 & (1 << 30)) == 0 {
-                self.wr(DBUF_CTL_S0, s0 | (1 << 31));
-                let _ = self.wait_bits(DBUF_CTL_S0, 1 << 30, 1 << 30, 10);
-            }
+            let s0 = (self.rd(DBUF_CTL_S0) & !DBUF_TRACKER_STATE_SERVICE_MASK)
+                | DBUF_TRACKER_STATE_SERVICE_8;
+            self.wr(DBUF_CTL_S0, s0 | (1 << 31));
+            let _ = self.wait_bits(DBUF_CTL_S0, 1 << 30, 1 << 30, 10);
             if pipe == 0 {
                 (0x01ef_0000u32, 0x01ff_01f0u32, 496u32)
             } else {
                 (0x03ef_0200u32, 0x03ff_03f0u32, 496u32)
             }
         } else {
-            let s0_tracker = self.rd(DBUF_CTL_S0) & (0x7 << 16);
-            let mut s1 = self.rd(DBUF_CTL_S1);
-            if (s1 & (0x7 << 16)) == 0 && s0_tracker != 0 {
-                s1 |= s0_tracker;
-            }
-            if (s1 & (1 << 30)) == 0 || (self.rd(DBUF_CTL_S1) & (0x7 << 16)) == 0 {
-                self.wr(DBUF_CTL_S1, s1 | (1 << 31));
-                let _ = self.wait_bits(DBUF_CTL_S1, 1 << 30, 1 << 30, 10);
-            }
+            let s1 = (self.rd(DBUF_CTL_S1) & !DBUF_TRACKER_STATE_SERVICE_MASK)
+                | DBUF_TRACKER_STATE_SERVICE_8;
+            self.wr(DBUF_CTL_S1, s1 | (1 << 31));
+            let _ = self.wait_bits(DBUF_CTL_S1, 1 << 30, 1 << 30, 10);
             if pipe == 2 && !self.pipes[3].enabled {
                 (0x07ef_0400u32, 0x07ff_07f0u32, 1008u32)
             } else if pipe == 2 {
@@ -1381,9 +1437,10 @@ impl DisplayInner {
         self.wr(pipe_reg(CUR_BUF_CFG_A, pipe), cur_ddb);
 
         // Compute Intel Gen12 Y-tiled (`min_scanlines = 4`, 4 B/px) primary watermarks
-        // from the active mode and PCODE latencies (`skl_compute_plane_wm` formula).
-        // Sizing for worst-case Y-tiled guarantees linear, X-tiled, and Y-tiled planes
-        // never under-provision DBUF bursts (e.g. 4K@60 Y-tiled needs >= 121 blocks for WM0).
+        // from the active mode, PCODE latencies, and Tiger Lake SAGV block time
+        // (`tgl_compute_sagv_wm` / `use_sagv_wm`: on Gen12 without HW SAGV WM regs,
+        // WM0 must absorb `wm_latency_us[0] + sagv_block_time_us` so DRAM frequency
+        // transitions never starve high-bandwidth pipes like 4K@60).
         let mode = &self.pipes[pipe].mode;
         let hdisp = (mode.hdisplay as u32).max(640);
         let htot = (mode.htotal as u32).max(hdisp + 16);
@@ -1391,6 +1448,24 @@ impl DisplayInner {
         let blocks_per_line = (hdisp * 4).div_ceil(512).max(1);
         let y_min_lines = 4u32;
         let y_tile_min = y_min_lines * blocks_per_line;
+
+        let calc_level = |lat_us: u32, prev_b: u32, prev_l: u32| -> Option<(u32, u32)> {
+            let raw_lines = ((lat_us as u64) * (clk_khz as u64)).div_ceil((htot as u64) * 1000).max(1) as u32;
+            let y_lines = raw_lines.div_ceil(y_min_lines) * y_min_lines;
+            let blocks = (y_lines * blocks_per_line + 1).max(prev_b);
+            let lines = y_lines.max(prev_l);
+            let extra_lines = if (lines % y_min_lines) == 0 {
+                y_min_lines
+            } else {
+                y_min_lines * 2 - (lines % y_min_lines)
+            };
+            let min_ddb_alloc = ((lines + extra_lines) * blocks_per_line).max(blocks) + 1;
+            if lines <= 31 && min_ddb_alloc <= pri_blocks && blocks < pri_blocks {
+                Some((blocks, lines))
+            } else {
+                None
+            }
+        };
 
         let wm_base = pipe_reg(PLANE_WM_1_A_0, pipe);
         let mut prev_blocks = 0u32;
@@ -1403,18 +1478,14 @@ impl DisplayInner {
                 wm_regs[level] = 0;
                 continue;
             }
-            let lat_eff = lat_us.max(4) as u64;
-            let raw_lines = (lat_eff * (clk_khz as u64)).div_ceil((htot as u64) * 1000).max(1) as u32;
-            let y_lines = raw_lines.div_ceil(y_min_lines) * y_min_lines;
-            let blocks = (y_lines * blocks_per_line + 1).max(prev_blocks);
-            let lines = y_lines.max(prev_lines);
-            let extra_lines = if (lines % y_min_lines) == 0 {
-                y_min_lines
+            // Level 0 uses SAGV-aware latency if it fits in our DDB allocation.
+            let chosen = if level == 0 && self.sagv_block_time_us > 0 {
+                calc_level(lat_us.max(4) + self.sagv_block_time_us, 0, 0)
+                    .or_else(|| calc_level(lat_us.max(4), 0, 0))
             } else {
-                y_min_lines * 2 - (lines % y_min_lines)
+                calc_level(lat_us.max(4), prev_blocks, prev_lines)
             };
-            let min_ddb_alloc = ((lines + extra_lines) * blocks_per_line).max(blocks) + 1;
-            if lines <= 31 && min_ddb_alloc <= pri_blocks && blocks < pri_blocks {
+            if let Some((blocks, lines)) = chosen {
                 wm_regs[level] = (1u32 << 31) | ((lines & 0x1fff) << 14) | (blocks & 0xfff);
                 prev_blocks = blocks;
                 prev_lines = lines;
@@ -2101,6 +2172,7 @@ impl DisplayInner {
         let _ = self.wait_bits(pipe_reg(TRANS_CONF_A, pipe), 1 << 30, 1 << 30, 50);
 
         self.pipes[pipe].enabled = true;
+        self.arm_pipe_underrun_irq(pipe);
         if self.pipes[pipe].has_audio {
             self.enable_pipe_audio(pipe);
         } else {
@@ -2416,6 +2488,7 @@ impl DisplayBridge {
             pwm_duty: 45_714,
             cached_edp_edid: None,
             wm_latency_us: [4, 15, 30, 50, 75, 100, 120, 150],
+            sagv_block_time_us: 30,
             audio_freq_cntrl: AUD_FREQ_GEN12,
             audio_rate: [0; NUM_PIPES],
         };
@@ -2457,12 +2530,75 @@ impl DisplayBridge {
         }
     }
 
+    /// Logs a display FIFO underrun reported by hard-IRQ (called in threaded-IRQ context).
+    pub(crate) fn log_underrun(&self, pipe_mask: u8) {
+        let guard = self.inner.lock();
+        if let Some(d) = (&*guard).as_ref() {
+            dev_warn!(
+                d.pdev(),
+                "Display FIFO underrun on pipe mask {:#x} (dbuf0={:#x} dbuf1={:#x} abox0={:#x} abox1={:#x} arb2={:#x})\n",
+                pipe_mask,
+                d.rd(DBUF_CTL_S0),
+                d.rd(DBUF_CTL_S1),
+                d.rd(MBUS_ABOX0_CTL),
+                d.rd(MBUS_ABOX1_CTL),
+                d.rd(DISP_ARB_CTL2),
+            );
+        }
+    }
+
+    /// Logs a Type-C HPD interrupt and checks/retrains active TC DP links if sync was lost.
+    pub(crate) fn log_tc_hpd(&self, tc_hpd_ctl: u32) {
+        let mut guard = self.inner.lock();
+        let Some(d) = (&mut *guard).as_mut() else {
+            return;
+        };
+        dev_info!(d.pdev(), "TC HPD event: ctl={:#x}\n", tc_hpd_ctl);
+        for tc in 0..2usize {
+            let pipe = 2 + tc;
+            if !d.pipes[pipe].enabled || !d.tc_port_connected(tc) {
+                continue;
+            }
+            let aux_ctl = DP_AUX_CTL_TC1 + tc * 0x100;
+            let mut st = [0u8; 6];
+            if d.dpcd_read_ch(aux_ctl, 0x202, &mut st) {
+                let aligned = (st[2] & 0x01) != 0;
+                let lanes_ok = (st[0] & 0x77) == 0x77;
+                if !aligned || !lanes_ok {
+                    dev_warn!(
+                        d.pdev(),
+                        "DP-{} (TC{}) link lost on HPD (dpcd={:02x},{:02x},{:02x}); retraining\n",
+                        tc + 1,
+                        tc + 1,
+                        st[0],
+                        st[1],
+                        st[2],
+                    );
+                    let mode = d.pipes[pipe].mode;
+                    let lp = d.pipes[pipe].last_plane.clone();
+                    let lc = d.pipes[pipe].last_cursor.clone();
+                    d.disable_pipe(pipe);
+                    d.enable_tc_dp_pipe(pipe, tc, &mode);
+                    if let Some(lp) = lp {
+                        let _ = d.program_plane(pipe, &lp);
+                    }
+                    if let Some(lc) = lc {
+                        let _ = d.program_cursor(pipe, &lc);
+                    }
+                }
+            }
+        }
+    }
+
     /// Restores active display pipes (`eDP-1`, `HDMI-A-1`, `DP-1` USB-C) and HPD after S0ix/S3 resume.
     pub(crate) fn resume(&self) {
         let mut restored = [false; NUM_PIPES];
         {
             let mut guard = self.inner.lock();
             if let Some(d) = (&mut *guard).as_mut() {
+                let dc = d.rd(DC_STATE_EN);
+                d.wr(DC_STATE_EN, dc & !0x0f);
+                d.init_gen12_mbus_and_ipc();
                 d.enable_hpd_irqs();
                 // Proactively raise CDCLK before enabling any pipes if any restored mode needs >340 MHz.
                 let max_clk = d

@@ -35,7 +35,9 @@ unsafe impl Send for State {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for State {}
 
-const VENDOR: &std::ffi::CStr = c"i915-vdec VA driver (Rust)";
+// Prefix with "Intel iHD driver" so Chromium/Brave's VaapiWrapper accepts this
+// driver while still identifying i915-vdec (Rust) in diagnostics.
+const VENDOR: &std::ffi::CStr = c"Intel iHD driver - i915-vdec VA driver (Rust)";
 
 /// Runs `f` with the driver locked and turns its result into a VA status.
 /// A panic becomes an error: it must not unwind into C.

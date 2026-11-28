@@ -8,10 +8,14 @@ tree=$1
 here=$(cd "$(dirname "$0")" && pwd)
 drm=$tree/drivers/gpu/drm
 [ -f "$drm/Kconfig" ] || { echo "not a kernel tree: $tree" >&2; exit 1; }
+copy_if_changed() {
+  cmp -s "$1" "$2" 2>/dev/null || cp "$1" "$2"
+}
 mkdir -p "$drm/i915_vdec"
-cp "$here"/i915_vdec/* "$drm/i915_vdec/"
-cmp -s "$here/i915_vdec_drm.h" "$tree/include/uapi/drm/i915_vdec_drm.h" 2>/dev/null ||
-  cp "$here/i915_vdec_drm.h" "$tree/include/uapi/drm/"
+for f in "$here"/i915_vdec/*; do
+  copy_if_changed "$f" "$drm/i915_vdec/$(basename "$f")"
+done
+copy_if_changed "$here/i915_vdec_drm.h" "$tree/include/uapi/drm/i915_vdec_drm.h"
 grep -q i915_vdec "$drm/Kconfig" ||
   sed -i 's|^source "drivers/gpu/drm/tyr/Kconfig"|&\n\nsource "drivers/gpu/drm/i915_vdec/Kconfig"|' "$drm/Kconfig"
 grep -q i915_vdec "$drm/Makefile" ||
@@ -21,16 +25,16 @@ grep -q i915_vdec "$tree/rust/uapi/uapi_helper.h" ||
 # Additions to the kernel's Rust DRM support that the driver needs: sync
 # objects (for a driver that completes work before reporting on it), and the
 # i915 interface definitions for the ioctls.
-cp "$here/tree/rust/kernel/drm/syncobj.rs" "$tree/rust/kernel/drm/"
-cp "$here/tree/rust/kernel/drm/fence.rs" "$tree/rust/kernel/drm/"
-cp "$here/tree/rust/kernel/drm/huge.rs" "$tree/rust/kernel/drm/"
-cp "$here/tree/rust/kernel/drm/kms.rs" "$tree/rust/kernel/drm/"
+copy_if_changed "$here/tree/rust/kernel/drm/syncobj.rs" "$tree/rust/kernel/drm/syncobj.rs"
+copy_if_changed "$here/tree/rust/kernel/drm/fence.rs" "$tree/rust/kernel/drm/fence.rs"
+copy_if_changed "$here/tree/rust/kernel/drm/huge.rs" "$tree/rust/kernel/drm/huge.rs"
+copy_if_changed "$here/tree/rust/kernel/drm/kms.rs" "$tree/rust/kernel/drm/kms.rs"
 grep -q "pub mod huge" "$tree/rust/kernel/drm/mod.rs" ||
   sed -i 's|^pub mod ioctl;|pub mod huge;\n&|' "$tree/rust/kernel/drm/mod.rs"
 grep -q "pub mod kms" "$tree/rust/kernel/drm/mod.rs" ||
   sed -i 's|^pub mod ioctl;|pub mod kms;\n&|' "$tree/rust/kernel/drm/mod.rs"
-cp "$here/tree/rust/kernel/meminfo.rs" "$tree/rust/kernel/"
-cp "$here/tree/rust/kernel/capability.rs" "$tree/rust/kernel/"
+copy_if_changed "$here/tree/rust/kernel/meminfo.rs" "$tree/rust/kernel/meminfo.rs"
+copy_if_changed "$here/tree/rust/kernel/capability.rs" "$tree/rust/kernel/capability.rs"
 grep -q "pub mod capability" "$tree/rust/kernel/lib.rs" ||
   sed -i 's|^pub mod clk;|pub mod capability;\n&|' "$tree/rust/kernel/lib.rs"
 grep -q "pub mod capability" "$tree/rust/kernel/lib.rs" || { echo "could not add capability to the kernel crate" >&2; exit 1; }
@@ -41,8 +45,8 @@ grep -q "pub mod fence" "$tree/rust/kernel/drm/mod.rs" ||
   sed -i 's|^pub mod file;|pub mod fence;\n&|' "$tree/rust/kernel/drm/mod.rs"
 grep -q "linux/dma-resv.h" "$tree/rust/bindings/bindings_helper.h" ||
   sed -i 's|^#include <drm/drm_ioctl.h>|&\n#include <linux/dma-resv.h>|' "$tree/rust/bindings/bindings_helper.h"
-cp "$here/tree/rust/helpers/drm_syncobj.c" "$tree/rust/helpers/"
-cp "$here/tree/rust/helpers/drm_kms.c" "$tree/rust/helpers/"
+copy_if_changed "$here/tree/rust/helpers/drm_syncobj.c" "$tree/rust/helpers/drm_syncobj.c"
+copy_if_changed "$here/tree/rust/helpers/drm_kms.c" "$tree/rust/helpers/drm_kms.c"
 grep -q drm_syncobj "$tree/rust/helpers/helpers.c" ||
   sed -i 's|^#include "drm.c"|&\n#include "drm_syncobj.c"|' "$tree/rust/helpers/helpers.c"
 grep -q drm_kms "$tree/rust/helpers/helpers.c" ||

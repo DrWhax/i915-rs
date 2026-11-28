@@ -346,14 +346,21 @@ struct SignalState {
     irq_enabled: bool,
     /// Pending PCH display hotplug event to deliver from the threaded IRQ handler.
     hotplug_pending: bool,
+    /// Pipe FIFO underrun mask (`bit i = pipe i`) raised since last drain.
+    underrun_mask: u8,
+    /// Last `TC_HOTPLUG_CTL` value seen on a DE TC HPD interrupt.
+    tc_hpd_ctl: u32,
 }
 
 /// Clears what the GPU has raised so that it can interrupt again, and
-/// returns `(raised_engines, vblank_pipe_mask, hotplug_fired)`. Safe in hard-IRQ.
-fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; 3], u8, bool)> {
+/// returns `(raised_engines, vblank_pipe_mask, hotplug_fired, underrun_mask, tc_hpd_ctl)`.
+/// Safe in hard-IRQ.
+fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; 3], u8, bool, u8, u32)> {
     let mut raised = [0; 3];
     let mut vblank_mask = 0u8;
     let mut hotplug = false;
+    let mut underrun_mask = 0u8;
+    let mut tc_hpd_ctl = 0u32;
     let mstr = bar.try_read32(GFX_MSTR_IRQ)?;
     bar.try_write32(0, GFX_MSTR_IRQ)?;
     if mstr & (1 << 16) != 0 {
@@ -373,6 +380,13 @@ fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; 3], u8, bool)> {
                     if iir & crate::display::GEN8_PIPE_VBLANK != 0 {
                         vblank_mask |= 1u8 << pipe;
                     }
+                    if iir & crate::display::GEN8_PIPE_FIFO_UNDERRUN != 0 {
+                        underrun_mask |= 1u8 << pipe;
+                        // Mask further underruns on this pipe until the next modeset (matches Linux i915).
+                        let imr_reg = crate::display::GEN8_DE_PIPE_IMR_BASE + pipe * 0x10;
+                        let imr = bar.try_read32(imr_reg)? | crate::display::GEN8_PIPE_FIFO_UNDERRUN;
+                        bar.try_write32(imr, imr_reg)?;
+                    }
                 }
             }
         }
@@ -383,6 +397,7 @@ fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; 3], u8, bool)> {
                 if hpd_iir & crate::display::GEN11_TC_HPD_MASK != 0 {
                     let ctl = bar.try_read32(crate::display::TC_HOTPLUG_CTL)?;
                     bar.try_write32(ctl, crate::display::TC_HOTPLUG_CTL)?;
+                    tc_hpd_ctl = ctl;
                     hotplug = true;
                 }
             }
@@ -433,7 +448,7 @@ fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; 3], u8, bool)> {
         }
     }
     bar.try_write32(1 << 31, GFX_MSTR_IRQ)?;
-    Ok((raised, vblank_mask, hotplug))
+    Ok((raised, vblank_mask, hotplug, underrun_mask, tc_hpd_ctl))
 }
 
 /// What the hard-IRQ handler needs to acknowledge interrupts and signal
@@ -461,6 +476,8 @@ impl<'bound> Signals<'bound> {
                     needs_pump: false,
                     irq_enabled: false,
                     hotplug_pending: false,
+                    underrun_mask: 0,
+                    tc_hpd_ctl: 0,
                 }),
             }),
             GFP_KERNEL,
@@ -519,13 +536,15 @@ impl<'bound> Signals<'bound> {
     fn take_raised(&self, poll_hw: bool) -> [u32; 3] {
         let mut st = self.state.lock();
         if poll_hw && st.irq_enabled {
-            if let Ok((hw, _, hp)) = ack_irq(&self.bar) {
+            if let Ok((hw, _, hp, underrun, tc_hpd)) = ack_irq(&self.bar) {
                 for lane in 0..3 {
                     st.raised[lane] |= hw[lane];
                 }
                 if hp {
                     st.hotplug_pending = true;
                 }
+                st.underrun_mask |= underrun;
+                st.tc_hpd_ctl |= tc_hpd;
             }
         }
         let raised = st.raised;
@@ -533,10 +552,15 @@ impl<'bound> Signals<'bound> {
         raised
     }
 
-    /// Consumes any pending display hotplug event (called in threaded-IRQ context).
-    pub(crate) fn take_hotplug(&self) -> bool {
+    /// Consumes pending display events (hotplug, FIFO underrun mask, TC HPD status)
+    /// in threaded-IRQ context.
+    pub(crate) fn take_display_events(&self) -> (bool, u8, u32) {
         let mut st = self.state.lock();
-        core::mem::replace(&mut st.hotplug_pending, false)
+        (
+            core::mem::replace(&mut st.hotplug_pending, false),
+            core::mem::replace(&mut st.underrun_mask, 0),
+            core::mem::replace(&mut st.tc_hpd_ctl, 0),
+        )
     }
 
     /// Hard-IRQ entry point: acknowledges GPU & display interrupts and signals
@@ -546,10 +570,19 @@ impl<'bound> Signals<'bound> {
         if !st.irq_enabled {
             return (false, 0);
         }
-        let (raised, vblank_mask, hotplug) = ack_irq(&self.bar).unwrap_or(([0; 3], 0, false));
+        let (raised, vblank_mask, hotplug, underrun, tc_hpd) =
+            ack_irq(&self.bar).unwrap_or(([0; 3], 0, false, 0, 0));
         let mut wake = st.needs_pump;
         if hotplug {
             st.hotplug_pending = true;
+            wake = true;
+        }
+        if underrun != 0 {
+            st.underrun_mask |= underrun;
+            wake = true;
+        }
+        if tc_hpd != 0 {
+            st.tc_hpd_ctl |= tc_hpd;
             wake = true;
         }
         let mut any_signalled = false;
