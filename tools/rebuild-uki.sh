@@ -144,7 +144,7 @@ fi
 echo ""
 echo "[3/6] Signing and installing modules into $MOD_DIR ..."
 if [ "$FULL_BUILD" -eq 1 ]; then
-    run_sudo make -C "$KERNEL_TREE" modules_install </dev/null
+    run_sudo make -C "$KERNEL_TREE" INSTALL_MOD_STRIP=1 modules_install </dev/null
     printf '%s\n' "$CUR_CFG_HASH" | run_sudo tee "$CFG_HASH_FILE" >/dev/null
 else
     sign_and_install_mod() {
