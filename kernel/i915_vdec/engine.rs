@@ -602,7 +602,7 @@ pub(crate) fn pending_total() -> usize {
 const MAX_FLYING: usize = 32;
 const MAX_FLYING_LOW_PRIO: usize = 4;
 const PREALLOC_JOBS: usize = 64;
-const JOB_WORDS: usize = 64;
+const JOB_WORDS: usize = 80;
 /// Words of the ring that jobs may fill before it must drain.
 const RING_WORDS: usize = RING_PAGES * PAGE / 4 - 2 * JOB_WORDS;
 
@@ -1806,10 +1806,16 @@ impl<'bound> Engine<'bound> {
         if self.hangs <= 8 || self.hangs.is_power_of_two() {
             dev_warn!(
                 self.pdev,
-                "{} batch did not finish: head {:#x} tail {:#x}, resetting\n",
+                "{} batch did not finish: head {:#x} tail {:#x} acthd {:#x}_{:08x} ipehr {:#x} eir {:#x} port1={} batch={:#x}, resetting\n",
                 layout.name,
                 self.rd(layout.base + RING_HEAD).unwrap_or(0),
-                self.rd(layout.base + RING_TAIL).unwrap_or(0)
+                self.rd(layout.base + RING_TAIL).unwrap_or(0),
+                self.rd(layout.base + 0x5c).unwrap_or(0),
+                self.rd(layout.base + 0x74).unwrap_or(0),
+                self.rd(layout.base + 0x68).unwrap_or(0),
+                self.rd(layout.base + RING_EIR).unwrap_or(0),
+                self.lanes[lane].port1.is_some(),
+                flight.job.batch,
             );
         }
         // The jobs behind it start over once the engine is back. Only the
@@ -1991,13 +1997,23 @@ impl<'bound> Engine<'bound> {
         const PIPE_CONTROL: u32 = 0x7a00_0004;
         const CS_STALL: u32 = 1 << 20;
         const TLB_INVALIDATE: u32 = 1 << 18;
+        const STORE_DATA_INDEX: u32 = 1 << 21;
+        const QW_WRITE: u32 = 1 << 14;
         // The engine reads commands ahead of executing them. It must not
         // read the batch before it has forgotten its cached translations,
         // or it reads whatever used to be at the batch's address: reading
         // ahead is off until the flush is done.
         const READ_AHEAD_OFF: u32 = 0x05 << 23 | 1 << 8 | 1;
         const READ_AHEAD_ON: u32 = 0x05 << 23 | 1 << 8;
-        if tlb_dirty {
+        if which == Which::Render {
+            // On Gen12 Aux CCS platforms, invalidating the Aux table requires
+            // quiescing prior memory traffic with a full cache flush first
+            // (matches Linux `gen12_emit_flush_rcs`).
+            let quiesce = 1 << 28 | 1 << 13 | 1 << 12 | 1 << 7 | 1 << 5 | 1 << 0;
+            emit(&[PIPE_CONTROL | 1 << 9, quiesce | CS_STALL | STORE_DATA_INDEX | QW_WRITE, 0x34 * 4, 0, 0, 0]);
+        }
+        let disable_preparser = which == Which::Render || tlb_dirty;
+        if disable_preparser {
             emit(&[READ_AHEAD_OFF, 0]);
         }
         if which == Which::Render {
@@ -2006,7 +2022,7 @@ impl<'bound> Engine<'bound> {
             // the engine notes completion in a scratch slot of the context's status page.
             let tlb = if tlb_dirty { TLB_INVALIDATE } else { 0 };
             let invalidate = 1 << 29 | tlb | 1 << 11 | 1 << 10 | 1 << 4 | 1 << 3 | 1 << 2;
-            emit(&[PIPE_CONTROL, invalidate | CS_STALL | 1 << 21 | 1 << 14, 0x34 * 4, 0, 0, 0, 0, 0]);
+            emit(&[PIPE_CONTROL, invalidate | CS_STALL | STORE_DATA_INDEX | QW_WRITE, 0x34 * 4, 0, 0, 0, 0, 0]);
         } else if tlb_dirty {
             // The media engines' flush: forget cached translations (the
             // client may have placed buffers since the job before), noting
@@ -2016,12 +2032,10 @@ impl<'bound> Engine<'bound> {
         }
         // Have the engine drop what it cached of the tables that locate
         // compression data, and wait until it has.
-        if which == Which::Render || tlb_dirty {
+        if disable_preparser {
             let aux = layout.aux_invalidate;
             emit(&[0x22 << 23 | 1 << 17 | 1, aux, 1]);
             emit(&[0x1c << 23 | 1 << 16 | 1 << 15 | 4 << 12 | 3, 0, aux, 0, 0]);
-        }
-        if tlb_dirty {
             emit(&[READ_AHEAD_ON, 0]);
         }
         if let Some(batch) = batch {
@@ -2035,9 +2049,9 @@ impl<'bound> Engine<'bound> {
             emit(&[0x22 << 23 | 1, base + RING_WATCHDOG_CONTROL as u32, 1, 0]);
         }
         if which == Which::Render {
-            // Flush the tile, render target, depth and data caches.
+            // Flush the tile, L3, render target, depth and data caches with post-sync write.
             let flush = 1 << 28 | 1 << 27 | 1 << 13 | 1 << 12 | 1 << 7 | 1 << 5 | 1 << 0;
-            emit(&[PIPE_CONTROL | 1 << 9, flush | CS_STALL, 0, 0, 0, 0]);
+            emit(&[PIPE_CONTROL | 1 << 9, flush | CS_STALL | STORE_DATA_INDEX | QW_WRITE, 0x34 * 4, 0, 0, 0]);
         }
         // The job's marker in the status page. A media engine writes it as
         // part of a flush, so that it stands there only once everything

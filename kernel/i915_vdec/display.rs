@@ -25,9 +25,11 @@ use kernel::{
     drm::{
         gem::BaseObject,
         kms::{
+            CursorPlane,
             DisplayCallbacks,
             ModeTiming,
             ScanoutPlane,
+            FORMAT_XRGB2101010,
             MODE_FLAG_PHSYNC,
             MODE_FLAG_PVSYNC,
             MOD_INTEL_X_TILED,
@@ -74,6 +76,13 @@ const SCANOUT_SLOTS: [[u32; 2]; NUM_PIPES] = [
     [0x1100_0000, 0x1500_0000],
 ];
 const SCANOUT_SLOT_BYTES: usize = 64 << 20;
+// Hardware cursor ping-pong slots inside `[0x1900_0000 .. 0x1930_0000)` (512 KiB each, fits 256x256x4).
+const CURSOR_SLOTS: [[u32; 2]; NUM_PIPES] = [
+    [0x1900_0000, 0x1908_0000],
+    [0x1910_0000, 0x1918_0000],
+    [0x1920_0000, 0x1928_0000],
+];
+const CURSOR_SLOT_BYTES: usize = 512 << 10;
 
 // Power wells, DBUF slices, CDCLK, PCODE mailbox, & clocks.
 const DBUF_CTL_S0: usize = 0x45008;
@@ -209,7 +218,26 @@ const TGL_DP_TP_STATUS_A: usize = 0x60544;
 const TRANS_CONF_A: usize = 0x70008;
 const PIPE_MISC_A: usize = 0x70030;
 const PIPE_FRMCOUNT_A: usize = 0x70040;
-const PIPE_GAMMA_MODE_A: usize = 0x70480;
+// Hardware Gamma LUT & mode registers (stride 0x800 per pipe on Gen12).
+const LGC_PALETTE_A: usize = 0x4a000;
+const GAMMA_MODE_A: usize = 0x4a480;
+const POST_CSC_GAMMA_ENABLE: u32 = 1 << 30;
+// HDMI AVI InfoFrame registers on Transcoder B.
+const HSW_VIDEO_DIP_CTL_B: usize = 0x61200;
+const HSW_VIDEO_DIP_AVI_DATA_B: usize = 0x61220;
+const VIDEO_DIP_ENABLE_AVI_HSW: u32 = 1 << 12;
+
+// Hardware Cursor plane (Pipe A = 0x70080.., Pipe B = 0x71080.., Pipe C = 0x72080..).
+const CUR_CTL_A: usize = 0x70080;
+const CUR_BASE_A: usize = 0x70084;
+const CUR_POS_A: usize = 0x70088;
+const CUR_WM_A_0: usize = 0x70140;
+const CUR_WM_TRANS_A: usize = 0x70168;
+const CUR_BUF_CFG_A: usize = 0x7017c;
+const MCURSOR_PIPE_GAMMA_ENABLE: u32 = 1 << 26;
+const MCURSOR_MODE_64_ARGB_AX: u32 = 0x27;
+const MCURSOR_MODE_128_ARGB_AX: u32 = 0x22;
+const MCURSOR_MODE_256_ARGB_AX: u32 = 0x23;
 
 // Primary Plane 1 (Pipe A = 0x70180.., Pipe B = 0x71180..).
 const PLANE_CTL_1_A: usize = 0x70180;
@@ -433,11 +461,21 @@ struct LastPlane {
     width: u32,
     height: u32,
     pitch: u32,
+    format: u32,
     modifier: u64,
     src_x: u32,
     src_y: u32,
     dst_w: u32,
     dst_h: u32,
+}
+
+#[derive(Clone)]
+struct LastCursor {
+    bo: ARef<Bo>,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
 }
 
 struct PipeState {
@@ -446,6 +484,12 @@ struct PipeState {
     active_bo: Option<ARef<Bo>>,
     prev_bo: Option<ARef<Bo>>,
     last_plane: Option<LastPlane>,
+    cursor_next_slot: usize,
+    cursor_ggtt: u32,
+    active_cursor_bo: Option<ARef<Bo>>,
+    prev_cursor_bo: Option<ARef<Bo>>,
+    last_cursor: Option<LastCursor>,
+    gamma_lut: Option<KBox<[u32; 256]>>,
     enabled: bool,
 }
 
@@ -457,6 +501,12 @@ impl PipeState {
             active_bo: None,
             prev_bo: None,
             last_plane: None,
+            cursor_next_slot: 0,
+            cursor_ggtt: 0,
+            active_cursor_bo: None,
+            prev_cursor_bo: None,
+            last_cursor: None,
+            gamma_lut: None,
             enabled: false,
         }
     }
@@ -572,10 +622,15 @@ impl DisplayInner {
                 self.pipes[0].enabled = true;
             }
         }
-        // If all pipes are currently off (e.g. cold probe after C i915 unbind),
-        // proactively lock CDCLK at 307.2 MHz so 4K@60 modes never need a live
-        // CDCLK PLL disable while Pipe A (eDP-1) is active.
-        self.ensure_cdclk_for(533_250);
+        // Ensure CDCLK is locked at 307.2 MHz before any modeset so 4K@60 (533 MHz)
+        // never needs a live CDCLK PLL change. If UEFI GOP left Pipe A running at a
+        // lower CDCLK, cleanly disable Pipe A first so all pipes are off per BSpec.
+        if (self.rd(CDCLK_CTL) & 0x7ff) < 0x264 {
+            if (self.rd(TRANS_CONF_A) & (1 << 31)) != 0 {
+                self.disable_pipe(0);
+            }
+            self.ensure_cdclk_for(533_250);
+        }
         // Enable PCH HPD (DDI B / TC) and DE HPD (TC1/TC2) detection.
         self.enable_hpd_irqs();
     }
@@ -1174,34 +1229,41 @@ impl DisplayInner {
     }
 
     fn program_pipe_watermarks_and_ddb(&self, pipe: usize) {
-        if pipe == 0 {
-            // Pipe A owns DBUF Slice 0 (blocks 0..1023).
+        let (pri_ddb, cur_ddb) = if pipe == 0 {
+            // Pipe A owns DBUF Slice 0: primary 0..1007 (1008 blks), cursor 1008..1023 (16 blks).
             let s0 = self.rd(DBUF_CTL_S0);
             if (s0 & (1 << 30)) == 0 {
                 self.wr(DBUF_CTL_S0, s0 | (1 << 31));
                 let _ = self.wait_bits(DBUF_CTL_S0, 1 << 30, 1 << 30, 10);
             }
-            self.wr(pipe_reg(PLANE_BUF_CFG_1_A, 0), 0x03ff_0000);
+            (0x03ef_0000u32, 0x03ff_03f0u32)
         } else {
-            // Pipe B (1024..1535) and Pipe C (1536..2047) split DBUF Slice 1 (512 blocks each).
+            // Pipe B (1024..1535) and Pipe C (1536..2047) split DBUF Slice 1:
+            // 496 primary blocks + 16 cursor blocks each.
             let s1 = self.rd(DBUF_CTL_S1);
             if (s1 & (1 << 30)) == 0 {
                 self.wr(DBUF_CTL_S1, s1 | (1 << 31));
                 let _ = self.wait_bits(DBUF_CTL_S1, 1 << 30, 1 << 30, 10);
             }
-            let ddb = if pipe == 1 { 0x05ff_0400 } else { 0x07ff_0600 };
-            self.wr(pipe_reg(PLANE_BUF_CFG_1_A, pipe), ddb);
-        }
-        // Watermarks valid up to 4K@60 (max 496 blocks < 512-block slice allocation).
+            if pipe == 1 {
+                (0x05ef_0400u32, 0x05ff_05f0u32)
+            } else {
+                (0x07ef_0600u32, 0x07ff_07f0u32)
+            }
+        };
+        self.wr(pipe_reg(PLANE_BUF_CFG_1_A, pipe), pri_ddb);
+        self.wr(pipe_reg(CUR_BUF_CFG_A, pipe), cur_ddb);
+
+        // Primary watermarks valid up to 4K@60 (max 490 blocks < 496-block allocation).
         const WMS: [u32; 8] = [
             0x8000_4020,
             0x8001_0060,
             0x8001_0060,
             0x8002_00fa,
             0x8002_00fa,
-            0x8004_01f0,
-            0x8004_01f0,
-            0x8004_01f0,
+            0x8004_01ea,
+            0x8004_01ea,
+            0x8004_01ea,
         ];
         let wm_base = pipe_reg(PLANE_WM_1_A_0, pipe);
         for (i, &wm) in WMS.iter().enumerate() {
@@ -1209,6 +1271,80 @@ impl DisplayInner {
         }
         self.wr(pipe_reg(PLANE_WM_TRANS_1_A, pipe), 0x8000_0030);
         self.wr(pipe_reg(PLANE_COLOR_CTL_1_A, pipe), 0x0000_2000);
+
+        // Cursor watermarks (max 12 blocks < 16-block cursor DBUF allocation).
+        const CUR_WMS: [u32; 8] = [
+            0x8000_4004,
+            0x8000_8008,
+            0x8000_8008,
+            0x8000_c00c,
+            0x8000_c00c,
+            0x8000_c00c,
+            0x8000_c00c,
+            0x8000_c00c,
+        ];
+        let cur_wm_base = pipe_reg(CUR_WM_A_0, pipe);
+        for (i, &wm) in CUR_WMS.iter().enumerate() {
+            self.wr(cur_wm_base + i * 4, wm);
+        }
+        self.wr(pipe_reg(CUR_WM_TRANS_A, pipe), 0x8000_0004);
+    }
+
+    /// Programs or bypasses the 256-entry 8-bit hardware Gamma LUT (`LGC_PALETTE`) for `pipe`.
+    fn apply_gamma_lut(&self, pipe: usize, lut: Option<&[u32; 256]>) {
+        let mode_reg = GAMMA_MODE_A + pipe * 0x800;
+        match lut {
+            Some(table) => {
+                let pal_base = LGC_PALETTE_A + pipe * 0x800;
+                for (i, &entry) in table.iter().enumerate() {
+                    self.wr(pal_base + i * 4, entry & 0x00ff_ffff);
+                }
+                self.wr(mode_reg, POST_CSC_GAMMA_ENABLE);
+            }
+            None => {
+                self.wr(mode_reg, 0);
+            }
+        }
+    }
+
+    /// Emits a standard HDMI AVI InfoFrame (Version 2, RGB Full Range, 16:9) on Pipe B.
+    ///
+    /// Intel HSW+ `HSW_TVIDEO_DIP_AVI_DATA` expects a 4-byte header `[type, ver, len, ecc=0]`
+    /// followed by `[checksum, PB1..PB13]` and requires writing all 8 dwords (32 bytes) so
+    /// hardware calculates the packet ECC cleanly.
+    fn program_hdmi_avi_infoframe(&self, mode: &ModeTiming) {
+        let mut frame = [0u8; 32];
+        frame[0] = 0x82; // HB0: HDMI InfoFrame type = AVI
+        frame[1] = 0x02; // HB1: Version 2
+        frame[2] = 0x0d; // HB2: Length = 13 bytes
+        frame[3] = 0x00; // ECC placeholder (hardware computes)
+        // PB1 (frame[5]): RGB (Y=00), Active Format valid (A=1 -> 0x10), no bar/scan
+        frame[5] = 0x10;
+        // PB2 (frame[6]): Colorimetry=0, Picture Aspect Ratio=16:9 (0x20) or 4:3 (0x10), Active=same (0x08)
+        let ar = if (mode.hdisplay as u32) * 3 > (mode.vdisplay as u32) * 4 { 0x20 } else { 0x10 };
+        frame[6] = ar | 0x08;
+        // PB3 (frame[7]): RGB Quantization Range = Full Range (Q=10 -> 0x08)
+        frame[7] = 0x08;
+        // PB0 (frame[4]): checksum so (HB0 + HB1 + HB2 + PB0 + PB1..PB13) == 0 (mod 256)
+        let sum = frame[0]
+            .wrapping_add(frame[1])
+            .wrapping_add(frame[2])
+            .wrapping_add(frame[5..18].iter().fold(0u8, |acc, &b| acc.wrapping_add(b)));
+        frame[4] = 0u8.wrapping_sub(sum);
+
+        let ctl = self.rd(HSW_VIDEO_DIP_CTL_B);
+        self.wr(HSW_VIDEO_DIP_CTL_B, ctl & !VIDEO_DIP_ENABLE_AVI_HSW);
+        for i in 0..8 {
+            let word = u32::from_le_bytes([
+                frame[i * 4],
+                frame[i * 4 + 1],
+                frame[i * 4 + 2],
+                frame[i * 4 + 3],
+            ]);
+            self.wr(HSW_VIDEO_DIP_AVI_DATA_B + i * 4, word);
+        }
+        self.wr(HSW_VIDEO_DIP_CTL_B, (ctl & !VIDEO_DIP_ENABLE_AVI_HSW) | VIDEO_DIP_ENABLE_AVI_HSW);
+        let _ = self.rd(HSW_VIDEO_DIP_CTL_B);
     }
 
     fn enable_backlight_hw(&self) {
@@ -1331,7 +1467,7 @@ impl DisplayInner {
 
         self.wr(TRANS_MSA_MISC_A, 0x0000_0021);
         self.wr(PIPE_MISC_A, 0x0080_0100);
-        self.wr(PIPE_GAMMA_MODE_A, 0);
+        self.apply_gamma_lut(0, self.pipes[0].gamma_lut.as_deref());
         self.wr(TRANS_DDI_FUNC_CTL_A, func_ctl | (1 << 31));
         self.wr(TRANS_CONF_A, 1 << 31);
         let _ = self.wait_bits(TRANS_CONF_A, 1 << 30, 1 << 30, 50);
@@ -1401,10 +1537,10 @@ impl DisplayInner {
         let cl10 = self.rd(PORT_CL_DW10_B);
         self.wr(PORT_CL_DW10_B, cl10 & !(0xf << 4));
 
-        // 7. Program Transcoder B timings, sync polarity, and enable Transcoder B + DDI B.
+        // 7. Program Transcoder B timings, sync polarity, AVI InfoFrame, and enable Transcoder B + DDI B.
         self.program_transcoder_timings(1, mode);
         self.wr(pipe_reg(PIPE_MISC_A, 1), 0x0080_0100);
-        self.wr(pipe_reg(PIPE_GAMMA_MODE_A, 1), 0);
+        self.apply_gamma_lut(1, self.pipes[1].gamma_lut.as_deref());
 
         let mut func_ctl = (1u32 << 31) | (2u32 << 27); // ENABLE | DDI B | HDMI (0 << 24) | 8bpc
         if (mode.flags & MODE_FLAG_PHSYNC) != 0 {
@@ -1417,6 +1553,7 @@ impl DisplayInner {
             func_ctl |= (1 << 4) | (1 << 0); // HIGH_TMDS_CHAR_RATE | HDMI_SCRAMBLING
         }
         self.wr(pipe_reg(TRANS_DDI_FUNC_CTL_A, 1), func_ctl);
+        self.program_hdmi_avi_infoframe(mode);
         self.wr(pipe_reg(TRANS_CONF_A, 1), 1 << 31);
         let _ = self.wait_bits(pipe_reg(TRANS_CONF_A, 1), 1 << 30, 1 << 30, 50);
         self.wr(DDI_BUF_CTL_B, 1 << 31);
@@ -1640,7 +1777,7 @@ impl DisplayInner {
 
         self.wr(pipe_reg(TRANS_MSA_MISC_A, 2), 0x0000_0021); // 8 bpc RGB, sync clock
         self.wr(pipe_reg(PIPE_MISC_A, 2), 0x0080_0100);
-        self.wr(pipe_reg(PIPE_GAMMA_MODE_A, 2), 0);
+        self.apply_gamma_lut(2, self.pipes[2].gamma_lut.as_deref());
         self.wr(pipe_reg(TRANS_DDI_FUNC_CTL_A, 2), func_ctl | (1 << 31));
         self.wr(pipe_reg(TRANS_CONF_A, 2), 1 << 31);
         let _ = self.wait_bits(pipe_reg(TRANS_CONF_A, 2), 1 << 30, 1 << 30, 50);
@@ -1689,6 +1826,7 @@ impl DisplayInner {
         if pipe == 0 {
             self.disable_backlight_hw();
         }
+        self.disable_cursor(pipe);
         self.wr(pipe_reg(PLANE_CTL_1_A, pipe), 0);
         self.wr(pipe_reg(PLANE_SURF_1_A, pipe), 0);
         fsleep(Delta::from_millis(20));
@@ -1737,11 +1875,14 @@ impl DisplayInner {
         self.pipes[pipe].enabled = false;
         self.pipes[pipe].active_bo = None;
         self.pipes[pipe].prev_bo = None;
+        self.pipes[pipe].active_cursor_bo = None;
+        self.pipes[pipe].prev_cursor_bo = None;
+        self.pipes[pipe].cursor_ggtt = 0;
     }
 
-    fn map_scanout_ggtt(&self, bo: &Bo, ggtt_base: u32) -> Result {
+    fn map_ggtt_slot(&self, bo: &Bo, ggtt_base: u32, max_bytes: usize) -> Result {
         let size = bo.size();
-        if size == 0 || size > SCANOUT_SLOT_BYTES {
+        if size == 0 || size > max_bytes {
             return Err(EINVAL);
         }
         let pages = size.div_ceil(PAGE);
@@ -1774,6 +1915,15 @@ impl DisplayInner {
                 }
             }
         }
+        for pair in &CURSOR_SLOTS {
+            for &slot in pair {
+                let first = (slot >> 12) as usize;
+                let pages = CURSOR_SLOT_BYTES / PAGE;
+                for i in 0..pages {
+                    let _ = self.bar.try_write64(0, GGTT_PTES + (first + i) * 8);
+                }
+            }
+        }
         self.wr(GFX_FLSH_CNTL, 1);
         let _ = self.rd(GFX_FLSH_CNTL);
     }
@@ -1781,7 +1931,7 @@ impl DisplayInner {
     fn program_plane(&mut self, pipe: usize, lp: &LastPlane) -> Result {
         let slot_idx = self.pipes[pipe].next_slot & 1;
         let ggtt = SCANOUT_SLOTS[pipe][slot_idx];
-        self.map_scanout_ggtt(&lp.bo, ggtt)?;
+        self.map_ggtt_slot(&lp.bo, ggtt, SCANOUT_SLOT_BYTES)?;
         self.pipes[pipe].next_slot ^= 1;
 
         let effective_mod = if lp.modifier != 0 {
@@ -1798,13 +1948,18 @@ impl DisplayInner {
             MOD_INTEL_Y_TILED => ((4u32 << 10) | (1u32 << 13), 128u32),
             _ => (0u32, 64u32),
         };
+        let fmt_bits = if lp.format == FORMAT_XRGB2101010 {
+            2u32 << 24 // PLANE_CTL_FORMAT_XRGB_2101010
+        } else {
+            4u32 << 24 // PLANE_CTL_FORMAT_XRGB_8888
+        };
         let stride_units = lp.pitch.div_ceil(stride_unit).max(1);
         let max_w = self.pipes[pipe].mode.hdisplay as u32;
         let max_h = self.pipes[pipe].mode.vdisplay as u32;
         let w = lp.dst_w.min(lp.width).min(max_w).max(1);
         let h = lp.dst_h.min(lp.height).min(max_h).max(1);
 
-        let ctl = (1u32 << 31) | (4u32 << 24) | tile_bits;
+        let ctl = (1u32 << 31) | fmt_bits | tile_bits;
         self.wr(pipe_reg(PLANE_STRIDE_1_A, pipe), stride_units);
         self.wr(pipe_reg(PLANE_POS_1_A, pipe), 0);
         self.wr(pipe_reg(PLANE_SIZE_1_A, pipe), ((h - 1) << 16) | (w - 1));
@@ -1815,6 +1970,54 @@ impl DisplayInner {
         let prev = self.pipes[pipe].active_bo.replace(lp.bo.clone());
         self.pipes[pipe].prev_bo = prev;
         Ok(())
+    }
+
+    fn program_cursor(&mut self, pipe: usize, lc: &LastCursor) -> Result {
+        let mode = match (lc.width, lc.height) {
+            (64, 64) => MCURSOR_MODE_64_ARGB_AX,
+            (128, 128) => MCURSOR_MODE_128_ARGB_AX,
+            (256, 256) => MCURSOR_MODE_256_ARGB_AX,
+            _ => return Err(EINVAL),
+        };
+        // Fast path: if the cursor BO is unchanged, skip GGTT remapping and only update POS/BASE.
+        let same_bo = self.pipes[pipe]
+            .active_cursor_bo
+            .as_ref()
+            .is_some_and(|cur| core::ptr::eq(&**cur, &*lc.bo))
+            && self.pipes[pipe].cursor_ggtt != 0;
+        let ggtt = if same_bo {
+            self.pipes[pipe].cursor_ggtt
+        } else {
+            let slot_idx = self.pipes[pipe].cursor_next_slot & 1;
+            let addr = CURSOR_SLOTS[pipe][slot_idx];
+            self.map_ggtt_slot(&lc.bo, addr, CURSOR_SLOT_BYTES)?;
+            self.pipes[pipe].cursor_next_slot ^= 1;
+            self.pipes[pipe].cursor_ggtt = addr;
+            let prev = self.pipes[pipe].active_cursor_bo.replace(lc.bo.clone());
+            self.pipes[pipe].prev_cursor_bo = prev;
+            addr
+        };
+        let x_enc = if lc.x < 0 {
+            (1u32 << 15) | (lc.x.unsigned_abs() & 0x7fff)
+        } else {
+            (lc.x as u32) & 0x7fff
+        };
+        let y_enc = if lc.y < 0 {
+            (1u32 << 31) | ((lc.y.unsigned_abs() & 0x7fff) << 16)
+        } else {
+            ((lc.y as u32) & 0x7fff) << 16
+        };
+        self.wr(pipe_reg(CUR_CTL_A, pipe), MCURSOR_PIPE_GAMMA_ENABLE | mode);
+        self.wr(pipe_reg(CUR_POS_A, pipe), y_enc | x_enc);
+        self.wr(pipe_reg(CUR_BASE_A, pipe), ggtt);
+        Ok(())
+    }
+
+    fn disable_cursor(&mut self, pipe: usize) {
+        self.wr(pipe_reg(CUR_CTL_A, pipe), 0);
+        self.wr(pipe_reg(CUR_BASE_A, pipe), 0);
+        self.pipes[pipe].active_cursor_bo = None;
+        self.pipes[pipe].cursor_ggtt = 0;
     }
 }
 
@@ -1944,6 +2147,9 @@ impl DisplayBridge {
                         }
                         if d.pipes[p].enabled {
                             let _ = d.program_plane(p, &lp);
+                            if let Some(lc) = d.pipes[p].last_cursor.clone() {
+                                let _ = d.program_cursor(p, &lc);
+                            }
                             restored[p] = true;
                         }
                     }
@@ -1976,6 +2182,8 @@ impl DisplayBridge {
         let mut guard = self.inner.lock();
         if let Some(mut d) = guard.take() {
             for p in 0..NUM_PIPES {
+                d.wr(pipe_reg(CUR_CTL_A, p), 0);
+                d.wr(pipe_reg(CUR_BASE_A, p), 0);
                 d.wr(pipe_reg(PLANE_CTL_1_A, p), 0);
                 d.wr(pipe_reg(PLANE_SURF_1_A, p), 0);
             }
@@ -1985,6 +2193,9 @@ impl DisplayBridge {
                 d.pipes[p].active_bo = None;
                 d.pipes[p].prev_bo = None;
                 d.pipes[p].last_plane = None;
+                d.pipes[p].active_cursor_bo = None;
+                d.pipes[p].prev_cursor_bo = None;
+                d.pipes[p].last_cursor = None;
             }
         }
     }
@@ -2082,6 +2293,7 @@ impl DisplayCallbacks for DisplayBridge {
                     width: p.width,
                     height: p.height,
                     pitch: p.pitch,
+                    format: p.format,
                     modifier: p.modifier,
                     src_x: p.src_x,
                     src_y: p.src_y,
@@ -2098,6 +2310,44 @@ impl DisplayCallbacks for DisplayBridge {
                 d.pipes[pipe].active_bo = None;
                 d.pipes[pipe].last_plane = None;
             }
+        }
+    }
+
+    fn update_cursor(&self, pipe: usize, cursor: Option<CursorPlane<'_, Bo>>) {
+        if pipe >= NUM_PIPES {
+            return;
+        }
+        let mut guard = self.inner.lock();
+        let Some(d) = (&mut *guard).as_mut() else { return };
+        match cursor {
+            Some(c) => {
+                let lc = LastCursor {
+                    bo: ARef::from(c.obj),
+                    width: c.width,
+                    height: c.height,
+                    x: c.x,
+                    y: c.y,
+                };
+                if d.program_cursor(pipe, &lc).is_ok() {
+                    d.pipes[pipe].last_cursor = Some(lc);
+                }
+            }
+            None => {
+                d.disable_cursor(pipe);
+                d.pipes[pipe].last_cursor = None;
+            }
+        }
+    }
+
+    fn set_gamma_lut(&self, pipe: usize, lut: Option<&[u32; 256]>) {
+        if pipe >= NUM_PIPES {
+            return;
+        }
+        let mut guard = self.inner.lock();
+        let Some(d) = (&mut *guard).as_mut() else { return };
+        d.pipes[pipe].gamma_lut = lut.and_then(|t| KBox::new(*t, GFP_KERNEL).ok());
+        if d.pipes[pipe].enabled {
+            d.apply_gamma_lut(pipe, lut);
         }
     }
 

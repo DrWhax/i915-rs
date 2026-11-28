@@ -139,6 +139,10 @@ pub(crate) struct Vm {
     scratch: [Coherent<[u64]>; 4],
     /// The client's buffers, by the address of their object.
     bound: RBTree<usize, Binding>,
+    /// Currently mapped GPU virtual ranges, keyed by `end_va -> (start_va, bo_key)`.
+    /// All intervals in `by_end` are pairwise disjoint, enabling O(log N) overlap eviction
+    /// when userspace (e.g. Mesa softpin BO cache) reassigns a VA before moving/closing an old BO.
+    by_end: RBTree<u64, (u64, usize)>,
     count: usize,
     tables: usize,
     retired: KVec<ARef<Bo>>,
@@ -176,7 +180,7 @@ impl Vm {
             io_write!(scratch[3], [try: i], scratch[2].dma_address() | PTE_PRESENT_RW);
         }
         let root = Table::new(dev, scratch[3].dma_address() | PTE_PRESENT_RW, false)?;
-        Ok(Self { root, scratch, bound: RBTree::new(), count: 0, tables: 0, retired: KVec::new(), submitted: 0, completed: 0, closing: KVec::new(), hangs: 0, abandoned: false, retired_pages: 0, listed: false, generation: 1 })
+        Ok(Self { root, scratch, bound: RBTree::new(), by_end: RBTree::new(), count: 0, tables: 0, retired: KVec::new(), submitted: 0, completed: 0, closing: KVec::new(), hangs: 0, abandoned: false, retired_pages: 0, listed: false, generation: 1 })
     }
 
     /// Monotonic counter bumped whenever page tables are modified.
@@ -272,25 +276,17 @@ impl Vm {
         }
         // The client uses the buffer (again, perhaps through another
         // handle): a pending close no longer applies.
-        self.closing.retain(|(closing, _)| *closing != key(bo));
-        // A buffer whose close is pending gives way at once to one that
-        // is placed over it: the client has done with it (it may know of
-        // the last job's end before the bookkeeping here has caught up),
-        // and when its turn came to be unbound it would take the new
-        // buffer's place with it.
-        let mut i = 0;
-        while i < self.closing.len() {
-            let closed = self.closing[i].0;
-            let overlaps = self.bound.get(&closed).and_then(|b| b.at).is_some_and(|(at, pages)| at < end && address < at + pages * PAGE as u64);
-            if overlaps && self.closing.remove(i).is_ok() {
-                self.unbind_key(closed);
-            } else {
-                i += 1;
-            }
-        }
-        match self.bound.get(&key(bo)).map(|b| b.at) {
+        let this_key = key(bo);
+        self.closing.retain(|(closing, _)| *closing != this_key);
+        match self.bound.get(&this_key).map(|b| b.at) {
             Some(Some(at)) if at == (address, pages) => return Ok(()),
-            Some(Some((old, old_pages))) => self.clear(old, old_pages),
+            Some(Some((old, old_pages))) => {
+                self.by_end.remove(&(old + old_pages * PAGE as u64));
+                self.clear(old, old_pages);
+                if let Some(binding) = self.bound.get_mut(&this_key) {
+                    binding.at = None;
+                }
+            }
             Some(None) => {}
             None => {
                 // Buffers given up but not yet released count as well: they
@@ -301,12 +297,39 @@ impl Vm {
                 // Room to retire every buffer later without allocating.
                 self.retired.reserve(self.count + 1, GFP_KERNEL)?;
                 self.closing.reserve(self.count + 1, GFP_KERNEL)?;
-                self.bound.try_create_and_insert(key(bo), Binding { bo: bo.clone(), at: None }, GFP_KERNEL)?;
+                self.bound.try_create_and_insert(this_key, Binding { bo: bo.clone(), at: None }, GFP_KERNEL)?;
                 self.count += 1;
             }
         }
-        if let Some(binding) = self.bound.get_mut(&key(bo)) {
-            binding.at = None;
+        // Evict any other bound buffer (whether pending-close or still open in
+        // Mesa's softpin BO cache) whose old VA overlaps `[address .. end)`.
+        // Without this, a later move or close of that old buffer would clear
+        // the new buffer's live page-table entries out from under the GPU!
+        while let Some((other_end, other_key)) = self
+            .by_end
+            .cursor_lower_bound(&(address + 1))
+            .map(|c| (*c.current().0, *c.current().1))
+            .filter(|&(_, (other_at, _))| other_at < end)
+            .map(|(other_end, (_, other_key))| (other_end, other_key))
+        {
+            self.by_end.remove(&other_end);
+            let mut was_closing = false;
+            let mut ci = 0;
+            while ci < self.closing.len() {
+                if self.closing[ci].0 == other_key {
+                    let _ = self.closing.remove(ci);
+                    was_closing = true;
+                } else {
+                    ci += 1;
+                }
+            }
+            if was_closing {
+                self.unbind_key(other_key);
+            } else if let Some(binding) = self.bound.get_mut(&other_key) {
+                if let Some((old_at, old_pages)) = binding.at.take() {
+                    self.clear(old_at, old_pages);
+                }
+            }
         }
         let mapped = (|| -> Result {
             let mut at = address;
@@ -349,7 +372,11 @@ impl Vm {
             self.clear(address, pages);
             return Err(e);
         }
-        if let Some(binding) = self.bound.get_mut(&key(bo)) {
+        if let Err(e) = self.by_end.try_create_and_insert(end, (address, this_key), GFP_KERNEL_ACCOUNT) {
+            self.clear(address, pages);
+            return Err(e.into());
+        }
+        if let Some(binding) = self.bound.get_mut(&this_key) {
             binding.at = Some((address, pages));
         }
         self.generation = self.generation.wrapping_add(1);
@@ -425,6 +452,7 @@ impl Vm {
         let Some(binding) = self.bound.remove(&key) else { return };
         self.count -= 1;
         if let Some((address, pages)) = binding.at {
+            self.by_end.remove(&(address + pages * PAGE as u64));
             self.clear(address, pages);
         }
         // Room was reserved when the buffer was first bound. Should that

@@ -145,6 +145,9 @@ impl pci::Driver for VdecPciDriver {
         _info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         pdev.enable_device_mem()?;
+        // Evict any firmware framebuffer (e.g. `simpledrm`) holding our PCI
+        // aperture so `i915_vdec` owns `/dev/dri/card0` and `/dev/fb0` cleanly.
+        let _ = DualPipeKms::<DisplayBridge>::remove_conflicting_pci_framebuffers(pdev.as_ref());
         // SAFETY: the setter must not race with DMA allocation or mapping for
         // this device. This binding has done none yet and nothing can reach
         // it before probe returns. Files left open from an earlier binding
