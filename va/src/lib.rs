@@ -16,6 +16,7 @@ mod ffi;
 mod av1;
 mod enc;
 mod hevc;
+mod legacy;
 mod vp9;
 mod driver;
 mod mem;
@@ -235,6 +236,7 @@ fn attribute(profile: VAProfile, kind: VAConfigAttribType) -> u32 {
             VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10 | VA_RT_FORMAT_RGB32
         }
         VAConfigAttribType_VAConfigAttribRTFormat => VA_RT_FORMAT_YUV420,
+        VAConfigAttribType_VAConfigAttribDecJPEG if profile == VAProfile_VAProfileJPEGBaseline => 0,
         VAConfigAttribType_VAConfigAttribDecSliceMode => VA_DEC_SLICE_MODE_NORMAL,
         _ => VA_ATTRIB_NOT_SUPPORTED,
     }

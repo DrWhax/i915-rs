@@ -25,6 +25,7 @@ pub mod hevcdec;
 pub mod hevcenc;
 mod hevcenc_tables;
 pub mod hevcstream;
+pub mod legacy;
 pub mod mfx;
 pub mod native;
 #[cfg(feature = "sandbox")]

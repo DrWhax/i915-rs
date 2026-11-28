@@ -47,7 +47,7 @@ pub type Outcome<T> = Result<T, Status>;
 /// The pseudo-profile of video processing (scaling and format conversion).
 pub const PROCESSING: ffi::VAProfile = ffi::VAProfile_VAProfileNone;
 
-pub const PROFILES: [ffi::VAProfile; 8] = [
+pub const PROFILES: [ffi::VAProfile; 12] = [
     ffi::VAProfile_VAProfileHEVCMain10,
     ffi::VAProfile_VAProfileHEVCMain,
     ffi::VAProfile_VAProfileVP9Profile0,
@@ -56,6 +56,10 @@ pub const PROFILES: [ffi::VAProfile; 8] = [
     ffi::VAProfile_VAProfileH264Main,
     ffi::VAProfile_VAProfileH264High,
     ffi::VAProfile_VAProfileAV1Profile0,
+    ffi::VAProfile_VAProfileJPEGBaseline,
+    ffi::VAProfile_VAProfileVP8Version0_3,
+    ffi::VAProfile_VAProfileMPEG2Simple,
+    ffi::VAProfile_VAProfileMPEG2Main,
 ];
 pub const MAX_SIZE: u32 = 4096;
 /// Bounds on what an application can make us hold.
@@ -305,6 +309,8 @@ struct Picture {
     target: Option<u32>,
     parameters: Option<Vec<u8>>,
     matrices: Option<Vec<u8>>,
+    huffman: Option<Vec<u8>>,
+    probability: Option<Vec<u8>>,
     slices: Vec<SliceBatch>,
     /// For encoding: the buffers of the picture in the order given, by kind.
     encode: bool,
@@ -325,6 +331,8 @@ pub struct Driver {
     vp9: Option<i915_rs::vp9dec::Vp9Decoder>,
     /// Made when the first HEVC picture arrives.
     hevc: Option<i915_rs::hevcdec::HevcDecoder>,
+    /// Persistent VP8 segmentation buffer state.
+    vp8_state: i915_rs::legacy::Vp8State,
     /// Working buffers of the scaler, kept between frames of one size.
     scratch: Option<Scratch>,
     next_id: u32,
@@ -368,6 +376,7 @@ impl Driver {
             av1: None,
             vp9: None,
             hevc: None,
+            vp8_state: i915_rs::legacy::Vp8State::default(),
             scratch: None,
             next_id: 1,
             configs: HashMap::new(),
@@ -595,6 +604,8 @@ impl Driver {
             match kind {
                 ffi::VABufferType_VAPictureParameterBufferType => picture.parameters = Some(bytes),
                 ffi::VABufferType_VAIQMatrixBufferType => picture.matrices = Some(bytes),
+                ffi::VABufferType_VAHuffmanTableBufferType => picture.huffman = Some(bytes),
+                ffi::VABufferType_VAProbabilityBufferType => picture.probability = Some(bytes),
                 ffi::VABufferType_VASliceParameterBufferType => {
                     if picture.slices.len() >= MAX_SLICES {
                         return Err(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED);
@@ -652,6 +663,12 @@ impl Driver {
             self.decode_vp9(target, &picture)
         } else if picture.profile == ffi::VAProfile_VAProfileHEVCMain || picture.profile == ffi::VAProfile_VAProfileHEVCMain10 {
             self.decode_hevc(target, &picture)
+        } else if picture.profile == ffi::VAProfile_VAProfileJPEGBaseline {
+            self.decode_jpeg(target, &picture)
+        } else if picture.profile == ffi::VAProfile_VAProfileVP8Version0_3 {
+            self.decode_vp8(target, &picture)
+        } else if picture.profile == ffi::VAProfile_VAProfileMPEG2Simple || picture.profile == ffi::VAProfile_VAProfileMPEG2Main {
+            self.decode_mpeg2(target, &picture)
         } else {
             let decoded = self.prepare_h264(target, &picture).and_then(|()| self.decode_h264(target, &picture));
             if let Ok(open) = &decoded {
@@ -945,6 +962,8 @@ impl Driver {
             Some(d.surface().0)
         } else if let Some((d, _)) = &target.av1 {
             Some(d.surface().0)
+        } else if let Some((bo, _, _)) = &target.processed {
+            Some(bo)
         } else {
             None
         };
@@ -987,6 +1006,8 @@ impl Driver {
                 Some(d.surface().0)
             } else if let Some((d, _)) = &target.av1 {
                 Some(d.surface().0)
+            } else if let Some((bo, _, _)) = &target.processed {
+                Some(bo)
             } else {
                 None
             };
@@ -1517,6 +1538,161 @@ impl Driver {
             t.hevc = None;
             t.upload = None;
             t.processed = None;
+            t.stale = true;
+        }
+        Ok(())
+    }
+
+    /// Ensures `surface` has an 8-bit Y-tiled NV12 buffer of at least `width x height`
+    /// in `target.processed` and returns `(width, height)`.
+    fn ensure_legacy_surface(&mut self, id: u32, width: u32, height: u32) -> i915_rs::Result<()> {
+        let layout = Nv12Layout::new(width.next_multiple_of(16), height.next_multiple_of(16));
+        let need = self
+            .surfaces
+            .get(&id)
+            .ok_or(i915_rs::Error::Invalid("unknown target surface"))?
+            .processed
+            .as_ref()
+            .is_none_or(|(bo, l, bd)| *bd != 8 || *l != layout || bo.size() < layout.size());
+        if need {
+            let bo = self.dev.create_bo(layout.size())?;
+            if let Some(t) = self.surfaces.get_mut(&id) {
+                t.processed = Some((bo, layout, 8));
+                t.h264 = None;
+                t.av1 = None;
+                t.vp9 = None;
+                t.hevc = None;
+                t.upload = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes a baseline JPEG picture into `target`.
+    fn decode_jpeg(&mut self, target: u32, picture: &Picture) -> i915_rs::Result<()> {
+        use i915_rs::Error::Invalid;
+        let bad = |_| Invalid("JPEG parameter buffer too small");
+        let p: crate::legacy::JpegPictureParameters =
+            read(picture.parameters.as_deref().ok_or(Invalid("no JPEG picture parameters"))?).map_err(bad)?;
+        let iq: Option<crate::legacy::JpegIqMatrix> = match picture.matrices.as_deref() {
+            Some(b) => Some(read(b).map_err(bad)?),
+            None => None,
+        };
+        let huff: Option<crate::legacy::JpegHuffmanTable> = match picture.huffman.as_deref() {
+            Some(b) => Some(read(b).map_err(bad)?),
+            None => None,
+        };
+        let params = crate::legacy::jpeg_params(&p, iq.as_ref(), huff.as_ref());
+        let mut data = Vec::new();
+        let mut slices = Vec::new();
+        for batch in &picture.slices {
+            let bytes = batch.data.as_deref().ok_or(Invalid("JPEG scan without data"))?;
+            let base = data.len();
+            if base + bytes.len() > MAX_BUFFER_BYTES {
+                return Err(Invalid("too much JPEG scan data"));
+            }
+            data.extend_from_slice(bytes);
+            let sz = std::mem::size_of::<crate::legacy::JpegSliceParameters>();
+            for elem in batch.parameters.chunks_exact(sz) {
+                let s: crate::legacy::JpegSliceParameters = read(elem).map_err(bad)?;
+                slices.push(crate::legacy::jpeg_slice(&s, base));
+            }
+        }
+        self.ensure_legacy_surface(target, params.width, params.height)?;
+        let (dest, layout) = self
+            .surfaces
+            .get(&target)
+            .and_then(|t| t.processed.as_ref())
+            .map(|(bo, l, _)| (bo, *l))
+            .ok_or(Invalid("no JPEG target buffer"))?;
+        i915_rs::legacy::decode_jpeg(&self.dev, &self.ctx, &params, &slices, &data, dest, &layout)?;
+        if let Some(t) = self.surfaces.get_mut(&target) {
+            t.stale = true;
+        }
+        Ok(())
+    }
+
+    /// Decodes a VP8 frame into `target`.
+    fn decode_vp8(&mut self, target: u32, picture: &Picture) -> i915_rs::Result<()> {
+        use i915_rs::Error::Invalid;
+        let bad = |_| Invalid("VP8 parameter buffer too small");
+        let p: crate::legacy::Vp8PictureParameters =
+            read(picture.parameters.as_deref().ok_or(Invalid("no VP8 picture parameters"))?).map_err(bad)?;
+        let iq: crate::legacy::Vp8IqMatrix =
+            read(picture.matrices.as_deref().ok_or(Invalid("no VP8 IQ matrix"))?).map_err(bad)?;
+        let prob: crate::legacy::Vp8ProbabilityData =
+            read(picture.probability.as_deref().ok_or(Invalid("no VP8 probability buffer"))?).map_err(bad)?;
+        let [batch] = picture.slices.as_slice() else {
+            return Err(Invalid("a VP8 frame is one slice"));
+        };
+        let s: crate::legacy::Vp8SliceParameters = read(&batch.parameters).map_err(bad)?;
+        let data = batch.data.as_deref().ok_or(Invalid("VP8 slice without data"))?;
+        let params = crate::legacy::vp8_params(&p, &s, &iq, &prob);
+
+        self.ensure_legacy_surface(target, params.width, params.height)?;
+        let ref_bo = |id: ffi::VASurfaceID| -> Option<&Bo> {
+            if id == ffi::VA_INVALID_SURFACE {
+                return None;
+            }
+            self.surfaces.get(&id).and_then(|t| t.processed.as_ref()).map(|(bo, _, _)| bo)
+        };
+        let refs = [ref_bo(p.last_ref_frame), ref_bo(p.golden_ref_frame), ref_bo(p.alt_ref_frame)];
+        let (dest, layout) = self
+            .surfaces
+            .get(&target)
+            .and_then(|t| t.processed.as_ref())
+            .map(|(bo, l, _)| (bo, *l))
+            .ok_or(Invalid("no VP8 target buffer"))?;
+        i915_rs::legacy::decode_vp8(&self.dev, &self.ctx, &mut self.vp8_state, &params, data, dest, &layout, refs)?;
+        if let Some(t) = self.surfaces.get_mut(&target) {
+            t.stale = true;
+        }
+        Ok(())
+    }
+
+    /// Decodes an MPEG-2 picture into `target`.
+    fn decode_mpeg2(&mut self, target: u32, picture: &Picture) -> i915_rs::Result<()> {
+        use i915_rs::Error::Invalid;
+        let bad = |_| Invalid("MPEG-2 parameter buffer too small");
+        let p: crate::legacy::Mpeg2PictureParameters =
+            read(picture.parameters.as_deref().ok_or(Invalid("no MPEG-2 picture parameters"))?).map_err(bad)?;
+        let iq: Option<crate::legacy::Mpeg2IqMatrix> = match picture.matrices.as_deref() {
+            Some(b) => Some(read(b).map_err(bad)?),
+            None => None,
+        };
+        let params = crate::legacy::mpeg2_params(&p, iq.as_ref());
+        let mut data = Vec::new();
+        let mut slices = Vec::new();
+        for batch in &picture.slices {
+            let bytes = batch.data.as_deref().ok_or(Invalid("MPEG-2 slice without data"))?;
+            let base = data.len();
+            if base + bytes.len() > MAX_BUFFER_BYTES {
+                return Err(Invalid("too much MPEG-2 slice data"));
+            }
+            data.extend_from_slice(bytes);
+            let sz = std::mem::size_of::<crate::legacy::Mpeg2SliceParameters>();
+            for elem in batch.parameters.chunks_exact(sz) {
+                let s: crate::legacy::Mpeg2SliceParameters = read(elem).map_err(bad)?;
+                slices.push(crate::legacy::mpeg2_slice(&s, base));
+            }
+        }
+        self.ensure_legacy_surface(target, params.width, params.height)?;
+        let ref_bo = |id: ffi::VASurfaceID| -> Option<&Bo> {
+            if id == ffi::VA_INVALID_SURFACE {
+                return None;
+            }
+            self.surfaces.get(&id).and_then(|t| t.processed.as_ref()).map(|(bo, _, _)| bo)
+        };
+        let fwd = ref_bo(p.forward_reference_picture);
+        let bwd = ref_bo(p.backward_reference_picture);
+        let (dest, layout) = self
+            .surfaces
+            .get(&target)
+            .and_then(|t| t.processed.as_ref())
+            .map(|(bo, l, _)| (bo, *l))
+            .ok_or(Invalid("no MPEG-2 target buffer"))?;
+        i915_rs::legacy::decode_mpeg2(&self.dev, &self.ctx, &params, &slices, &data, dest, &layout, fwd, bwd)?;
+        if let Some(t) = self.surfaces.get_mut(&target) {
             t.stale = true;
         }
         Ok(())
