@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+
+config DRM_I915_RS
+	tristate "Pure-Rust Intel Gen12 GPU, display, and media driver (i915-rs)"
+	depends on DRM=y
+	depends on PCI && MMU && X86_64
+	depends on RUST
+	select RUST_DRM_GEM_SHMEM_HELPER
+	select RUST_FW_LOADER_ABSTRACTIONS
+	default n
+	help
+	  Pure-Rust driver for Intel Gen12 integrated graphics (Tiger Lake,
+	  Alder Lake-N): render (RCS0), video decode/encode (VCS0), video
+	  enhancement (VECS0), atomic 4-pipe KMS display (eDP, HDMI, USB-C DP),
+	  display audio (I915_COMPONENT_AUDIO), and backlight. Speaks i915's
+	  DRM uAPI for Mesa Iris/ANV and i915-rs VA-API.
+
+	  If M is selected, the module will be called i915_rs.

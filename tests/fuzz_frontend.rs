@@ -3,8 +3,8 @@
 //! reference picture logic. Nothing here may panic, whatever the input.
 //! `FUZZ_ITERATIONS` raises the number of mutated streams per clip.
 
-use i915_vdec::dpb::Dpb;
-use i915_vdec::h264::{self, Pps, SliceHeader, Sps};
+use i915_rs::dpb::Dpb;
+use i915_rs::h264::{self, Pps, SliceHeader, Sps};
 use std::fs;
 
 mod common;
@@ -105,9 +105,9 @@ fn garbage_never_panics() {
 
 /// The AV1 decoder's front end without the hardware.
 fn av1_front_end(file: &[u8]) {
-    use i915_vdec::av1::frame::{parse_frame_header, parse_tile_group, RefInfo};
-    use i915_vdec::av1::seq::SequenceHeader;
-    use i915_vdec::av1::{self, *};
+    use i915_rs::av1::frame::{parse_frame_header, parse_tile_group, RefInfo};
+    use i915_rs::av1::seq::SequenceHeader;
+    use i915_rs::av1::{self, *};
     let Ok(chunks) = av1::chunks(file) else { return };
     let mut seq = None;
     let mut refs: [Option<RefInfo>; 8] = Default::default();
@@ -132,7 +132,7 @@ fn av1_front_end(file: &[u8]) {
                     if let Some(g) = &h.film_grain {
                         // Grain synthesis on a small frame, for any parameters the parser lets through.
                         let (mut y, mut u, mut v) = (vec![200u16; 70 * 37], vec![90u16; 35 * 19], vec![255u16; 35 * 19]);
-                        i915_vdec::av1::film_grain::apply(g, s.bit_depth.clamp(8, 10), 70, 37, &mut y, &mut u, &mut v);
+                        i915_rs::av1::film_grain::apply(g, s.bit_depth.clamp(8, 10), 70, 37, &mut y, &mut u, &mut v);
                     }
                     if h.show_existing_frame {
                         let shown = refs[h.frame_to_show_map_idx as usize].clone();

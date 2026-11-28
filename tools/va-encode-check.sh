@@ -3,7 +3,7 @@
 # driver at a few quantisers, decodes the result in software and reports size and PSNR
 # against the source. Usage: va-encode-check.sh RENDER_NODE CLIP [FRAMES]
 node=$1; clip=$2; frames=${3:-60}
-export LIBVA_DRIVER_NAME=i915_vdec LIBVA_DRIVERS_PATH=$PWD/target/release VDEC_DEVICE=$node
+export LIBVA_DRIVER_NAME=i915_rs LIBVA_DRIVERS_PATH=$PWD/target/release VDEC_DEVICE=$node
 tmp=$(mktemp -d)
 for codec in h264_vaapi hevc_vaapi; do
   # (An elementary stream: a container's time stamps would shift the

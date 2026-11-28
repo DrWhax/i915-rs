@@ -17,10 +17,10 @@ pkill -x weston; sleep 1
 sleep 4
 ticks() { awk '{print $14 + $15}' "/proc/$1/stat" 2>/dev/null || echo 0; }
 for f in p1080.mp4 p1080av1.mkv; do
-  (env WAYLAND_DISPLAY=wl-prec LIBVA_DRIVER_NAME=i915_vdec LIBVA_DRIVERS_PATH=$PWD/target/release VDEC_DEVICE=$node \
+  (env WAYLAND_DISPLAY=wl-prec LIBVA_DRIVER_NAME=i915_rs LIBVA_DRIVERS_PATH=$PWD/target/release VDEC_DEVICE=$node \
     timeout 20 "$HOME/players/fastiplayer/target/release/fastiplayer" "$clips/$f" > /dev/null 2>&1 &)
   sleep 6
-  p=$(pgrep -x fastiplayer); w=$(pgrep -x weston); i=$(pgrep -f "irq/.*i915_vdec" | head -1)
+  p=$(pgrep -x fastiplayer); w=$(pgrep -x weston); i=$(pgrep -f "irq/.*i915_rs" | head -1)
   a=$(ticks "$p"); b=$(ticks "$w"); c=$(ticks "${i:-0}")
   sleep 10
   a2=$(ticks "$p"); b2=$(ticks "$w"); c2=$(ticks "${i:-0}")

@@ -1,6 +1,6 @@
 //! Hardware tests: need an i915 render node (set RENDER_NODE to override).
 
-use i915_vdec::drm::{Access, Device, Engine};
+use i915_rs::drm::{Access, Device, Engine};
 
 const MI_NOOP: u32 = 0;
 const MI_BATCH_BUFFER_END: u32 = 0x0a << 23;
@@ -8,7 +8,7 @@ const MI_STORE_DATA_IMM: u32 = (0x20 << 23) | 2;
 const SECOND: i64 = 1_000_000_000;
 
 fn device() -> Device {
-    Device::open(i915_vdec::test_device()).expect("open the GPU")
+    Device::open(i915_rs::test_device()).expect("open the GPU")
 }
 
 fn words(w: &[u32]) -> Vec<u8> {
@@ -79,7 +79,7 @@ fn rejects_bad_batch_length() {
 }
 
 /// A batch that jumps to itself never ends. Our drivers (native and
-/// i915-vdec) must notice, reset the engine, report the failure, and then
+/// i915-rs) must notice, reset the engine, report the failure, and then
 /// work again.
 #[test]
 fn driver_recovers_from_a_hung_batch() {
@@ -112,10 +112,10 @@ fn driver_recovers_from_a_hung_batch() {
 /// addresses where the native driver's own structures sit in the arena, to
 /// address zero and far-away addresses, a write through the global GTT, and
 /// loads of registers that would redirect the engine. None may have any
-/// effect, with the native driver or with i915-vdec.
+/// effect, with the native driver or with i915-rs.
 #[test]
 fn driver_confines_a_hostile_batch() {
-    use i915_vdec::native::gpu::GGTT_BASE;
+    use i915_rs::native::gpu::GGTT_BASE;
     let dev = device();
     let Some(va_base) = dev.first_address() else {
         return; // through i915, confinement is that driver's business
@@ -211,7 +211,7 @@ fn native_driver_is_confined_by_the_iommu() {
     ctx.exec_video(&batch, 8, &[]).unwrap();
 }
 
-/// Two clients of the i915-vdec kernel driver each have their own address
+/// Two clients of the i915-rs kernel driver each have their own address
 /// space: what one maps, the other cannot reach, even at the same address.
 #[test]
 fn kernel_driver_isolates_clients() {
@@ -219,7 +219,7 @@ fn kernel_driver_isolates_clients() {
     if ours.is_i915() || ours.is_native() {
         return; // one client at a time, or i915's business
     }
-    let theirs = Device::open(i915_vdec::test_device()).unwrap();
+    let theirs = Device::open(i915_rs::test_device()).unwrap();
     let secret = theirs.create_bo(4096).unwrap();
     secret.map().unwrap().write(0, &[0x5a; 4096]).unwrap();
 
@@ -275,7 +275,7 @@ fn kernel_driver_survives_use_after_close() {
 /// stays in the client's address space, it finds the planted end and stops.
 #[test]
 fn unprivileged_batch_cannot_jump_into_the_global_gtt() {
-    use i915_vdec::native::gpu::GGTT_BASE;
+    use i915_rs::native::gpu::GGTT_BASE;
     let dev = device();
     if dev.is_i915() {
         return;
@@ -314,7 +314,7 @@ fn kernel_driver_rejects_handles_it_did_not_create() {
         return;
     }
     // Dumb buffers need the card node that belongs to the render node.
-    let node = i915_vdec::test_device();
+    let node = i915_rs::test_device();
     let name = node.rsplit('/').next().unwrap();
     let cards = std::fs::read_dir(format!("/sys/class/drm/{name}/device/drm")).unwrap();
     let card = cards.filter_map(|e| e.ok()).map(|e| e.file_name().into_string().unwrap()).find(|n| n.starts_with("card"));
@@ -386,13 +386,13 @@ fn contexts_keep_their_state_to_themselves() {
         let theirs = dev.create_context().unwrap();
         let batch = dev.create_bo(4096).unwrap();
         let target = dev.create_bo(4096).unwrap();
-        let load = |ctx: &i915_vdec::drm::Context, value: u32| {
+        let load = |ctx: &i915_rs::drm::Context, value: u32| {
             let cmds = [MI_LOAD_REGISTER_IMM, gpr0, value, MI_NOOP, MI_BATCH_BUFFER_END, MI_NOOP];
             batch.map().unwrap().write(0, &words(&cmds)).unwrap();
             ctx.exec(engine, &batch, 24, &[]).unwrap();
             assert!(batch.wait(5 * SECOND).unwrap());
         };
-        let store = |ctx: &i915_vdec::drm::Context, offset: u64| {
+        let store = |ctx: &i915_rs::drm::Context, offset: u64| {
             let at = target.addr(offset).unwrap();
             let cmds = [MI_STORE_REGISTER_MEM, gpr0, at as u32, (at >> 32) as u32, MI_BATCH_BUFFER_END, MI_NOOP];
             batch.map().unwrap().write(0, &words(&cmds)).unwrap();

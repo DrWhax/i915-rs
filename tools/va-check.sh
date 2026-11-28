@@ -4,13 +4,13 @@
 # Usage: va-check.sh RENDER_NODE_OR_DEVICE FILE...
 # Pictures are compared in the layout the driver delivers, so that no colour
 # conversion sits between the two: NV12, or P010 for 10-bit streams.
-# Needs the driver built: cargo build --release -p i915-vdec-va
+# Needs the driver built: cargo build --release -p i915-rs-va
 set -u
 dev=$1; shift
 here=$(cd "$(dirname "$0")/.." && pwd)
 lib=$here/target/release
-[ -e "$lib/i915_vdec_drv_video.so" ] || ln -sf libi915_vdec_drv_video.so "$lib/i915_vdec_drv_video.so"
-export LIBVA_DRIVER_NAME=i915_vdec LIBVA_DRIVERS_PATH=$lib VDEC_DEVICE=$dev
+[ -e "$lib/i915_rs_drv_video.so" ] || ln -sf libi915_rs_drv_video.so "$lib/i915_rs_drv_video.so"
+export LIBVA_DRIVER_NAME=i915_rs LIBVA_DRIVERS_PATH=$lib VDEC_DEVICE=$dev
 # libva needs some DRM node to open; the driver itself uses VDEC_DEVICE.
 node=$dev; case $dev in /dev/dri/*) ;; *) node=$(ls /dev/dri/renderD* /dev/dri/card* 2>/dev/null | head -1) ;; esac
 T=$(mktemp -d); ok=0; bad=0; soft=0

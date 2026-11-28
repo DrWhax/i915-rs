@@ -3,9 +3,9 @@
 //! Slow and hard on the hardware, so it only runs on request:
 //! `FUZZ_ITERATIONS=500 cargo test --release --test fuzz_hardware -- --ignored --nocapture`
 
-use i915_vdec::decoder::Decoder;
-use i915_vdec::drm::Device;
-use i915_vdec::Error;
+use i915_rs::decoder::Decoder;
+use i915_rs::drm::Device;
+use i915_rs::Error;
 use std::fs;
 
 mod common;
@@ -17,7 +17,7 @@ fn mutated_streams_on_hardware() {
     let iterations: usize = std::env::var("FUZZ_ITERATIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
     let seed: u64 = std::env::var("FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let captures = concat!(env!("CARGO_MANIFEST_DIR"), "/captures");
-    let dev = Device::open(i915_vdec::test_device()).unwrap();
+    let dev = Device::open(i915_rs::test_device()).unwrap();
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let (mut decoded, mut rejected, mut timeouts) = (0, 0, 0);
 
@@ -51,11 +51,11 @@ fn mutated_streams_on_hardware() {
 #[test]
 #[ignore]
 fn mutated_av1_streams_on_hardware() {
-    use i915_vdec::av1dec::Av1Decoder;
+    use i915_rs::av1dec::Av1Decoder;
     let iterations: usize = std::env::var("FUZZ_ITERATIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
     let seed: u64 = std::env::var("FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let captures = concat!(env!("CARGO_MANIFEST_DIR"), "/captures");
-    let dev = Device::open(i915_vdec::test_device()).unwrap();
+    let dev = Device::open(i915_rs::test_device()).unwrap();
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let (mut decoded, mut rejected, mut timeouts) = (0, 0, 0);
     let mut frames_dropped = 0;

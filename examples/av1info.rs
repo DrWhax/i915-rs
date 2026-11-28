@@ -1,9 +1,9 @@
 //! Prints the parsed headers of an AV1 file (IVF or bare OBUs). For checking
 //! the parser against `ffmpeg -bsf:v trace_headers`.
 
-use i915_vdec::av1::frame::{parse_frame_header, parse_tile_group, RefInfo};
-use i915_vdec::av1::seq::SequenceHeader;
-use i915_vdec::av1::{self, *};
+use i915_rs::av1::frame::{parse_frame_header, parse_tile_group, RefInfo};
+use i915_rs::av1::seq::SequenceHeader;
+use i915_rs::av1::{self, *};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = std::fs::read(std::env::args().nth(1).ok_or("usage: av1info FILE")?)?;

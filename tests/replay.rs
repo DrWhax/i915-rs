@@ -2,7 +2,7 @@
 //! and checks the decoded picture. Run with `--features replay`.
 #![cfg(feature = "replay")]
 
-use i915_vdec::drm::{Access, Bo, Device, Engine};
+use i915_rs::drm::{Access, Bo, Device, Engine};
 use std::fs;
 
 const EXEC_OBJECT_WRITE: u64 = 1 << 2;
@@ -39,7 +39,7 @@ fn replay_on(engine: Engine, dir: &str, target: usize) -> Vec<u8> {
     let mut lines = meta.lines();
     let batch_len = field(lines.next().unwrap(), "batch_len=") as u32;
 
-    let dev = Device::open(i915_vdec::test_device()).unwrap();
+    let dev = Device::open(i915_rs::test_device()).unwrap();
     let ctx = dev.create_context().unwrap();
 
     let mut bos: Vec<(Bo, bool)> = Vec::new();
@@ -90,7 +90,7 @@ fn replay_ihd_av1_intra_frame() {
 #[test]
 fn replay_ihd_format_conversion() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/captures/sfc1");
-    if !Device::open(i915_vdec::test_device()).unwrap().is_i915() {
+    if !Device::open(i915_rs::test_device()).unwrap().is_i915() {
         return; // fixed addresses need the i915 backend
     }
     let surface = replay_on(Engine::Enhance, dir, 2); // the output surface in SFC_STATE

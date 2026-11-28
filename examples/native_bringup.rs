@@ -6,7 +6,7 @@
 //!   sysctl vm.nr_hugepages=64
 //!   native_bringup /sys/bus/pci/devices/0000:00:10.0
 
-use i915_vdec::native::raw::{Arena, Mmio, PAGE};
+use i915_rs::native::raw::{Arena, Mmio, PAGE};
 use std::time::{Duration, Instant};
 
 const VCS0: usize = 0x1c0000;

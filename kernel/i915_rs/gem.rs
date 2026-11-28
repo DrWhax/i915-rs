@@ -18,7 +18,7 @@ use kernel::{
 
 use crate::driver::{
     VdecDevice,
-    VdecDrmDriver, //
+    I915RsDrmDriver, //
 };
 
 /// Pages of memory held for the GPU that the rest of the kernel can neither
@@ -121,7 +121,7 @@ impl PinnedDrop for BoData {
 }
 
 impl gem::DriverObject for BoData {
-    type Driver = VdecDrmDriver;
+    type Driver = I915RsDrmDriver;
     type Args = ();
 
     fn new(_dev: &VdecDevice, _size: usize, _args: ()) -> impl PinInit<Self, Error> {

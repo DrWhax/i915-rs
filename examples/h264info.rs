@@ -1,7 +1,7 @@
 //! Prints one line per NAL unit of an H.264 Annex B file: parameter sets and
 //! slice header fields. For looking into streams the decoder handles oddly.
 
-use i915_vdec::h264::{self, Pps, SliceHeader, Sps};
+use i915_rs::h264::{self, Pps, SliceHeader, Sps};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = std::fs::read(std::env::args().nth(1).ok_or("usage: h264info FILE")?)?;

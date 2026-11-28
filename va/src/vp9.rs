@@ -4,8 +4,8 @@
 
 use crate::ffi;
 use crate::mem::Plain;
-use i915_vdec::hcp::Vp9Segment;
-use i915_vdec::vp9dec::Vp9Params;
+use i915_rs::hcp::Vp9Segment;
+use i915_rs::vp9dec::Vp9Params;
 
 /// VADecPictureParameterBufferVP9.
 #[repr(C)]

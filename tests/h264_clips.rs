@@ -1,8 +1,8 @@
 //! Decodes the captured clips and checks (a) every frame against ffmpeg's
 //! software decoder and (b) every batch against the one iHD submitted.
 
-use i915_vdec::decoder::Decoder;
-use i915_vdec::drm::Device;
+use i915_rs::decoder::Decoder;
+use i915_rs::drm::Device;
 use std::fs;
 
 const CAPTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/captures");
@@ -91,7 +91,7 @@ fn captured_buffers(meta: &str) -> Vec<(u64, u64)> {
 fn check_clip(name: &str, frames: usize) {
     let dir = format!("{CAPTURES}/{name}");
     let stream = fs::read(format!("{dir}/{name}.h264")).unwrap();
-    let mut decoder = Decoder::new(Device::open(i915_vdec::test_device()).unwrap()).unwrap();
+    let mut decoder = Decoder::new(Device::open(i915_rs::test_device()).unwrap()).unwrap();
     decoder.enable_trace();
     let decoded = decoder.decode(&stream).unwrap();
     if frames != 0 {
@@ -177,7 +177,7 @@ fn larger_picture_without_idr_is_dropped() {
     let reference = std::fs::read(format!("{CAPTURES}/b8/b8.sw.yuv")).unwrap();
     // 640x480 parameter sets and five P pictures, their IDR picture removed.
     let large = std::fs::read(format!("{CAPTURES}/geom/noidr.h264")).unwrap();
-    let mut decoder = Decoder::new(Device::open(i915_vdec::test_device()).unwrap()).unwrap();
+    let mut decoder = Decoder::new(Device::open(i915_rs::test_device()).unwrap()).unwrap();
     let frames = decoder.decode(&[small, large].concat()).unwrap();
     let out: Vec<u8> = frames.iter().flat_map(|f| f.nv12.iter().copied()).collect();
     assert!(out == reference, "the pictures before the size change differ from software decode");

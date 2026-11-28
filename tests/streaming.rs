@@ -1,16 +1,16 @@
 //! The streaming interfaces must give the same frames as whole-stream decoding,
 //! however the input is cut up.
 
-use i915_vdec::av1;
-use i915_vdec::av1dec::Av1Decoder;
-use i915_vdec::decoder::Decoder;
-use i915_vdec::drm::Device;
+use i915_rs::av1;
+use i915_rs::av1dec::Av1Decoder;
+use i915_rs::decoder::Decoder;
+use i915_rs::drm::Device;
 use std::fs;
 
 const CAPTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/captures");
 
 fn device() -> Device {
-    Device::open(i915_vdec::test_device()).unwrap()
+    Device::open(i915_rs::test_device()).unwrap()
 }
 
 #[test]
@@ -96,8 +96,8 @@ fn push_hands_out_a_few_pictures_at_a_time() {
     assert!(out == reference.repeat(8), "output differs from software decode");
 
     // Same back-pressure guarantee for HevcStreamDecoder.
-    use i915_vdec::hevcenc::HevcEncoder;
-    use i915_vdec::hevcstream::HevcStreamDecoder;
+    use i915_rs::hevcenc::HevcEncoder;
+    use i915_rs::hevcstream::HevcStreamDecoder;
     let yuv = fs::read(format!("{CAPTURES}/vp9a/vp9a.sw.yuv")).unwrap();
     let frame_sz = 352 * 288 * 3 / 2;
     let mut enc = HevcEncoder::new(device(), 352, 288).unwrap();
@@ -179,7 +179,7 @@ fn vp9_matches_software() {
         let file = fs::read(format!("{CAPTURES}/{clip}/{clip}.ivf")).unwrap();
         let reference = fs::read(format!("{CAPTURES}/{clip}/{clip}.sw.yuv")).unwrap();
         for pipelined in [false, true] {
-            let mut decoder = i915_vdec::vp9dec::Vp9Decoder::new(device()).unwrap();
+            let mut decoder = i915_rs::vp9dec::Vp9Decoder::new(device()).unwrap();
             decoder.set_pipelined(pipelined);
             let mut out = Vec::new();
             for chunk in av1::chunks(&file).unwrap() {
@@ -205,7 +205,7 @@ fn hevc_matches_software() {
         let stream = fs::read(format!("{CAPTURES}/{clip}/{clip}.h265")).unwrap();
         let reference = fs::read(format!("{CAPTURES}/{clip}/{clip}.sw.yuv")).unwrap();
         for (piece, pipelined) in [(usize::MAX, false), (7, false), (4096, true)] {
-            let mut decoder = i915_vdec::hevcstream::HevcStreamDecoder::new(device()).unwrap();
+            let mut decoder = i915_rs::hevcstream::HevcStreamDecoder::new(device()).unwrap();
             decoder.set_pipelined(pipelined);
             let mut out = Vec::new();
             for chunk in stream.chunks(piece.min(stream.len())) {

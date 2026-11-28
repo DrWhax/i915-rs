@@ -23,7 +23,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "i915-vdec"
+name = "i915-rs"
 version = "0.1.0"
 dependencies = [
  "landlock",
@@ -32,10 +32,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "i915-vdec-va"
+name = "i915-rs-va"
 version = "0.1.0"
 dependencies = [
- "i915-vdec",
+ "i915-rs",
  "libc",
 ]
 

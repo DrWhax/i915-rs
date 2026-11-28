@@ -9,14 +9,14 @@
 //!
 //! Usage: vdec [--device /dev/dri/renderD128] [--no-sandbox] [--y4m] [--fps N[/D]] < in > out
 
-use i915_vdec::av1;
-use i915_vdec::av1dec::Av1Decoder;
-use i915_vdec::decoder::{Decoder, Frame};
-use i915_vdec::drm::Device;
-use i915_vdec::hevcstream::HevcStreamDecoder;
-use i915_vdec::sandbox;
-use i915_vdec::vp9dec::Vp9Decoder;
-use i915_vdec::Format;
+use i915_rs::av1;
+use i915_rs::av1dec::Av1Decoder;
+use i915_rs::decoder::{Decoder, Frame};
+use i915_rs::drm::Device;
+use i915_rs::hevcstream::HevcStreamDecoder;
+use i915_rs::sandbox;
+use i915_rs::vp9dec::Vp9Decoder;
+use i915_rs::Format;
 use std::io::{Read, Write};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -35,7 +35,7 @@ fn fill(input: &mut impl Read, buf: &mut Vec<u8>, want: usize) -> Res<bool> {
 }
 
 fn run() -> Res<()> {
-    let mut device = i915_vdec::test_device();
+    let mut device = i915_rs::test_device();
     let mut sandboxed = true;
     let mut y4m = false;
     let mut fps = String::from("30:1");
@@ -113,7 +113,7 @@ fn run() -> Res<()> {
         let mut buf = Vec::new();
         // (Enough to see what an IVF container holds.)
         fill(&mut input, &mut buf, 12)?;
-        let format = i915_vdec::sniff(&buf);
+        let format = i915_rs::sniff(&buf);
         if format == Format::Hevc {
             loop {
                 for f in write(hevc.push(&buf)?)? {

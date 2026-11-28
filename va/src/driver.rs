@@ -10,13 +10,13 @@
 
 use crate::ffi;
 use crate::mem::{read, Shared};
-use i915_vdec::av1::frame::FilmGrain;
-use i915_vdec::av1dec::{Av1Decoder, Decoded, StatelessTile};
-use i915_vdec::drm::{Bo, Context, Device, Map, Waiter};
-use i915_vdec::h264::{Pps, ScalingLists, Sps, Structure};
-use i915_vdec::sfc::{self, Output, Scratch};
-use i915_vdec::stateless::{self, H264ListEntry, H264Reference, H264Slice, Surface};
-use i915_vdec::surface::{Detile, Nv12Layout, TileWrite};
+use i915_rs::av1::frame::FilmGrain;
+use i915_rs::av1dec::{Av1Decoder, Decoded, StatelessTile};
+use i915_rs::drm::{Bo, Context, Device, Map, Waiter};
+use i915_rs::h264::{Pps, ScalingLists, Sps, Structure};
+use i915_rs::sfc::{self, Output, Scratch};
+use i915_rs::stateless::{self, H264ListEntry, H264Reference, H264Slice, Surface};
+use i915_rs::surface::{Detile, Nv12Layout, TileWrite};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -73,7 +73,7 @@ const ZIGZAG_8X8: [usize; 64] = [
 
 fn log(what: &str, detail: &dyn std::fmt::Display) {
     if std::env::var_os("VDEC_DEBUG").is_some() {
-        eprintln!("i915-vdec VA driver: {what}: {detail}");
+        eprintln!("i915-rs VA driver: {what}: {detail}");
     }
 }
 
@@ -90,9 +90,9 @@ pub struct Buffer {
 }
 
 enum Encoded {
-    H264(i915_vdec::h264enc::Pending),
-    Hevc(i915_vdec::hevcenc::Pending),
-    Vp9(i915_vdec::vp9enc::Pending),
+    H264(i915_rs::h264enc::Pending),
+    Hevc(i915_rs::hevcenc::Pending),
+    Vp9(i915_rs::vp9enc::Pending),
 }
 
 impl Encoded {
@@ -120,19 +120,19 @@ struct Target {
     /// predict from it).
     av1: Option<(Decoded, Option<FilmGrain>)>,
     /// The VP9 frame this surface shows.
-    vp9: Option<i915_vdec::vp9dec::Decoded>,
+    vp9: Option<i915_rs::vp9dec::Decoded>,
     /// The HEVC picture this surface shows.
-    hevc: Option<i915_vdec::hevcdec::Decoded>,
+    hevc: Option<i915_rs::hevcdec::Decoded>,
     /// A picture the application uploaded (Y-tiled NV12 or P010 in a GPU buffer, with bit depth 8 or 10), ready to encode.
     upload: Option<(Bo, Nv12Layout, u8)>,
     /// A YUV picture produced by video processing (Y-tiled NV12 or P010, with bit depth 8 or 10).
     processed: Option<(Bo, Nv12Layout, u8)>,
     /// The reconstruction of the frame encoded into this surface.
-    reconstruction: Option<Rc<i915_vdec::h264enc::Reconstruction>>,
+    reconstruction: Option<Rc<i915_rs::h264enc::Reconstruction>>,
     /// The same for an HEVC frame, with whether it was an intra frame.
-    hevc_reconstruction: Option<Rc<(i915_vdec::hevcenc::Reconstruction, bool)>>,
+    hevc_reconstruction: Option<Rc<(i915_rs::hevcenc::Reconstruction, bool)>>,
     /// The same for a VP9 frame.
-    vp9_reconstruction: Option<Rc<i915_vdec::vp9enc::Reconstruction>>,
+    vp9_reconstruction: Option<Rc<i915_rs::vp9enc::Reconstruction>>,
     /// A linear copy of the picture for other devices to import, kept up to
     /// date after every decode once the surface has been exported. (The
     /// hardware decodes into a tiled layout only this GPU's own drivers read.)
@@ -271,8 +271,8 @@ impl RcState {
         }
     }
 
-    fn rate_control(&self, qp: u32) -> (i915_vdec::brc::RateControl, (u32, u32), u32) {
-        use i915_vdec::brc::RateControl;
+    fn rate_control(&self, qp: u32) -> (i915_rs::brc::RateControl, (u32, u32), u32) {
+        use i915_rs::brc::RateControl;
         let rc = if self.mode & ffi::VA_RC_CBR != 0 && self.bits_per_second > 0 {
             RateControl::Cbr {
                 bitrate: self.bits_per_second,
@@ -322,9 +322,9 @@ pub struct Driver {
     /// Made when the first AV1 picture arrives.
     av1: Option<Av1Decoder>,
     /// Made when the first VP9 picture arrives.
-    vp9: Option<i915_vdec::vp9dec::Vp9Decoder>,
+    vp9: Option<i915_rs::vp9dec::Vp9Decoder>,
     /// Made when the first HEVC picture arrives.
-    hevc: Option<i915_vdec::hevcdec::HevcDecoder>,
+    hevc: Option<i915_rs::hevcdec::HevcDecoder>,
     /// Working buffers of the scaler, kept between frames of one size.
     scratch: Option<Scratch>,
     next_id: u32,
@@ -332,9 +332,9 @@ pub struct Driver {
     /// The configurations that are for encoding, mapped to their rate-control mode.
     encode_configs: HashMap<u32, u32>,
     /// Made when the first picture to encode arrives, for its size.
-    encoder: Option<i915_vdec::h264enc::H264Encoder>,
-    hevc_encoder: Option<i915_vdec::hevcenc::HevcEncoder>,
-    vp9_encoder: Option<i915_vdec::vp9enc::Vp9Encoder>,
+    encoder: Option<i915_rs::h264enc::H264Encoder>,
+    hevc_encoder: Option<i915_rs::hevcenc::HevcEncoder>,
+    vp9_encoder: Option<i915_rs::vp9enc::Vp9Encoder>,
     contexts: HashMap<u32, Picture>,
     surfaces: HashMap<u32, Target>,
     buffers: HashMap<u32, Buffer>,
@@ -673,8 +673,8 @@ impl Driver {
         decoded.map_err(|e| {
             log("picture not decoded", &e);
             match e {
-                i915_vdec::Error::Unsupported(_) => ffi::VA_STATUS_ERROR_UNIMPLEMENTED,
-                i915_vdec::Error::Io(_) => ffi::VA_STATUS_ERROR_OPERATION_FAILED,
+                i915_rs::Error::Unsupported(_) => ffi::VA_STATUS_ERROR_UNIMPLEMENTED,
+                i915_rs::Error::Io(_) => ffi::VA_STATUS_ERROR_OPERATION_FAILED,
                 _ => ffi::VA_STATUS_ERROR_DECODING_ERROR,
             }
         })
@@ -693,8 +693,8 @@ impl Driver {
     /// Scales and converts a decoded or uploaded picture (8-bit NV12 or 10-bit
     /// P010) into the target surface (BGRA, NV12, or P010) on the video
     /// enhancement engine.
-    fn process(&mut self, target_id: u32, picture: &Picture) -> i915_vdec::Result<()> {
-        use i915_vdec::Error::Invalid;
+    fn process(&mut self, target_id: u32, picture: &Picture) -> i915_rs::Result<()> {
+        use i915_rs::Error::Invalid;
         let pipeline = picture.pipeline.ok_or(Invalid("no pipeline parameters"))?;
         if pipeline.source == target_id {
             return Err(Invalid("processing a surface into itself"));
@@ -799,8 +799,8 @@ impl Driver {
     }
 
     /// Gives the target and every reference of an H.264 picture its storage.
-    fn prepare_h264(&mut self, target: u32, picture: &Picture) -> i915_vdec::Result<()> {
-        use i915_vdec::Error::Invalid;
+    fn prepare_h264(&mut self, target: u32, picture: &Picture) -> i915_rs::Result<()> {
+        use i915_rs::Error::Invalid;
         let parameters = picture.parameters.as_deref().ok_or(Invalid("no picture parameters"))?;
         let p: ffi::VAPictureParameterBufferH264 = read(parameters).map_err(|_| Invalid("parameter buffer too small"))?;
         let references = p.ReferenceFrames.iter().filter(|r| r.flags & ffi::VA_PICTURE_H264_INVALID == 0);
@@ -817,8 +817,8 @@ impl Driver {
     /// Returns the GPU buffer and Y-tiled layout of a surface suitable for
     /// encoding at `bit_depth` (8-bit NV12 or 10-bit P010: uploaded directly,
     /// decoded, or video-processed).
-    fn encode_source(t: &Target, bit_depth: u8) -> i915_vdec::Result<(&Bo, Nv12Layout)> {
-        use i915_vdec::Error::{Invalid, Unsupported};
+    fn encode_source(t: &Target, bit_depth: u8) -> i915_rs::Result<(&Bo, Nv12Layout)> {
+        use i915_rs::Error::{Invalid, Unsupported};
         if let Some((bo, layout, bd)) = t.processed.as_ref().or(t.upload.as_ref()) {
             if *bd != bit_depth {
                 return Err(Unsupported("encoding source bit depth mismatch"));
@@ -1012,19 +1012,19 @@ impl Driver {
 
     /// Waits for a submitted encode job and writes its bitstream straight from
     /// the GPU output buffer into the VA coded buffer.
-    fn finish_encode(&self, pending: PendingEncode) -> i915_vdec::Result<()> {
+    fn finish_encode(&self, pending: PendingEncode) -> i915_rs::Result<()> {
         let write = |map: &Map, count: usize| self.fill_coded_buffer_from_map(pending.coded_buffer, map, count);
         match pending.job {
             Encoded::H264(job) => {
-                let encoder = self.encoder.as_ref().ok_or(i915_vdec::Error::Invalid("no encoder"))?;
+                let encoder = self.encoder.as_ref().ok_or(i915_rs::Error::Invalid("no encoder"))?;
                 encoder.finish_with(job, write)
             }
             Encoded::Hevc(job) => {
-                let encoder = self.hevc_encoder.as_ref().ok_or(i915_vdec::Error::Invalid("no encoder"))?;
+                let encoder = self.hevc_encoder.as_ref().ok_or(i915_rs::Error::Invalid("no encoder"))?;
                 encoder.finish_with(job, write)
             }
             Encoded::Vp9(job) => {
-                let encoder = self.vp9_encoder.as_ref().ok_or(i915_vdec::Error::Invalid("no encoder"))?;
+                let encoder = self.vp9_encoder.as_ref().ok_or(i915_rs::Error::Invalid("no encoder"))?;
                 encoder.finish_with(job, write)
             }
         }
@@ -1032,10 +1032,10 @@ impl Driver {
 
     /// Encodes the picture in surface `source`, with the headers packed by the
     /// application, submitting asynchronously into the coded buffer it names.
-    fn encode_h264(&mut self, source: u32, picture: &mut Picture) -> i915_vdec::Result<()> {
+    fn encode_h264(&mut self, source: u32, picture: &mut Picture) -> i915_rs::Result<()> {
         use crate::enc;
-        use i915_vdec::h264enc::{FrameSettings, H264Encoder, Header};
-        use i915_vdec::Error::{Invalid, Unsupported};
+        use i915_rs::h264enc::{FrameSettings, H264Encoder, Header};
+        use i915_rs::Error::{Invalid, Unsupported};
         let mut parameters = None;
         let mut slice = None;
         let mut headers: Vec<Header> = Vec::new();
@@ -1113,7 +1113,7 @@ impl Driver {
         let (rc, fps, keyint) = picture.rc.rate_control(qp);
         encoder.set_rate_control(rc, fps, keyint)?;
         let (source_bo, source_layout) = Self::encode_source(self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?, 8)?;
-        let mut refs: Vec<&i915_vdec::h264enc::Reconstruction> = Vec::new();
+        let mut refs: Vec<&i915_rs::h264enc::Reconstruction> = Vec::new();
         if !intra {
             for &id in s.references.iter().take(3) {
                 let r = self
@@ -1141,10 +1141,10 @@ impl Driver {
 
     /// Copies an encoded stream directly from a mapped GPU output buffer into
     /// a VA coded buffer, writing the `VACodedBufferSegment` header in front.
-    fn fill_coded_buffer_from_map(&self, id: u32, map: &Map, count: usize) -> i915_vdec::Result<()> {
+    fn fill_coded_buffer_from_map(&self, id: u32, map: &Map, count: usize) -> i915_rs::Result<()> {
         use crate::enc;
         let coded = self.buffers.get(&id).filter(|b| b.kind == ffi::VABufferType_VAEncCodedBufferType);
-        let coded = coded.ok_or(i915_vdec::Error::Invalid("no coded buffer"))?;
+        let coded = coded.ok_or(i915_rs::Error::Invalid("no coded buffer"))?;
         let room = coded.memory.len().saturating_sub(enc::SEGMENT_DATA);
         const OVERFLOW: u32 = 0x1000;
         let (kept, status) = if count > room { (room, OVERFLOW) } else { (count, 0) };
@@ -1167,10 +1167,10 @@ impl Driver {
 
     /// Encodes the picture in surface `source` as an HEVC frame, submitting
     /// asynchronously into the coded buffer it names.
-    fn encode_hevc(&mut self, source: u32, picture: &mut Picture) -> i915_vdec::Result<()> {
+    fn encode_hevc(&mut self, source: u32, picture: &mut Picture) -> i915_rs::Result<()> {
         use crate::enc;
-        use i915_vdec::hevcenc::{FrameSettings, Header, HevcEncoder};
-        use i915_vdec::Error::{Invalid, Unsupported};
+        use i915_rs::hevcenc::{FrameSettings, Header, HevcEncoder};
+        use i915_rs::Error::{Invalid, Unsupported};
         let mut parameters = None;
         let mut slice = None;
         let mut headers: Vec<Header> = Vec::new();
@@ -1256,8 +1256,8 @@ impl Driver {
         let (rc, fps, keyint) = picture.rc.rate_control(qp);
         encoder.set_rate_control(rc, fps, keyint)?;
         let (source_bo, source_layout) = Self::encode_source(self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?, bit_depth)?;
-        let mut l0_refs: Vec<i915_vdec::hevcenc::Reference> = Vec::new();
-        let mut l1_refs: Vec<i915_vdec::hevcenc::Reference> = Vec::new();
+        let mut l0_refs: Vec<i915_rs::hevcenc::Reference> = Vec::new();
+        let mut l1_refs: Vec<i915_rs::hevcenc::Reference> = Vec::new();
         if !intra {
             for &(id, poc) in &s.l0 {
                 let (rec, ref_intra) = self
@@ -1265,7 +1265,7 @@ impl Driver {
                     .get(&id)
                     .and_then(|t| t.hevc_reconstruction.as_deref())
                     .ok_or(Invalid("reference surface without a picture"))?;
-                l0_refs.push(i915_vdec::hevcenc::Reference { reconstruction: rec, poc, intra: *ref_intra });
+                l0_refs.push(i915_rs::hevcenc::Reference { reconstruction: rec, poc, intra: *ref_intra });
             }
             for &(id, poc) in &s.l1 {
                 let (rec, ref_intra) = self
@@ -1273,7 +1273,7 @@ impl Driver {
                     .get(&id)
                     .and_then(|t| t.hevc_reconstruction.as_deref())
                     .ok_or(Invalid("reference surface without a picture"))?;
-                l1_refs.push(i915_vdec::hevcenc::Reference { reconstruction: rec, poc, intra: *ref_intra });
+                l1_refs.push(i915_rs::hevcenc::Reference { reconstruction: rec, poc, intra: *ref_intra });
             }
         }
         let current = encoder.reconstruction()?;
@@ -1303,10 +1303,10 @@ impl Driver {
 
     /// Encodes the picture in surface `source` as a VP9 Profile 0 frame,
     /// submitting asynchronously into the coded buffer it names.
-    fn encode_vp9(&mut self, source: u32, picture: &mut Picture) -> i915_vdec::Result<()> {
+    fn encode_vp9(&mut self, source: u32, picture: &mut Picture) -> i915_rs::Result<()> {
         use crate::enc;
-        use i915_vdec::vp9enc::{FrameSettings, Vp9Encoder};
-        use i915_vdec::Error::Invalid;
+        use i915_rs::vp9enc::{FrameSettings, Vp9Encoder};
+        use i915_rs::Error::Invalid;
         let mut parameters = None;
         for (kind, bytes) in &picture.given {
             match *kind {
@@ -1355,7 +1355,7 @@ impl Driver {
         let (rc, fps, keyint) = picture.rc.rate_control(q as u32);
         encoder.set_rate_control(rc, fps, keyint)?;
         let (source_bo, source_layout) = Self::encode_source(self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?, 8)?;
-        let mut refs: [Option<&i915_vdec::vp9enc::Reconstruction>; 3] = [None, None, None];
+        let mut refs: [Option<&i915_rs::vp9enc::Reconstruction>; 3] = [None, None, None];
         if !p.key_frame {
             for (slot, &idx) in p.ref_frame_idx.iter().enumerate() {
                 let surf_id = p.reference_frames[idx as usize & 7];
@@ -1415,9 +1415,9 @@ impl Driver {
     }
 
     /// Decodes an HEVC picture into the target surface.
-    fn decode_hevc(&mut self, target: u32, picture: &Picture) -> i915_vdec::Result<()> {
-        use i915_vdec::hevcdec::{HevcDecoder, HevcReference};
-        use i915_vdec::Error::Invalid;
+    fn decode_hevc(&mut self, target: u32, picture: &Picture) -> i915_rs::Result<()> {
+        use i915_rs::hevcdec::{HevcDecoder, HevcReference};
+        use i915_rs::Error::Invalid;
         let bad = |_| Invalid("parameter buffer too small");
         let parameters = picture.parameters.as_deref().ok_or(Invalid("no picture parameters"))?;
         let p: crate::hevc::PictureParameters = read(parameters).map_err(bad)?;
@@ -1473,8 +1473,8 @@ impl Driver {
     }
 
     /// Decodes a VP9 frame into the target surface.
-    fn decode_vp9(&mut self, target: u32, picture: &Picture) -> i915_vdec::Result<()> {
-        use i915_vdec::Error::Invalid;
+    fn decode_vp9(&mut self, target: u32, picture: &Picture) -> i915_rs::Result<()> {
+        use i915_rs::Error::Invalid;
         let bad = |_| Invalid("parameter buffer too small");
         let parameters = picture.parameters.as_deref().ok_or(Invalid("no picture parameters"))?;
         let p: crate::vp9::PictureParameters = read(parameters).map_err(bad)?;
@@ -1487,7 +1487,7 @@ impl Driver {
             .and_then(|end| data.get(s.slice_data_offset as usize..end))
             .ok_or(Invalid("frame data outside its buffer"))?;
         if p.profile != 0 || p.bit_depth != 8 {
-            return Err(i915_vdec::Error::Unsupported("VP9 other than profile 0"));
+            return Err(i915_rs::Error::Unsupported("VP9 other than profile 0"));
         }
         let params = crate::vp9::params(&p, &s);
 
@@ -1505,7 +1505,7 @@ impl Driver {
             _ => return Err(Invalid("VP9 reference surface without a picture")),
         };
         if self.vp9.is_none() {
-            let mut dec = i915_vdec::vp9dec::Vp9Decoder::with_context(self.dev.clone(), self.ctx.clone())?;
+            let mut dec = i915_rs::vp9dec::Vp9Decoder::with_context(self.dev.clone(), self.ctx.clone())?;
             dec.set_pipelined(true);
             self.vp9 = Some(dec);
         }
@@ -1523,8 +1523,8 @@ impl Driver {
     }
 
     /// Decodes an AV1 frame and attaches it to the surfaces that show it.
-    fn decode_av1(&mut self, target: u32, picture: &Picture) -> i915_vdec::Result<()> {
-        use i915_vdec::Error::Invalid;
+    fn decode_av1(&mut self, target: u32, picture: &Picture) -> i915_rs::Result<()> {
+        use i915_rs::Error::Invalid;
         let bad = |_| Invalid("parameter buffer too small");
         let parameters = picture.parameters.as_deref().ok_or(Invalid("no picture parameters"))?;
         let p: ffi::VADecPictureParameterBufferAV1 = read(parameters).map_err(bad)?;
@@ -1611,8 +1611,8 @@ impl Driver {
     }
 
     /// Decodes the picture; returns the top field it leaves open, if any.
-    fn decode_h264(&self, target_id: u32, picture: &Picture) -> i915_vdec::Result<Option<(u32, i32)>> {
-        use i915_vdec::Error::{Invalid, Unsupported};
+    fn decode_h264(&self, target_id: u32, picture: &Picture) -> i915_rs::Result<Option<(u32, i32)>> {
+        use i915_rs::Error::{Invalid, Unsupported};
         let bad = |_| Invalid("parameter buffer too small");
         let parameters = picture.parameters.as_deref().ok_or(Invalid("no picture parameters"))?;
         let p: ffi::VAPictureParameterBufferH264 = read(parameters).map_err(bad)?;
@@ -1866,7 +1866,7 @@ impl Driver {
     /// chroma) with its width, height and bytes per sample. A surface never
     /// decoded into gives an empty picture.
     fn picture(&mut self, surface: u32) -> Outcome<(Vec<u8>, usize, usize, usize)> {
-        let failed = |e: i915_vdec::Error| {
+        let failed = |e: i915_rs::Error| {
             log("surface read", &e);
             ffi::VA_STATUS_ERROR_OPERATION_FAILED
         };

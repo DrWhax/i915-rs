@@ -11,7 +11,7 @@ A stack for the N97's iGPU (8086:46d1) with no C GPU driver in the decode, rende
 
 | Layer | Where | State |
 |---|---|---|
-| Kernel driver (Rust, out of tree) | `kernel/i915_vdec/` | Render, video and enhancement engines; registers as DRM driver `i915` so Mesa's iris/anv run on it |
+| Kernel driver (Rust, out of tree) | `kernel/i915_rs/` | Render, video and enhancement engines; registers as DRM driver `i915` so Mesa's iris/anv run on it |
 | Kernel tree patch | `kernel/tree/`, applied by `kernel/install.sh` | Rust wrappers the driver needs that Linux 7.3.6 lacks |
 | Userspace decoders | `src/` | H.264, AV1, VP9, HEVC (Main, Main 10) |
 | Userspace encoders | `src/h264enc/`, `src/hevcenc.rs` | H.264 and HEVC, constant quantiser |
@@ -56,7 +56,7 @@ entry `rust-pt`. It is not the default, so after any plain reboot or reset:
 ```sh
 sudo grub-reboot rust-pt && sudo systemctl reboot     # then wait about 80 s
 uname -rv                                             # 7.3.6-rust #13
-sudo ~/i915-vdec/tools/kernel-setup.sh 0000:01:00.0   # bind the Rust driver
+sudo ~/i915-rs/tools/kernel-setup.sh 0000:01:00.0   # bind the Rust driver
 ```
 
 **If the VM stops answering** (a hang, or a real suspend that never wakes), reset it through
@@ -75,7 +75,7 @@ After a reset it comes up on the stock kernel with the C i915 driver; boot `rust
 
 | Path | What |
 |---|---|
-| `~/i915-vdec` | The synced source tree and its `target/` |
+| `~/i915-rs` | The synced source tree and its `target/` |
 | `~/kernel/linux-7.3.6` | The kernel tree the driver and the tree patch are built in |
 | `~/modinst.sh` | Installs the freshly built module and rebinds; prints the render node |
 | `~/glmark.sh`, `~/vkshot.sh NAME ENV=..` | glmark2 and vkcube under a headless Weston (screenshots in `/tmp`) |
@@ -93,10 +93,10 @@ Source lives on the Mac in this directory. Build and test happen on the VM.
 ```sh
 # Sync and build (the crate is Linux-only; macOS diagnostics are noise)
 rsync -az --exclude target --exclude .git --exclude captures \
-  -e "ssh -i ~/.ssh/id_nopass -o IdentitiesOnly=yes" ./ jurre@192.168.1.100:i915-vdec/
+  -e "ssh -i ~/.ssh/id_nopass -o IdentitiesOnly=yes" ./ jurre@192.168.1.100:i915-rs/
 ssh -i ~/.ssh/id_nopass -o IdentitiesOnly=yes jurre@192.168.1.100
-cd ~/i915-vdec && ~/.cargo/bin/cargo build --release --all-targets --features replay
-~/.cargo/bin/cargo build --release -p i915-vdec-va
+cd ~/i915-rs && ~/.cargo/bin/cargo build --release --all-targets --features replay
+~/.cargo/bin/cargo build --release -p i915-rs-va
 ```
 
 `captures/` is excluded from the rsync; new test clips have to be copied both ways by hand.
@@ -105,12 +105,12 @@ cd ~/i915-vdec && ~/.cargo/bin/cargo build --release --all-targets --features re
 
 ```sh
 export PATH=$HOME/.cargo/bin:$PATH          # without this make picks a rustc that fails on "jump-tables"
-cp ~/i915-vdec/kernel/i915_vdec/*.rs ~/kernel/linux-7.3.6/drivers/gpu/drm/i915_vdec/
-cd ~/kernel/linux-7.3.6 && make LLVM=1 -j3 M=drivers/gpu/drm/i915_vdec modules
+cp ~/i915-rs/kernel/i915_rs/*.rs ~/kernel/linux-7.3.6/drivers/gpu/drm/i915_rs/
+cd ~/kernel/linux-7.3.6 && make LLVM=1 -j3 M=drivers/gpu/drm/i915_rs modules
 ~/modinst.sh                                # installs the module, rebinds, prints the render node
 ```
 
-A module-only rebuild is enough unless `kernel/tree/`, `kernel/install.sh` or `kernel/i915_vdec_drm.h`
+A module-only rebuild is enough unless `kernel/tree/`, `kernel/install.sh` or `kernel/i915_rs_drm.h`
 changed. Then: `sh kernel/install.sh ~/kernel/linux-7.3.6`, `make LLVM=1 -j3` (about 2 minutes),
 `sudo env PATH=$HOME/.cargo/bin:$PATH make LLVM=1 modules_install install`, `sudo grub-reboot rust-pt`, reboot.
 The VM currently runs kernel build #13.
@@ -122,7 +122,7 @@ The VM currently runs kernel build #13.
 
 ### Checks
 
-| What | Command (on the VM, in `~/i915-vdec`, `N` = render node) |
+| What | Command (on the VM, in `~/i915-rs`, `N` = render node) |
 |---|---|
 | All tests | `VDEC_DEVICE=$N cargo test --release --features replay --no-fail-fast` (65 pass) |
 | H.264 conformance | `VDEC_DEVICE=$N tools/conformance.sh target/release/examples/decode ~/conformance` |
@@ -242,9 +242,9 @@ In the order I would take them.
 
 | Path | What |
 |---|---|
-| `kernel/i915_vdec/engine.rs` | Engines, scheduling, interrupts, power, reset, suspend |
-| `kernel/i915_vdec/file.rs` | The i915 ioctl interface |
-| `kernel/i915_vdec/vm.rs`, `gem.rs` | Address spaces, buffers, memory budget |
+| `kernel/i915_rs/engine.rs` | Engines, scheduling, interrupts, power, reset, suspend |
+| `kernel/i915_rs/file.rs` | The i915 ioctl interface |
+| `kernel/i915_rs/vm.rs`, `gem.rs` | Address spaces, buffers, memory budget |
 | `src/drm.rs`, `src/batch.rs` | Userspace side: buffers, pool, submission, pipelining |
 | `src/decoder.rs`, `src/av1dec.rs`, `src/vp9dec.rs`, `src/hevcstream.rs` | Stream decoders |
 | `src/hevcdec.rs` | HEVC hardware layer (stateless; used by the stream decoder and VA) |

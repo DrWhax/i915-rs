@@ -559,7 +559,7 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         to_result(unsafe {
             bindings::aperture_remove_conflicting_pci_devices(
                 pdev,
-                c"i915_vdec".as_ptr().cast(),
+                c"i915_rs".as_ptr().cast(),
             )
         })
     }

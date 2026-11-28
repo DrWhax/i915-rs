@@ -1,10 +1,10 @@
 //! The scaler and format converter, against what iHD produced for the same
 //! picture (captures/sfc1; see tools/ihd-dump).
 
-use i915_vdec::batch::Batch;
-use i915_vdec::drm::{Bo, Device};
-use i915_vdec::sfc::{self, Output, Scratch, Target};
-use i915_vdec::surface::Nv12Layout;
+use i915_rs::batch::Batch;
+use i915_rs::drm::{Bo, Device};
+use i915_rs::sfc::{self, Output, Scratch, Target};
+use i915_rs::surface::Nv12Layout;
 use std::fs;
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/captures/sfc1");
@@ -21,7 +21,7 @@ fn source(dev: &Device) -> (Bo, Nv12Layout) {
 /// Converts the capture's picture and returns the output picture: BGRA rows,
 /// or NV12 (which the converter writes Y-tiled, like the decoder).
 fn convert(width: u32, height: u32, bgra: bool) -> Option<Vec<u8>> {
-    let dev = Device::open(i915_vdec::test_device()).unwrap();
+    let dev = Device::open(i915_rs::test_device()).unwrap();
     if dev.is_native() {
         return None; // the userspace driver runs the video engine only
     }
@@ -75,7 +75,7 @@ fn nv12_upscaled_matches_ihd() {
 #[test]
 fn nv12_same_size_keeps_luma_exactly() {
     let Some(ours) = convert(320, 240, false) else { return };
-    let (_, layout) = source(&Device::open(i915_vdec::test_device()).unwrap());
+    let (_, layout) = source(&Device::open(i915_rs::test_device()).unwrap());
     let tiled = fs::read(format!("{DIR}/0001.pre.6")).unwrap();
     let expected = layout.read_nv12(&tiled, [0; 4], 1).unwrap();
     let luma = 320 * 240;
@@ -89,7 +89,7 @@ fn nv12_same_size_keeps_luma_exactly() {
 fn downscaling_gives_a_plausible_picture() {
     let Some(ours) = convert(160, 120, false) else { return };
     // Half size: each output sample should be near the mean of the 2x2 inputs.
-    let (_, layout) = source(&Device::open(i915_vdec::test_device()).unwrap());
+    let (_, layout) = source(&Device::open(i915_rs::test_device()).unwrap());
     let full = layout.read_nv12(&fs::read(format!("{DIR}/0001.pre.6")).unwrap(), [0; 4], 1).unwrap();
     let mut error = 0u64;
     for y in 0..120usize {
@@ -105,7 +105,7 @@ fn downscaling_gives_a_plausible_picture() {
 /// The generated commands are iHD's, word for word, apart from addresses.
 #[test]
 fn commands_match_ihd() {
-    let dev = Device::open(i915_vdec::test_device()).unwrap();
+    let dev = Device::open(i915_rs::test_device()).unwrap();
     if dev.is_native() {
         return;
     }
@@ -175,8 +175,8 @@ fn p010_source(dev: &Device, w: u32, h: u32) -> (Bo, Nv12Layout, Vec<u8>) {
     let mut map = bo.map().unwrap();
     let ok = layout
         .tile_p010(w, h, &plain, |op| match op {
-            i915_vdec::surface::TileWrite::Gather(band, src) => map.gather(band, src),
-            i915_vdec::surface::TileWrite::Raw(off, bytes) => map.write(off, bytes),
+            i915_rs::surface::TileWrite::Gather(band, src) => map.gather(band, src),
+            i915_rs::surface::TileWrite::Raw(off, bytes) => map.write(off, bytes),
         })
         .unwrap();
     assert!(ok);
@@ -186,7 +186,7 @@ fn p010_source(dev: &Device, w: u32, h: u32) -> (Bo, Nv12Layout, Vec<u8>) {
 
 #[test]
 fn p010_to_p010_same_size_and_scaled() {
-    let dev = Device::open(i915_vdec::test_device()).unwrap();
+    let dev = Device::open(i915_rs::test_device()).unwrap();
     if dev.is_native() {
         return;
     }
@@ -257,7 +257,7 @@ fn p010_to_p010_same_size_and_scaled() {
 
 #[test]
 fn p010_to_nv12_and_bgra_and_nv12_to_p010() {
-    let dev = Device::open(i915_vdec::test_device()).unwrap();
+    let dev = Device::open(i915_rs::test_device()).unwrap();
     if dev.is_native() {
         return;
     }

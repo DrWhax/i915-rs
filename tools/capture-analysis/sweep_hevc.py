@@ -7,7 +7,7 @@ def run(qp,size="352x288",frames=3,gop=3,extra=[]):
     shutil.rmtree("raw",ignore_errors=True); os.mkdir("raw")
     if not os.path.exists("in_%s.yuv"%size):
         w,h=size.split("x"); subprocess.run(["ffmpeg","-v","error","-y","-i",os.path.expanduser("~/clips/p2160.h264"),"-frames:v","5","-vf","scale=%s:%s"%(w,h),"-pix_fmt","nv12","-f","rawvideo","in_%s.yuv"%size],check=True)
-    env=dict(os.environ,IHD_DUMP_DIR="raw",LD_PRELOAD=os.path.expanduser("~/i915-vdec/tools/ihd-dump/ihd-dump.so"))
+    env=dict(os.environ,IHD_DUMP_DIR="raw",LD_PRELOAD=os.path.expanduser("~/i915-rs/tools/ihd-dump/ihd-dump.so"))
     subprocess.run(["ffmpeg","-v","error","-y","-f","rawvideo","-pix_fmt","nv12","-s",size,"-i","in_%s.yuv"%size,"-frames:v",str(frames),"-vaapi_device",N,"-vf","format=nv12,hwupload","-c:v","hevc_vaapi","-low_power","1","-rc_mode","CQP","-qp",str(qp),"-g",str(gop),"-bf","0"]+extra+["out.h265"],env=env,check=True)
     res=[]
     for n in range(0,2*frames,2):

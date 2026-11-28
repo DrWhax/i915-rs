@@ -46,7 +46,7 @@ use crate::{
     driver::{
         RegData,
         VdecDevice,
-        VdecDrmDriver, //
+        I915RsDrmDriver, //
     },
     engine::{
         ContextImage,
@@ -115,7 +115,7 @@ pub(crate) struct File {
 pub(crate) type DrmFile = drm::File<File>;
 
 impl drm::file::DriverFile for File {
-    type Driver = VdecDrmDriver;
+    type Driver = I915RsDrmDriver;
 
     fn open(_dev: &VdecDevice) -> Result<Pin<KBox<Self>>> {
         let tgid = kernel::current!().tgid();
@@ -1031,7 +1031,7 @@ impl File {
     pub(crate) fn unused(
         _dev: &VdecDevice<Registered>,
         _reg: &RegData<'_>,
-        _req: &mut uapi::drm_i915_vdec_unused,
+        _req: &mut uapi::drm_i915_rs_unused,
         _file: &DrmFile,
     ) -> Result<u32> {
         Err(ENODEV)

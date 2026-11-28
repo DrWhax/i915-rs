@@ -3,7 +3,7 @@
 //! places C puts them (`va/va_enc_h264.h`); a buffer too short for a field
 //! is an error.
 
-use i915_vdec::Error::{self, Invalid};
+use i915_rs::Error::{self, Invalid};
 
 fn bytes<const N: usize>(buffer: &[u8], at: usize) -> Result<[u8; N], Error> {
     buffer.get(at..at + N).and_then(|b| b.try_into().ok()).ok_or(Invalid("parameter buffer too small"))

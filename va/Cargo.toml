@@ -1,14 +1,14 @@
 [package]
-name = "i915-vdec-va"
+name = "i915-rs-va"
 version = "0.1.0"
 edition = "2021"
-description = "VA-API driver on top of i915-vdec: lets VA-API applications decode through it"
+description = "VA-API driver on top of i915-rs: lets VA-API applications decode through it"
 license = "MIT"
 
 [lib]
-name = "i915_vdec_drv_video"
+name = "i915_rs_drv_video"
 crate-type = ["cdylib"]
 
 [dependencies]
-i915-vdec = { path = "..", default-features = false }
+i915-rs = { path = "..", default-features = false }
 libc = "0.2"

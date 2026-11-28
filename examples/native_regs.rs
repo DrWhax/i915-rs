@@ -1,7 +1,7 @@
 //! Reads GPU registers through the native driver's register window.
 //! Usage (root, i915 unbound): native_regs SYSFS_DIR OFFSET...
 
-use i915_vdec::native::raw::Mmio;
+use i915_rs::native::raw::Mmio;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);

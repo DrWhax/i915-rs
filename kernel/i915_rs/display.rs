@@ -2456,7 +2456,7 @@ impl IrqBar {
 }
 
 /// Thread-safe, `'static` bridge passed to `kernel::drm::kms::DualPipeKms`.
-/// Detached cleanly in `VdecPciDriver::unbind` before `'bound` ends.
+/// Detached cleanly in `I915RsPciDriver::unbind` before `'bound` ends.
 pub(crate) struct DisplayBridge {
     inner: Arc<Mutex<Option<DisplayInner>>>,
     irq: Arc<SpinLockIrq<IrqBar>>,

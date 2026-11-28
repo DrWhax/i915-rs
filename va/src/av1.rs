@@ -6,12 +6,12 @@
 #![allow(non_upper_case_globals)]
 
 use crate::ffi;
-use i915_vdec::av1::frame::{
+use i915_rs::av1::frame::{
     lossless_segments, FilmGrain, FrameHeader, FrameType, GlobalMotion, LoopFilterDeltas, Segmentation, TileInfo,
     MAX_SEGMENTS, PRIMARY_REF_NONE, REFS_PER_FRAME, SEG_LVL_MAX,
 };
-use i915_vdec::av1::seq::SequenceHeader;
-use i915_vdec::Error::{self, Invalid, Unsupported};
+use i915_rs::av1::seq::SequenceHeader;
+use i915_rs::Error::{self, Invalid, Unsupported};
 
 /// Largest magnitude of each segmentation feature's value.
 const SEGMENT_FEATURE_MAX: [i16; SEG_LVL_MAX] = [255, 63, 63, 63, 63, 7, 0, 0];

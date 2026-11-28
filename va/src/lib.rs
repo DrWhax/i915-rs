@@ -1,4 +1,4 @@
-//! A VA-API driver on top of i915-vdec: lets applications that decode through
+//! A VA-API driver on top of i915-rs: lets applications that decode through
 //! libva (ffmpeg, mpv, ...) use this project's decode stack.
 //!
 //! This file is the C boundary and nothing else: each function checks the
@@ -36,8 +36,8 @@ unsafe impl Send for State {}
 unsafe impl Sync for State {}
 
 // Prefix with "Intel iHD driver" so Chromium/Brave's VaapiWrapper accepts this
-// driver while still identifying i915-vdec (Rust) in diagnostics.
-const VENDOR: &std::ffi::CStr = c"Intel iHD driver - i915-vdec VA driver (Rust)";
+// driver while still identifying i915-rs (Rust) in diagnostics.
+const VENDOR: &std::ffi::CStr = c"Intel iHD driver - i915-rs VA driver (Rust)";
 
 /// Runs `f` with the driver locked and turns its result into a VA status.
 /// A panic becomes an error: it must not unwind into C.
@@ -69,7 +69,7 @@ unsafe fn with(ctx: VADriverContextP, f: impl FnOnce(&mut Driver) -> Outcome<()>
 unsafe fn with_wait(
     ctx: VADriverContextP,
     timeout_ns: i64,
-    waiter: impl FnOnce(&Driver) -> Outcome<Option<i915_vdec::drm::Waiter>>,
+    waiter: impl FnOnce(&Driver) -> Outcome<Option<i915_rs::drm::Waiter>>,
     finish: impl FnOnce(&mut Driver) -> Outcome<()>,
 ) -> VAStatus {
     // SAFETY: per the contract, `ctx` is libva's live context, whose driver
@@ -1080,13 +1080,13 @@ unsafe fn init(ctx: VADriverContextP) -> VAStatus {
     let Some(table) = (unsafe { c.vtable.as_mut() }) else { return VA_STATUS_ERROR_INVALID_DISPLAY as VAStatus };
     // SAFETY: `c` is libva's live context.
     let Some(path) = (unsafe { device_path(c) }) else {
-        eprintln!("i915-vdec VA driver: no device; set VDEC_DEVICE");
+        eprintln!("i915-rs VA driver: no device; set VDEC_DEVICE");
         return VA_STATUS_ERROR_INVALID_DISPLAY as VAStatus;
     };
     let driver = match std::panic::catch_unwind(|| Driver::new(&path)) {
         Ok(Ok(driver)) => driver,
         Ok(Err(why)) => {
-            eprintln!("i915-vdec VA driver: {why}");
+            eprintln!("i915-rs VA driver: {why}");
             return VA_STATUS_ERROR_OPERATION_FAILED as VAStatus;
         }
         Err(_) => return VA_STATUS_ERROR_OPERATION_FAILED as VAStatus,

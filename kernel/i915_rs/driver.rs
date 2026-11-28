@@ -40,9 +40,9 @@ use crate::{
     regs::BAR_SIZE, //
 };
 
-pub(crate) struct VdecPciDriver;
-pub(crate) struct VdecDrmDriver;
-pub(crate) type VdecDevice<Ctx = drm::Normal> = drm::Device<VdecDrmDriver, Ctx>;
+pub(crate) struct I915RsPciDriver;
+pub(crate) struct I915RsDrmDriver;
+pub(crate) type VdecDevice<Ctx = drm::Normal> = drm::Device<I915RsDrmDriver, Ctx>;
 
 /// What ioctls can reach while the device is registered.
 #[pin_data]
@@ -113,9 +113,9 @@ impl irq::ThreadedHandler for Interrupt<'_> {
     }
 }
 
-pub(crate) struct VdecData<'bound> {
+pub(crate) struct I915RsData<'bound> {
     // Dropped first: unregisters the DRM device and waits for running ioctls.
-    _reg: drm::Registration<'bound, VdecDrmDriver>,
+    _reg: drm::Registration<'bound, I915RsDrmDriver>,
     // Then the interrupt handler, before the vectors it was registered on.
     _irq: Pin<KBox<irq::ThreadedRegistration<'bound, Interrupt<'bound>>>>,
     _vectors: KBox<pci::IrqVectorRegistration<'bound>>,
@@ -125,7 +125,7 @@ pub(crate) struct VdecData<'bound> {
 
 kernel::pci_device_table!(
     PCI_TABLE,
-    <VdecPciDriver as pci::Driver>::IdInfo,
+    <I915RsPciDriver as pci::Driver>::IdInfo,
     // Alder Lake-N (N95, N97, N100, N200, N305) and Tiger Lake (Gen12 Iris Xe / UHD).
     [
         (pci::DeviceId::from_id(pci::Vendor::INTEL, 0x46d0), ()),
@@ -145,9 +145,9 @@ kernel::pci_device_table!(
     ]
 );
 
-impl pci::Driver for VdecPciDriver {
+impl pci::Driver for I915RsPciDriver {
     type IdInfo = ();
-    type Data<'bound> = VdecData<'bound>;
+    type Data<'bound> = I915RsData<'bound>;
 
     const ID_TABLE: pci::IdTable<Self::IdInfo> = &PCI_TABLE;
 
@@ -157,7 +157,7 @@ impl pci::Driver for VdecPciDriver {
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         pdev.enable_device_mem()?;
         // Evict any firmware framebuffer (e.g. `simpledrm`) holding our PCI
-        // aperture so `i915_vdec` owns `/dev/dri/card0` and `/dev/fb0` cleanly.
+        // aperture so `i915_rs` owns `/dev/dri/card0` and `/dev/fb0` cleanly.
         let _ = DualPipeKms::<DisplayBridge>::remove_conflicting_pci_framebuffers(pdev.as_ref());
         // SAFETY: the setter must not race with DMA allocation or mapping for
         // this device. This binding has done none yet and nothing can reach
@@ -165,13 +165,13 @@ impl pci::Driver for VdecPciDriver {
         // can at most still be freeing memory, which does not consult the mask.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::new::<39>())? };
 
-        let bar = pdev.iomap_region_sized::<BAR_SIZE>(0, c"i915_vdec")?;
+        let bar = pdev.iomap_region_sized::<BAR_SIZE>(0, c"i915_rs")?;
         // Only a GPU that has been stopped gets to access memory.
         crate::engine::halt(&bar)?;
         pdev.set_master();
         let engine = Arc::pin_init(new_mutex!(Engine::new(pdev, bar)?), GFP_KERNEL)?;
 
-        let drm = drm::UnregisteredDevice::<VdecDrmDriver>::new(pdev, Ok(()))?;
+        let drm = drm::UnregisteredDevice::<I915RsDrmDriver>::new(pdev, Ok(()))?;
         // Large buffers get huge pages where the system has them to give;
         // the GPU's page tables then map them 2 MiB at a time. Without,
         // everything still works, in small pages.
@@ -181,7 +181,7 @@ impl pci::Driver for VdecPciDriver {
             (eng.topology(), eng.is_tigerlake(), eng.bar())
         };
         let kms = if is_tgl {
-            // SAFETY: `VdecPciDriver::unbind` calls `kms.callbacks().detach()`
+            // SAFETY: `I915RsPciDriver::unbind` calls `kms.callbacks().detach()`
             // before `'bound` ends (and on probe failure `detach` runs below).
             let bridge = unsafe { DisplayBridge::new(pdev, disp_bar)? };
             match DualPipeKms::init(&drm, bridge) {
@@ -232,7 +232,7 @@ impl pci::Driver for VdecPciDriver {
         // which the driver core drops when the device is unbound; it is
         // never leaked, so the handler cannot run after `'bound` ends.
         let irq = match KBox::pin_init(
-            unsafe { irq::ThreadedRegistration::new(request, irq::Flags::TRIGGER_NONE, c"i915_vdec", Ok(handler)) },
+            unsafe { irq::ThreadedRegistration::new(request, irq::Flags::TRIGGER_NONE, c"i915_rs", Ok(handler)) },
             GFP_KERNEL,
         ) {
             Ok(irq) => irq,
@@ -252,7 +252,7 @@ impl pci::Driver for VdecPciDriver {
             dev_info!(pdev, "eDP-1 + HDMI-A-1 + DP-1/DP-2 (USB-C) KMS display, audio, and backlight ready\n");
         }
         dev_info!(pdev, "render, video and enhancement engines ready\n");
-        Ok(VdecData { _reg: reg, _irq: irq, _vectors: vectors, kms, engine })
+        Ok(I915RsData { _reg: reg, _irq: irq, _vectors: vectors, kms, engine })
     }
 
     fn unbind<'bound>(_pdev: &'bound pci::Device<Core<'_>>, this: Pin<&Self::Data<'bound>>) {
@@ -288,10 +288,10 @@ const INFO: drm::DriverInfo = drm::DriverInfo {
     minor: 6,
     patchlevel: 0,
     name: c"i915",
-    desc: c"Intel Graphics (i915-vdec, Rust)",
+    desc: c"Intel Graphics (i915-rs, Rust)",
 };
 
-impl VdecDrmDriver {
+impl I915RsDrmDriver {
     /// Allocates a write-combined shmem dumb scanout buffer as a genuine `Bo`
     /// (marked `dumb` so `execbuffer2` rejects it per DRM spec).
     unsafe extern "C" fn dumb_create(
@@ -299,7 +299,7 @@ impl VdecDrmDriver {
         dev: *mut bindings::drm_device,
         args: *mut bindings::drm_mode_create_dumb,
     ) -> core::ffi::c_int {
-        // SAFETY: called from DRM's `dumb_create` hook for `VdecDrmDriver`.
+        // SAFETY: called from DRM's `dumb_create` hook for `I915RsDrmDriver`.
         unsafe {
             kms::dumb_create_with::<Self, _>(file_priv, dev, args, |drm_dev, size| {
                 let config = shmem::ObjectConfig { map_wc: true, parent_resv_obj: None };
@@ -312,7 +312,7 @@ impl VdecDrmDriver {
 }
 
 #[vtable]
-impl drm::Driver for VdecDrmDriver {
+impl drm::Driver for I915RsDrmDriver {
     type Data = ();
     type RegistrationData<'drm> = RegData<'drm>;
     type File = File;
@@ -334,68 +334,68 @@ impl drm::Driver for VdecDrmDriver {
         ) -> core::ffi::c_int,
     > = Some(Self::dumb_create);
 
-    // One entry per i915 ioctl number (see i915_vdec_drm.h).
+    // One entry per i915 ioctl number (see i915_rs_drm.h).
     kernel::declare_drm_ioctls! {
-        (I915_VDEC_00, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_01, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_02, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_03, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_04, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_05, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_06, drm_i915_getparam, ioctl::RENDER_ALLOW, File::getparam),
-        (I915_VDEC_07, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_08, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_09, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_0A, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_0B, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_0C, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_0D, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_0E, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_0F, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_10, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_11, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_12, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_13, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_14, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_15, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_16, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_17, drm_i915_gem_busy, ioctl::RENDER_ALLOW, File::gem_busy),
-        (I915_VDEC_18, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_19, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_1A, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_1B, drm_i915_gem_create, ioctl::RENDER_ALLOW, File::gem_create),
-        (I915_VDEC_1C, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_1D, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_1E, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_1F, drm_i915_gem_set_domain, ioctl::RENDER_ALLOW, File::set_domain),
-        (I915_VDEC_20, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_21, drm_i915_gem_set_tiling, ioctl::RENDER_ALLOW, File::set_tiling),
-        (I915_VDEC_22, drm_i915_gem_get_tiling, ioctl::RENDER_ALLOW, File::get_tiling),
-        (I915_VDEC_23, drm_i915_gem_get_aperture, ioctl::RENDER_ALLOW, File::get_aperture),
-        (I915_VDEC_24, drm_i915_gem_mmap_offset, ioctl::RENDER_ALLOW, File::mmap_offset),
-        (I915_VDEC_25, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_26, drm_i915_gem_madvise, ioctl::RENDER_ALLOW, File::madvise),
-        (I915_VDEC_27, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_28, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_29, drm_i915_gem_execbuffer2, ioctl::RENDER_ALLOW, File::execbuffer2),
-        (I915_VDEC_2A, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_2B, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_2C, drm_i915_gem_wait, ioctl::RENDER_ALLOW, File::gem_wait),
-        (I915_VDEC_2D, drm_i915_gem_context_create_ext, ioctl::RENDER_ALLOW, File::context_create_ext),
-        (I915_VDEC_2E, drm_i915_gem_context_destroy, ioctl::RENDER_ALLOW, File::context_destroy),
-        (I915_VDEC_2F, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_30, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_31, drm_i915_reg_read, ioctl::RENDER_ALLOW, File::reg_read),
-        (I915_VDEC_32, drm_i915_reset_stats, ioctl::RENDER_ALLOW, File::reset_stats),
-        (I915_VDEC_33, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_34, drm_i915_gem_context_param, ioctl::RENDER_ALLOW, File::context_getparam),
-        (I915_VDEC_35, drm_i915_gem_context_param, ioctl::RENDER_ALLOW, File::context_setparam),
-        (I915_VDEC_36, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_37, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_38, drm_i915_vdec_unused, ioctl::RENDER_ALLOW, File::unused),
-        (I915_VDEC_39, drm_i915_query, ioctl::RENDER_ALLOW, File::query),
-        (I915_VDEC_3A, drm_i915_gem_vm_control, ioctl::RENDER_ALLOW, File::vm_create),
-        (I915_VDEC_3B, drm_i915_gem_vm_control, ioctl::RENDER_ALLOW, File::vm_destroy),
-        (I915_VDEC_3C, drm_i915_gem_create_ext, ioctl::RENDER_ALLOW, File::gem_create_ext),
+        (I915_RS_00, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_01, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_02, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_03, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_04, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_05, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_06, drm_i915_getparam, ioctl::RENDER_ALLOW, File::getparam),
+        (I915_RS_07, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_08, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_09, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_0A, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_0B, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_0C, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_0D, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_0E, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_0F, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_10, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_11, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_12, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_13, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_14, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_15, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_16, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_17, drm_i915_gem_busy, ioctl::RENDER_ALLOW, File::gem_busy),
+        (I915_RS_18, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_19, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_1A, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_1B, drm_i915_gem_create, ioctl::RENDER_ALLOW, File::gem_create),
+        (I915_RS_1C, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_1D, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_1E, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_1F, drm_i915_gem_set_domain, ioctl::RENDER_ALLOW, File::set_domain),
+        (I915_RS_20, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_21, drm_i915_gem_set_tiling, ioctl::RENDER_ALLOW, File::set_tiling),
+        (I915_RS_22, drm_i915_gem_get_tiling, ioctl::RENDER_ALLOW, File::get_tiling),
+        (I915_RS_23, drm_i915_gem_get_aperture, ioctl::RENDER_ALLOW, File::get_aperture),
+        (I915_RS_24, drm_i915_gem_mmap_offset, ioctl::RENDER_ALLOW, File::mmap_offset),
+        (I915_RS_25, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_26, drm_i915_gem_madvise, ioctl::RENDER_ALLOW, File::madvise),
+        (I915_RS_27, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_28, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_29, drm_i915_gem_execbuffer2, ioctl::RENDER_ALLOW, File::execbuffer2),
+        (I915_RS_2A, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_2B, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_2C, drm_i915_gem_wait, ioctl::RENDER_ALLOW, File::gem_wait),
+        (I915_RS_2D, drm_i915_gem_context_create_ext, ioctl::RENDER_ALLOW, File::context_create_ext),
+        (I915_RS_2E, drm_i915_gem_context_destroy, ioctl::RENDER_ALLOW, File::context_destroy),
+        (I915_RS_2F, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_30, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_31, drm_i915_reg_read, ioctl::RENDER_ALLOW, File::reg_read),
+        (I915_RS_32, drm_i915_reset_stats, ioctl::RENDER_ALLOW, File::reset_stats),
+        (I915_RS_33, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_34, drm_i915_gem_context_param, ioctl::RENDER_ALLOW, File::context_getparam),
+        (I915_RS_35, drm_i915_gem_context_param, ioctl::RENDER_ALLOW, File::context_setparam),
+        (I915_RS_36, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_37, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_38, drm_i915_rs_unused, ioctl::RENDER_ALLOW, File::unused),
+        (I915_RS_39, drm_i915_query, ioctl::RENDER_ALLOW, File::query),
+        (I915_RS_3A, drm_i915_gem_vm_control, ioctl::RENDER_ALLOW, File::vm_create),
+        (I915_RS_3B, drm_i915_gem_vm_control, ioctl::RENDER_ALLOW, File::vm_destroy),
+        (I915_RS_3C, drm_i915_gem_create_ext, ioctl::RENDER_ALLOW, File::gem_create_ext),
     }
 }

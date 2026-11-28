@@ -1,14 +1,14 @@
 //! Step 7.3: the batch generated from the bitstream must equal the one iHD
 //! submitted for the same clip, and must decode to the same picture.
 
-use i915_vdec::decoder::Decoder;
-use i915_vdec::drm::Device;
+use i915_rs::decoder::Decoder;
+use i915_rs::drm::Device;
 use std::fs;
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/captures/i1");
 
 fn device() -> Device {
-    Device::open(i915_vdec::test_device()).unwrap()
+    Device::open(i915_rs::test_device()).unwrap()
 }
 
 #[test]
@@ -25,11 +25,11 @@ fn decodes_idr_frame_bit_exact() {
 #[cfg(feature = "replay")]
 #[test]
 fn generated_commands_match_ihd() {
-    use i915_vdec::avc::{build_picture, PictureBuffers, Slice};
-    use i915_vdec::dpb::POC_TYPE0_BIAS;
-    use i915_vdec::batch::Batch;
-    use i915_vdec::h264::{self, Pps, SliceHeader, Sps};
-    use i915_vdec::surface::Nv12Layout;
+    use i915_rs::avc::{build_picture, PictureBuffers, Slice};
+    use i915_rs::dpb::POC_TYPE0_BIAS;
+    use i915_rs::batch::Batch;
+    use i915_rs::h264::{self, Pps, SliceHeader, Sps};
+    use i915_rs::surface::Nv12Layout;
 
     let stream = fs::read(format!("{DIR}/i1.h264")).unwrap();
     let nals: Vec<&[u8]> = h264::nal_units(&stream).collect();

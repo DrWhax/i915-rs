@@ -8,7 +8,7 @@ const CAPTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/captures");
 
 fn decode_sandboxed(clip: &str, reference: &str, env: &[(&str, &str)]) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_vdec"))
-        .args(["--device", &i915_vdec::test_device()])
+        .args(["--device", &i915_rs::test_device()])
         .env("VDEC_DEBUG", "1")
         .envs(env.iter().copied())
         .stdin(Stdio::piped())

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Patch a Linux kernel tree with i915_vdec, build bzImage + signed modules,
+# Patch a Linux kernel tree with i915_rs, build bzImage + signed modules,
 # assemble the pure-Rust UKI (never touching cachyos.efi), and sign with sbctl.
 #
 # Usage:
@@ -9,7 +9,7 @@
 #   --kernel <dir>   Linux kernel source tree (default: ~/dev/safeGPU/linux-7.3.6)
 #   --repo <dir>     rust-intel-i915 repo directory (default: auto-detected)
 #   --full           Full `make bzImage modules` + `modules_install` (auto if new kernel)
-#   --va             Also rebuild & install /usr/lib/dri/i915_vdec_drv_video.so
+#   --va             Also rebuild & install /usr/lib/dri/i915_rs_drv_video.so
 #   --oneshot        Run `bootctl set-oneshot <uki>` after signing
 #   --default        Run `bootctl set-default <uki>` after signing
 #   --dry-run        Show resolved paths and steps without modifying anything
@@ -80,7 +80,7 @@ fi
 KERNELRELEASE="$(make -s -C "$KERNEL_TREE" kernelrelease </dev/null)"
 BASE_VER="${KERNELRELEASE%%-*}"
 VMLINUZ_PATH="/boot/vmlinuz-${KERNELRELEASE}"
-UKI_NAME="safegpu-${BASE_VER}-rust.efi"
+UKI_NAME="i915-rs-${BASE_VER}.efi"
 UKI_PATH="/boot/EFI/Linux/${UKI_NAME}"
 MOD_DIR="/lib/modules/${KERNELRELEASE}"
 
@@ -99,7 +99,7 @@ echo "=== SafeGPU Pure-Rust UKI Rebuild ==="
 echo "  Repo:          $REPO_DIR"
 echo "  Kernel tree:   $KERNEL_TREE"
 echo "  Kernelrelease: $KERNELRELEASE"
-echo "  Build mode:    $([ "$FULL_BUILD" -eq 1 ] && echo 'full (bzImage + all modules)' || echo 'incremental (bzImage + i915_vdec + snd-hda-core)')"
+echo "  Build mode:    $([ "$FULL_BUILD" -eq 1 ] && echo 'full (bzImage + all modules)' || echo 'incremental (bzImage + i915_rs + snd-hda-core)')"
 echo "  Rebuild VA:    $([ "$BUILD_VA" -eq 1 ] && echo 'yes' || echo 'no')"
 echo "  Kernel image:  $VMLINUZ_PATH"
 echo "  UKI output:    $UKI_PATH (cachyos.efi untouched)"
@@ -132,7 +132,7 @@ if [ "$FULL_BUILD" -eq 1 ]; then
     make -C "$KERNEL_TREE" -j"$JOBS" bzImage modules </dev/null
 else
     make -C "$KERNEL_TREE" -j"$JOBS" bzImage </dev/null
-    make -C "$KERNEL_TREE" -j"$JOBS" drivers/gpu/drm/i915_vdec/i915_vdec.ko </dev/null
+    make -C "$KERNEL_TREE" -j"$JOBS" drivers/gpu/drm/i915_rs/i915_rs.ko </dev/null
     make -C "$KERNEL_TREE" -j"$JOBS" KBUILD_MODPOST_WARN=1 sound/hda/core/snd-hda-core.ko </dev/null
 fi
 
@@ -160,7 +160,7 @@ else
         rm -f "$tmp_ko" "${tmp_ko}.zst"
     }
 
-    sign_and_install_mod "drivers/gpu/drm/i915_vdec/i915_vdec.ko"
+    sign_and_install_mod "drivers/gpu/drm/i915_rs/i915_rs.ko"
     sign_and_install_mod "sound/hda/core/snd-hda-core.ko"
     run_sudo depmod -a "$KERNELRELEASE"
 fi
@@ -169,26 +169,22 @@ if [ "$BUILD_VA" -eq 1 ]; then
     echo ""
     echo "[3b/6] Building and installing pure-Rust VA-API driver ..."
     cargo build --release --manifest-path "$REPO_DIR/va/Cargo.toml"
-    run_sudo install -Dm755 "$REPO_DIR/target/release/libi915_vdec_drv_video.so" /usr/lib/dri/i915_vdec_drv_video.so
+    run_sudo install -Dm755 "$REPO_DIR/target/release/libi915_rs_drv_video.so" /usr/lib/dri/i915_rs_drv_video.so
 fi
 
 echo ""
 echo "[4/6] Installing bzImage and generating UKI ($UKI_PATH) ..."
 run_sudo install -Dm644 "$KERNEL_TREE/arch/x86/boot/bzImage" "$VMLINUZ_PATH"
 
-TMP_OS_RELEASE="$(mktemp /tmp/safegpu-os-release.XXXXXX)"
+TMP_OS_RELEASE="$(mktemp /tmp/i915-rs-os-release.XXXXXX)"
 trap 'rm -f "$TMP_OS_RELEASE"' EXIT
-if [ -f "$OS_RELEASE_FILE" ]; then
-    sed "s|^PRETTY_NAME=.*|PRETTY_NAME=\"CachyOS (SafeGPU ${BASE_VER}-rust)\"|" "$OS_RELEASE_FILE" > "$TMP_OS_RELEASE"
-else
-    cat > "$TMP_OS_RELEASE" <<EOF
-NAME="SafeGPU Rust Kernel"
-PRETTY_NAME="CachyOS (SafeGPU ${BASE_VER}-rust)"
+cat > "$TMP_OS_RELEASE" <<EOF
+NAME="i915-rs Kernel"
+PRETTY_NAME="CachyOS (i915-rs ${BASE_VER})"
 ID=cachyos
 ID_LIKE=arch
-BUILD_ID=safegpu
+BUILD_ID=i915-rs
 EOF
-fi
 
 run_sudo mkinitcpio \
     -c "$MKINITCPIO_CONF" \
@@ -205,7 +201,7 @@ run_sudo sbctl sign -s "$UKI_PATH"
 
 echo ""
 echo "[6/6] Verifying Secure Boot signatures ..."
-run_sudo sbctl verify | grep -E "safegpu|${KERNELRELEASE}" || true
+run_sudo sbctl verify | grep -E "i915-rs|${KERNELRELEASE}" || true
 
 if [ "$BOOT_MODE" = "oneshot" ]; then
     run_sudo bootctl set-oneshot "$UKI_NAME"

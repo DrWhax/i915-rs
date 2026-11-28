@@ -1,9 +1,9 @@
 //! Decodes an H.264 Annex B file or an AV1 file (IVF or bare OBUs) to raw NV12.
 //! Usage: decode INPUT OUTPUT.yuv [RENDER_NODE]
 
-use i915_vdec::av1dec::Av1Decoder;
-use i915_vdec::decoder::Decoder;
-use i915_vdec::drm::Device;
+use i915_rs::av1dec::Av1Decoder;
+use i915_rs::decoder::Decoder;
+use i915_rs::drm::Device;
 use std::io::Write;
 
 fn main() {
@@ -22,14 +22,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("usage: decode [--i420] INPUT OUTPUT.yuv [RENDER_NODE]");
         std::process::exit(2);
     }
-    let default = i915_vdec::test_device();
+    let default = i915_rs::test_device();
     let node = args.get(3).map_or(default.as_str(), String::as_str);
     let stream = std::fs::read(&args[1])?;
     let dev = Device::open(node)?;
-    let frames = match i915_vdec::sniff(&stream) {
-        i915_vdec::Format::H264 => Decoder::new(dev)?.decode(&stream)?,
-        i915_vdec::Format::Hevc => i915_vdec::hevcstream::HevcStreamDecoder::new(dev)?.decode(&stream)?,
-        i915_vdec::Format::Vp9Ivf => i915_vdec::vp9dec::Vp9Decoder::new(dev)?.decode(&stream)?,
+    let frames = match i915_rs::sniff(&stream) {
+        i915_rs::Format::H264 => Decoder::new(dev)?.decode(&stream)?,
+        i915_rs::Format::Hevc => i915_rs::hevcstream::HevcStreamDecoder::new(dev)?.decode(&stream)?,
+        i915_rs::Format::Vp9Ivf => i915_rs::vp9dec::Vp9Decoder::new(dev)?.decode(&stream)?,
         _ => Av1Decoder::new(dev)?.decode(&stream)?,
     };
     let mut out = std::io::BufWriter::new(std::fs::File::create(&args[2])?);

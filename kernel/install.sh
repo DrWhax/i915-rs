@@ -1,7 +1,7 @@
 #!/bin/sh
-# Adds the i915-vdec driver to a Linux source tree (7.3 or later).
+# Adds the i915-rs driver to a Linux source tree (7.3 or later).
 # Usage: install.sh /path/to/linux
-# Then enable CONFIG_DRM=y, CONFIG_RUST=y and CONFIG_DRM_I915_VDEC=m and build.
+# Then enable CONFIG_DRM=y, CONFIG_RUST=y and CONFIG_DRM_I915_RS=m and build.
 # Run it again after changing the driver's sources: it only copies files then.
 set -eu
 tree=$1
@@ -11,17 +11,23 @@ drm=$tree/drivers/gpu/drm
 copy_if_changed() {
   cmp -s "$1" "$2" 2>/dev/null || cp "$1" "$2"
 }
-mkdir -p "$drm/i915_vdec"
-for f in "$here"/i915_vdec/*; do
-  copy_if_changed "$f" "$drm/i915_vdec/$(basename "$f")"
+# Remove legacy `i915_vdec` entries if upgrading an existing kernel tree to `i915_rs`.
+sed -i '/drivers\/gpu\/drm\/i915_vdec\/Kconfig/d' "$drm/Kconfig"
+sed -i '/i915_vdec/d' "$drm/Makefile"
+sed -i '/i915_vdec_drm\.h/d' "$tree/rust/uapi/uapi_helper.h"
+rm -rf "$drm/i915_vdec" "$tree/include/uapi/drm/i915_vdec_drm.h"
+
+mkdir -p "$drm/i915_rs"
+for f in "$here"/i915_rs/*; do
+  copy_if_changed "$f" "$drm/i915_rs/$(basename "$f")"
 done
-copy_if_changed "$here/i915_vdec_drm.h" "$tree/include/uapi/drm/i915_vdec_drm.h"
-grep -q i915_vdec "$drm/Kconfig" ||
-  sed -i 's|^source "drivers/gpu/drm/tyr/Kconfig"|&\n\nsource "drivers/gpu/drm/i915_vdec/Kconfig"|' "$drm/Kconfig"
-grep -q i915_vdec "$drm/Makefile" ||
-  echo 'obj-$(CONFIG_DRM_I915_VDEC) += i915_vdec/' >> "$drm/Makefile"
-grep -q i915_vdec "$tree/rust/uapi/uapi_helper.h" ||
-  sed -i 's|^#include <uapi/drm/drm.h>|&\n#include <uapi/drm/i915_vdec_drm.h>|' "$tree/rust/uapi/uapi_helper.h"
+copy_if_changed "$here/i915_rs_drm.h" "$tree/include/uapi/drm/i915_rs_drm.h"
+grep -q i915_rs "$drm/Kconfig" ||
+  sed -i 's|^source "drivers/gpu/drm/tyr/Kconfig"|&\n\nsource "drivers/gpu/drm/i915_rs/Kconfig"|' "$drm/Kconfig"
+grep -q i915_rs "$drm/Makefile" ||
+  echo 'obj-$(CONFIG_DRM_I915_RS) += i915_rs/' >> "$drm/Makefile"
+grep -q i915_rs "$tree/rust/uapi/uapi_helper.h" ||
+  sed -i 's|^#include <uapi/drm/drm.h>|&\n#include <uapi/drm/i915_rs_drm.h>|' "$tree/rust/uapi/uapi_helper.h"
 # Additions to the kernel's Rust DRM support that the driver needs: sync
 # objects (for a driver that completes work before reporting on it), and the
 # i915 interface definitions for the ioctls.
@@ -61,10 +67,14 @@ grep -q linux/aperture.h "$tree/rust/bindings/bindings_helper.h" ||
   sed -i 's|^#include <linux/backlight.h>|#include <linux/aperture.h>\n&|' "$tree/rust/bindings/bindings_helper.h"
 grep -q drm/intel/i915_component.h "$tree/rust/bindings/bindings_helper.h" ||
   sed -i 's|^#include <linux/backlight.h>|#include <linux/component.h>\n#include <drm/intel/i915_component.h>\n&|' "$tree/rust/bindings/bindings_helper.h"
-# Allow Intel HD-Audio / SOF (`snd-hda-core`) to bind our pure-Rust `i915_vdec`
+# Allow Intel HD-Audio / SOF (`snd-hda-core`) to bind our pure-Rust `i915_rs`
 # driver's `I915_COMPONENT_AUDIO` component alongside `i915` and `xe`.
-if [ -f "$tree/sound/hda/core/i915.c" ] && ! grep -q '"i915_vdec"' "$tree/sound/hda/core/i915.c"; then
-  sed -i 's|!strcmp(dev->driver->name, "i915")|!strcmp(dev->driver->name, "i915") \|\| !strcmp(dev->driver->name, "i915_vdec")|' "$tree/sound/hda/core/i915.c"
+if [ -f "$tree/sound/hda/core/i915.c" ] && ! grep -q '"i915_rs"' "$tree/sound/hda/core/i915.c"; then
+  if grep -q '"i915_vdec"' "$tree/sound/hda/core/i915.c"; then
+    sed -i 's|"i915_vdec"|"i915_rs"|g' "$tree/sound/hda/core/i915.c"
+  else
+    sed -i 's|!strcmp(dev->driver->name, "i915")|!strcmp(dev->driver->name, "i915") \|\| !strcmp(dev->driver->name, "i915_rs")|' "$tree/sound/hda/core/i915.c"
+  fi
 fi
 grep -q "pub mod syncobj" "$tree/rust/kernel/drm/mod.rs" ||
   sed -i 's|^pub mod ioctl;|&\npub mod syncobj;|' "$tree/rust/kernel/drm/mod.rs"
@@ -108,6 +118,6 @@ grep -q i915_drm "$tree/rust/uapi/uapi_helper.h" ||
   sed -i 's|^#include <uapi/drm/drm.h>|&\n#include <uapi/drm/i915_drm.h>|' "$tree/rust/uapi/uapi_helper.h"
 grep -q FEAT_SYNCOBJ "$tree/rust/kernel/drm/device.rs" && grep -q "pub mod syncobj" "$tree/rust/kernel/drm/mod.rs" ||
   { echo "could not patch the kernel's Rust DRM support" >&2; exit 1; }
-grep -q i915_vdec "$drm/Kconfig" && grep -q i915_vdec "$tree/rust/uapi/uapi_helper.h" ||
+grep -q i915_rs "$drm/Kconfig" && grep -q i915_rs "$tree/rust/uapi/uapi_helper.h" ||
   { echo "could not patch the tree" >&2; exit 1; }
 echo "installed into $tree"

@@ -1,8 +1,8 @@
 #!/bin/sh
-# Puts an Intel GPU under the i915-vdec kernel driver (the Rust one), or back
+# Puts an Intel GPU under the i915-rs kernel driver (the Rust one), or back
 # under i915. Run as root. The kernel must have been built with the driver
 # (see kernel/install.sh).
-# Usage: kernel-setup.sh PCI_ADDRESS            bind i915-vdec
+# Usage: kernel-setup.sh PCI_ADDRESS            bind i915-rs
 #        kernel-setup.sh PCI_ADDRESS --release  unbind it and give the GPU back to i915
 #        kernel-setup.sh PCI_ADDRESS --node     print the render node of the device
 set -eu
@@ -23,17 +23,17 @@ case $what in
   --node) node ;;
   --release)
     unbind; echo > "$sys/driver_override"
-    modprobe -r i915_vdec 2>/dev/null || true
+    modprobe -r i915_rs 2>/dev/null || true
     modprobe i915; echo "$dev" > /sys/bus/pci/drivers_probe
     udevadm settle 2>/dev/null || sleep 1
     echo "released; driver now: $(basename "$(readlink "$sys/driver" 2>/dev/null)" 2>/dev/null)" ;;
   bind)
-    modprobe i915_vdec
+    modprobe i915_rs
     unbind
-    echo i915_vdec > "$sys/driver_override"
+    echo i915_rs > "$sys/driver_override"
     echo "$dev" > /sys/bus/pci/drivers_probe
-    [ "$(basename "$(readlink "$sys/driver" 2>/dev/null)" 2>/dev/null)" = i915_vdec ] ||
-      { echo "i915_vdec did not bind; see dmesg" >&2; exit 1; }
+    [ "$(basename "$(readlink "$sys/driver" 2>/dev/null)" 2>/dev/null)" = i915_rs ] ||
+      { echo "i915_rs did not bind; see dmesg" >&2; exit 1; }
     # Let udev finish creating the device node and setting its permissions.
     udevadm settle 2>/dev/null || sleep 1
     echo "ready: VDEC_DEVICE=$(node)" ;;

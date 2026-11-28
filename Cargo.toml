@@ -1,8 +1,8 @@
 [package]
-name = "i915-vdec"
+name = "i915-rs"
 version = "0.1.0"
 edition = "2021"
-description = "Memory-safe userspace video decode driver for Intel Gen12 media (i915 uAPI)"
+description = "Pure-Rust Intel Gen12 GPU, display, and media driver (i915 uAPI)"
 license = "MIT"
 
 [dependencies]

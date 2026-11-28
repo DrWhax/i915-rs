@@ -1,15 +1,15 @@
 //! The H.264 encoder: what it writes decodes (with our own decoder) to
 //! pictures close to what went in, and intra frames come at the interval asked for.
 
-use i915_vdec::decoder::Decoder;
-use i915_vdec::drm::Device;
-use i915_vdec::h264enc::H264Encoder;
+use i915_rs::decoder::Decoder;
+use i915_rs::drm::Device;
+use i915_rs::h264enc::H264Encoder;
 use std::fs;
 
 const CAPTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/captures");
 
 fn device() -> Device {
-    Device::open(i915_vdec::test_device()).unwrap()
+    Device::open(i915_rs::test_device()).unwrap()
 }
 
 /// Peak signal-to-noise ratio of two pictures, in decibels.
@@ -70,7 +70,7 @@ fn odd_sizes_and_bad_settings() {
 
 #[test]
 fn h264_huc_cbr_and_vbr_hit_target_bitrate() {
-    use i915_vdec::brc::RateControl;
+    use i915_rs::brc::RateControl;
     let dev = device();
     if !dev.huc_status() {
         return;
@@ -127,9 +127,9 @@ fn h264_huc_cbr_and_vbr_hit_target_bitrate() {
 
 #[test]
 fn standalone_hevc_encode_cqp_and_brc() {
-    use i915_vdec::brc::RateControl;
-    use i915_vdec::hevcenc::HevcEncoder;
-    use i915_vdec::hevcstream::HevcStreamDecoder;
+    use i915_rs::brc::RateControl;
+    use i915_rs::hevcenc::HevcEncoder;
+    use i915_rs::hevcstream::HevcStreamDecoder;
 
     let input = fs::read(format!("{CAPTURES}/vp9a/vp9a.sw.yuv")).unwrap();
     let (width, height) = (352usize, 288usize);
@@ -194,9 +194,9 @@ fn psnr_p010(a: &[u8], b: &[u8]) -> f64 {
 
 #[test]
 fn hevc_main10_encode_cqp_and_brc() {
-    use i915_vdec::brc::RateControl;
-    use i915_vdec::hevcenc::HevcEncoder;
-    use i915_vdec::hevcstream::HevcStreamDecoder;
+    use i915_rs::brc::RateControl;
+    use i915_rs::hevcenc::HevcEncoder;
+    use i915_rs::hevcstream::HevcStreamDecoder;
 
     let input = fs::read(format!("{CAPTURES}/vp9a/vp9a.sw.yuv")).unwrap();
     let (width, height) = (352usize, 288usize);
@@ -252,9 +252,9 @@ fn hevc_main10_encode_cqp_and_brc() {
 
 #[test]
 fn vp9_encode_cqp_and_brc() {
-    use i915_vdec::brc::RateControl;
-    use i915_vdec::vp9dec::Vp9Decoder;
-    use i915_vdec::vp9enc::Vp9Encoder;
+    use i915_rs::brc::RateControl;
+    use i915_rs::vp9dec::Vp9Decoder;
+    use i915_rs::vp9enc::Vp9Encoder;
 
     if !device().huc_status() {
         return; // Gen12 VP9 VDEnc requires authenticated HuC firmware

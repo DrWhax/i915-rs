@@ -51,7 +51,7 @@ struct Idle {
 
 enum Backend {
     /// A kernel driver that speaks the i915 interface: i915 itself, or this
-    /// project's own i915-vdec (`own`).
+    /// project's own i915-rs (`own`).
     I915 { file: Arc<File>, next_va: Cell<u64>, own: bool },
     Native(Box<RefCell<Gpu>>),
 }
@@ -223,7 +223,7 @@ impl Device {
 
     /// Checks that the GPU has not altered anything outside the buffers it
     /// was given: page tables, engine registers, completion marker. The
-    /// native driver checks itself (see [`Gpu::self_check`]); the i915-vdec
+    /// native driver checks itself (see [`Gpu::self_check`]); the i915-rs
     /// kernel driver is asked to. `Unsupported` through i915.
     pub fn self_check(&self) -> io::Result<()> {
         match &self.0.backend {
@@ -233,13 +233,13 @@ impl Device {
         }
     }
 
-    /// For tests of the i915-vdec kernel driver: asks the DRM core for a
+    /// For tests of the i915-rs kernel driver: asks the DRM core for a
     /// buffer that is not one of the driver's own and tries to run it as a
     /// batch. Returns the two results (creation, execution).
     #[doc(hidden)]
     pub fn exec_foreign_buffer(&self) -> io::Result<io::Result<()>> {
         let Backend::I915 { file, own: true, .. } = &self.0.backend else {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "not the i915-vdec driver"));
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "not the i915-rs driver"));
         };
         let handle = sys::dumb_create(file.as_fd(), 64, 64)?;
         let object = sys::ExecObject { handle, gpu_addr: VA_START, write: false };
@@ -259,7 +259,7 @@ impl Device {
 
     /// True through i915, which shares the GPU and does its own hang
     /// recovery and confinement; false when this project's own driver
-    /// (native or i915-vdec) is in charge.
+    /// (native or i915-rs) is in charge.
     pub fn is_i915(&self) -> bool {
         matches!(self.0.backend, Backend::I915 { own: false, .. })
     }
@@ -286,7 +286,7 @@ impl Device {
     /// Stops recycling released buffers. Called when the GPU failed to finish a
     /// batch, since it may then still be using buffers we think are idle.
     pub fn stop_reuse(&self) {
-        // The native and i915-vdec drivers reset the engine on a hang, so nothing is in use.
+        // The native and i915-rs drivers reset the engine on a hang, so nothing is in use.
         if self.is_i915() {
             self.0.reuse.set(false);
         }

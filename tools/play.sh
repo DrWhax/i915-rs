@@ -12,4 +12,4 @@ case "$codec" in
   av1)  demux="-c:v copy -f ivf";;
   *) echo "unsupported codec: $codec" >&2; exit 1;;
 esac
-ffmpeg -v error -i "$f" -map 0:v:0 $demux - | "$VDEC" --y4m --fps "$fps" | ffplay -v error -autoexit -window_title "i915-vdec: $(basename "$f")" -
+ffmpeg -v error -i "$f" -map 0:v:0 $demux - | "$VDEC" --y4m --fps "$fps" | ffplay -v error -autoexit -window_title "i915-rs: $(basename "$f")" -

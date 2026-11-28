@@ -3,9 +3,9 @@
 
 use crate::ffi;
 use crate::mem::Plain;
-use i915_vdec::hcp::{HevcPic, HevcSliceState, HevcWeight};
-use i915_vdec::hevcdec::{HevcParams, HevcSlice, ScalingLists, MAX_REFERENCES};
-use i915_vdec::Error::{self, Invalid, Unsupported};
+use i915_rs::hcp::{HevcPic, HevcSliceState, HevcWeight};
+use i915_rs::hevcdec::{HevcParams, HevcSlice, ScalingLists, MAX_REFERENCES};
+use i915_rs::Error::{self, Invalid, Unsupported};
 
 /// VAPictureHEVC.
 #[repr(C)]

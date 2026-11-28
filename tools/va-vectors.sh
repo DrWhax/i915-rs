@@ -5,7 +5,7 @@
 # Usage: va-vectors.sh RENDER_NODE STREAM_DIR [PATTERN [FORMAT]]   (run from the project directory)
 # FORMAT is the pixel format compared in: nv12 by default, p010le for 10-bit streams.
 node=$1; dir=$2; pattern=${3:-*}; fmt=${4:-nv12}
-export LIBVA_DRIVER_NAME=i915_vdec LIBVA_DRIVERS_PATH=$PWD/target/release VDEC_DEVICE=$node
+export LIBVA_DRIVER_NAME=i915_rs LIBVA_DRIVERS_PATH=$PWD/target/release VDEC_DEVICE=$node
 ok=0; bad=0; sw=0; tmp=$(mktemp -d)
 for f in "$dir"/$pattern; do
   case $f in *.md5|*.txt|*.yuv) continue;; esac

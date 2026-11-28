@@ -123,7 +123,7 @@ pub const IOCTL_REQUESTS: [u32; 10] = [
 ];
 
 /// A parameter only this project's kernel driver knows: has it verify the
-/// engines' registers (kernel/i915_vdec_drm.h).
+/// engines' registers (kernel/i915_rs_drm.h).
 pub const PARAM_SELF_CHECK: i32 = 0x7664_0001;
 
 /// struct drm_mode_create_dumb.

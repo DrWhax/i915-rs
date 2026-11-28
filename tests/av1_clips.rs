@@ -2,8 +2,8 @@
 //! (b) every batch against the one iHD submitted.
 //! Captures come from tools/capture.sh: `CLIP=name cargo test --test av1_clips -- --ignored`.
 
-use i915_vdec::av1dec::Av1Decoder;
-use i915_vdec::drm::Device;
+use i915_rs::av1dec::Av1Decoder;
+use i915_rs::drm::Device;
 use std::fs;
 
 const CAPTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/captures");
@@ -149,7 +149,7 @@ fn check_clip(name: &str) {
     let dir = format!("{CAPTURES}/{name}");
     let clip = ["ivf", "obu"].iter().map(|e| format!("{dir}/{name}.{e}")).find(|p| fs::metadata(p).is_ok()).unwrap();
     let stream = fs::read(clip).unwrap();
-    let mut decoder = Av1Decoder::new(Device::open(i915_vdec::test_device()).unwrap()).unwrap();
+    let mut decoder = Av1Decoder::new(Device::open(i915_rs::test_device()).unwrap()).unwrap();
     decoder.enable_trace();
     let decoded = decoder.decode(&stream).unwrap();
 

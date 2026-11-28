@@ -58,7 +58,7 @@ pub fn mutated(rng: &mut Rng, original: &[u8]) -> Vec<u8> {
 /// and tile data, leaving the container and OBU framing intact so that the
 /// damage reaches the decoder proper.
 pub fn mutated_av1_payload(rng: &mut Rng, original: &[u8]) -> Vec<u8> {
-    use i915_vdec::av1;
+    use i915_rs::av1;
     let mut data = original.to_vec();
     // Byte ranges of frame-carrying OBU payloads, as offsets into the file.
     let base = original.as_ptr() as usize;
