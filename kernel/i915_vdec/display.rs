@@ -64,23 +64,26 @@ use crate::{
     }, //
 };
 
-// Display GGTT reservation (416 MiB at low GGTT, well below GT `GGTT_BASE = 0x8000_0000`):
+// Display GGTT reservation (544 MiB at low GGTT, well below GT `GGTT_BASE = 0x8000_0000`):
 //   [0x0000_0000 .. 0x0100_0000) : 16 MiB preserved for UEFI GOP until first KMS flip
 //   [0x0100_0000 .. 0x0900_0000) : Pipe A (eDP-1) ping-pong slots (2 x 64 MiB)
 //   [0x0900_0000 .. 0x1100_0000) : Pipe B (HDMI-A-1) ping-pong slots (2 x 64 MiB)
-//   [0x1100_0000 .. 0x1900_0000) : Pipe C (DP-1 USB-C) ping-pong slots (2 x 64 MiB)
-pub(crate) const DISPLAY_GGTT_END_PAGE: usize = 0x1a00_0000 >> 12;
+//   [0x1100_0000 .. 0x1900_0000) : Pipe C (DP-1 USB-C TC1) ping-pong slots (2 x 64 MiB)
+//   [0x1900_0000 .. 0x2100_0000) : Pipe D (DP-2 USB-C TC2) ping-pong slots (2 x 64 MiB)
+pub(crate) const DISPLAY_GGTT_END_PAGE: usize = 0x2200_0000 >> 12;
 const SCANOUT_SLOTS: [[u32; 2]; NUM_PIPES] = [
     [0x0100_0000, 0x0500_0000],
     [0x0900_0000, 0x0d00_0000],
     [0x1100_0000, 0x1500_0000],
+    [0x1900_0000, 0x1d00_0000],
 ];
 const SCANOUT_SLOT_BYTES: usize = 64 << 20;
-// Hardware cursor ping-pong slots inside `[0x1900_0000 .. 0x1930_0000)` (512 KiB each, fits 256x256x4).
+// Hardware cursor ping-pong slots inside `[0x2100_0000 .. 0x2140_0000)` (512 KiB each, fits 256x256x4).
 const CURSOR_SLOTS: [[u32; 2]; NUM_PIPES] = [
-    [0x1900_0000, 0x1908_0000],
-    [0x1910_0000, 0x1918_0000],
-    [0x1920_0000, 0x1928_0000],
+    [0x2100_0000, 0x2108_0000],
+    [0x2110_0000, 0x2118_0000],
+    [0x2120_0000, 0x2128_0000],
+    [0x2130_0000, 0x2138_0000],
 ];
 const CURSOR_SLOT_BYTES: usize = 512 << 10;
 
@@ -98,7 +101,6 @@ const MG_PLL1_ENABLE: usize = 0x46030;
 const DDI_CLK_SEL_TC1: usize = 0x4610c;
 const TRANS_CLK_SEL_A: usize = 0x46140;
 const TRANS_CLK_SEL_B: usize = 0x46144;
-const TRANS_CLK_SEL_C: usize = 0x46148;
 const DPCLKA_CFGCR0: usize = 0x164280;
 const TGL_DPLL0_CFGCR0: usize = 0x164284;
 const TGL_DPLL0_CFGCR1: usize = 0x164288;
@@ -115,6 +117,7 @@ pub(crate) const GEN11_DISPLAY_INT_CTL: usize = 0x44200;
 pub(crate) const GEN11_DISPLAY_IRQ_ENABLE: u32 = 1 << 31;
 pub(crate) const GEN11_DE_PCH_IRQ: u32 = 1 << 23;
 pub(crate) const GEN11_DE_HPD_IRQ: u32 = 1 << 21;
+pub(crate) const GEN11_DE_PIPE_D_IRQ: u32 = 1 << 19;
 pub(crate) const GEN11_DE_PIPE_C_IRQ: u32 = 1 << 18;
 pub(crate) const GEN11_DE_PIPE_B_IRQ: u32 = 1 << 17;
 pub(crate) const GEN11_DE_PIPE_A_IRQ: u32 = 1 << 16;
@@ -541,7 +544,6 @@ struct DisplayInner {
     pwm_freq: u32,
     pwm_duty: u32,
     cached_edp_edid: Option<[u8; 128]>,
-    active_tc_port: Option<usize>,
     audio_freq_cntrl: u32,
     audio_rate: [i32; NUM_PIPES],
 }
@@ -732,7 +734,8 @@ impl DisplayInner {
         }
         let any_pipe_on = ((self.rd(TRANS_CONF_A)
             | self.rd(pipe_reg(TRANS_CONF_A, 1))
-            | self.rd(pipe_reg(TRANS_CONF_A, 2)))
+            | self.rd(pipe_reg(TRANS_CONF_A, 2))
+            | self.rd(pipe_reg(TRANS_CONF_A, 3)))
             & (1 << 31))
             != 0;
         if any_pipe_on {
@@ -798,26 +801,22 @@ impl DisplayInner {
         }
     }
 
-    /// Detects an active Tiger Lake USB-C DisplayPort Alt-Mode port (`TC1 = 0`, `TC2 = 1`).
-    fn detect_tc_dp_port(&self) -> Option<usize> {
+    /// Checks whether a specific Tiger Lake USB-C DisplayPort Alt-Mode port (`tc`: `0` = TC1, `1` = TC2)
+    /// is currently connected.
+    fn tc_port_connected(&self, tc: usize) -> bool {
+        if tc >= 2 {
+            return false;
+        }
         self.tc_cold_block();
         let dpsp = self.rd(FIA1_DFLEXDPSP);
         if dpsp != 0xffff_ffff {
-            for tc in 0..2 {
-                // Live state bits [7:5] for TC1, [15:13] for TC2: bit 0 = DP-Alt, bit 2 = Legacy.
-                let live = (dpsp >> (8 * tc + 5)) & 0x7;
-                if (live & 0x5) != 0 {
-                    return Some(tc);
-                }
+            // Live state bits [7:5] for TC1, [15:13] for TC2: bit 0 = DP-Alt, bit 2 = Legacy.
+            let live = (dpsp >> (8 * tc + 5)) & 0x7;
+            if (live & 0x5) != 0 {
+                return true;
             }
         }
-        let hpd = self.rd(GEN11_DE_HPD_ISR);
-        for tc in 0..2 {
-            if (hpd & (1 << (16 + tc))) != 0 {
-                return Some(tc);
-            }
-        }
-        None
+        (self.rd(GEN11_DE_HPD_ISR) & (1 << (16 + tc))) != 0
     }
 
     /// Performs Tiger Lake FIA connect handshake for `tc` (`0` = TC1, `1` = TC2).
@@ -924,6 +923,16 @@ impl DisplayInner {
         if (pw & 0xff) != 0xff {
             self.wr(PWR_WELL_CTL2, pw | 0xaa);
             let _ = self.wait_bits(PWR_WELL_CTL2, 0x55, 0x55, 50);
+        }
+    }
+
+    fn ensure_pipe_d_power_well(&self) {
+        self.ensure_core_power_wells();
+        // Enable PG5 (bits 9:8, Pipe D / Transcoder D).
+        let pw = self.rd(PWR_WELL_CTL2);
+        if (pw & 0x100) == 0 {
+            self.wr(PWR_WELL_CTL2, pw | 0x200);
+            let _ = self.wait_bits(PWR_WELL_CTL2, 0x100, 0x100, 50);
         }
     }
 
@@ -1107,12 +1116,9 @@ impl DisplayInner {
         128
     }
 
-    /// Reads 128 or 256 bytes of EDID over USB-C Type-C DP AUX (TC1/TC2).
-    fn read_edid_tc_dp(&self, out: &mut [u8; 256]) -> usize {
-        let Some(tc) = self.detect_tc_dp_port() else {
-            return 0;
-        };
-        if self.tc_phy_connect(tc).is_none() {
+    /// Reads 128 or 256 bytes of EDID over USB-C Type-C DP AUX for `tc` (`0` = TC1, `1` = TC2).
+    fn read_edid_tc_dp(&self, tc: usize, out: &mut [u8; 256]) -> usize {
+        if !self.tc_port_connected(tc) || self.tc_phy_connect(tc).is_none() {
             return 0;
         }
         let ctl_reg = DP_AUX_CTL_TC1 + tc * 0x100;
@@ -1258,23 +1264,28 @@ impl DisplayInner {
     }
 
     fn program_pipe_watermarks_and_ddb(&self, pipe: usize) {
-        let (pri_ddb, cur_ddb) = if pipe == 0 {
-            // Pipe A owns DBUF Slice 0: primary 0..1007 (1008 blks), cursor 1008..1023 (16 blks).
+        // Intel TGL 4-pipe DBUF allocation (matches Linux `tgl_allowed_dbufs`):
+        // - Slice 0 (blocks 0..1023): Pipe A (0..511) & Pipe B (512..1023)
+        // - Slice 1 (blocks 1024..2047): Pipe C (1024..1535) & Pipe D (1536..2047)
+        // Each pipe gets 496 primary blocks + 16 cursor blocks (fits up to 4K@60 on all 4 pipes).
+        let (pri_ddb, cur_ddb) = if pipe < 2 {
             let s0 = self.rd(DBUF_CTL_S0);
             if (s0 & (1 << 30)) == 0 {
                 self.wr(DBUF_CTL_S0, s0 | (1 << 31));
                 let _ = self.wait_bits(DBUF_CTL_S0, 1 << 30, 1 << 30, 10);
             }
-            (0x03ef_0000u32, 0x03ff_03f0u32)
+            if pipe == 0 {
+                (0x01ef_0000u32, 0x01ff_01f0u32)
+            } else {
+                (0x03ef_0200u32, 0x03ff_03f0u32)
+            }
         } else {
-            // Pipe B (1024..1535) and Pipe C (1536..2047) split DBUF Slice 1:
-            // 496 primary blocks + 16 cursor blocks each.
             let s1 = self.rd(DBUF_CTL_S1);
             if (s1 & (1 << 30)) == 0 {
                 self.wr(DBUF_CTL_S1, s1 | (1 << 31));
                 let _ = self.wait_bits(DBUF_CTL_S1, 1 << 30, 1 << 30, 10);
             }
-            if pipe == 1 {
+            if pipe == 2 {
                 (0x05ef_0400u32, 0x05ff_05f0u32)
             } else {
                 (0x07ef_0600u32, 0x07ff_07f0u32)
@@ -1429,8 +1440,8 @@ impl DisplayInner {
             return;
         }
         let aud_cfg = HSW_AUD_CONFIG_A + pipe * 0x100;
-        if pipe == 2 {
-            // DisplayPort (USB-C): let HW calculate Maud/Naud automatically.
+        if pipe >= 2 {
+            // DisplayPort (USB-C TC1/TC2): let HW calculate Maud/Naud automatically.
             let mut val = self.rd(aud_cfg);
             val &= !(AUD_CONFIG_PIXEL_CLOCK_HDMI_MASK
                 | AUD_CONFIG_UPPER_N_MASK
@@ -1460,15 +1471,15 @@ impl DisplayInner {
         }
     }
 
-    /// Enables Gen12 HDA display audio codec on `pipe` (Pipe 1 = HDMI-A-1, Pipe 2 = DP-1 USB-C).
+    /// Enables Gen12 HDA display audio codec on `pipe` (Pipe 1 = HDMI-A-1, Pipe 2/3 = DP-1/DP-2 USB-C).
     fn enable_pipe_audio(&self, pipe: usize) {
         if pipe == 0 || pipe >= NUM_PIPES {
             return;
         }
         self.wr(AUD_FREQ_CNTRL, self.audio_freq_cntrl);
         self.wr(AUD_PIN_BUF_CTL, self.rd(AUD_PIN_BUF_CTL) | AUD_PIN_BUF_ENABLE);
-        if pipe == 2 {
-            // TGL HBLANK_EARLY_ENABLE for DP audio on transcoder C.
+        if pipe >= 2 {
+            // TGL HBLANK_EARLY_ENABLE for DP audio on transcoder C/D.
             let be = self.rd(AUD_CONFIG_BE);
             self.wr(AUD_CONFIG_BE, be | (1u32 << (24 + pipe)));
         }
@@ -1489,7 +1500,7 @@ impl DisplayInner {
         let aud_cfg = HSW_AUD_CONFIG_A + pipe * 0x100;
         let mut val = self.rd(aud_cfg);
         val &= !(AUD_CONFIG_N_VALUE_INDEX | AUD_CONFIG_UPPER_N_MASK | AUD_CONFIG_LOWER_N_MASK);
-        val |= AUD_CONFIG_N_PROG_ENABLE | if pipe == 2 { AUD_CONFIG_N_VALUE_INDEX } else { 0 };
+        val |= AUD_CONFIG_N_PROG_ENABLE | if pipe >= 2 { AUD_CONFIG_N_VALUE_INDEX } else { 0 };
         self.wr(aud_cfg, val);
 
         let eld_vld = (1u32 << 0) << (pipe * 4);
@@ -1501,7 +1512,12 @@ impl DisplayInner {
 
     fn enable_backlight_hw(&self) {
         let freq = self.pwm_freq.max(1000);
-        let duty = self.pwm_duty.clamp(freq / 20, freq);
+        // Allow smooth dimming down to 1% while preserving explicit 0 (backlight off).
+        let duty = if self.pwm_duty == 0 {
+            0
+        } else {
+            self.pwm_duty.clamp(freq / 100, freq)
+        };
         self.wr(BXT_BLC_PWM_FREQ1, freq);
         self.wr(BXT_BLC_PWM_DUTY1, duty);
         self.wr(BXT_BLC_PWM_CTL1, 1 << 31);
@@ -1620,11 +1636,11 @@ impl DisplayInner {
         self.wr(TRANS_MSA_MISC_A, 0x0000_0021);
         self.wr(PIPE_MISC_A, 0x0080_0100);
         self.apply_gamma_lut(0, self.pipes[0].gamma_lut.as_deref());
+        self.program_pipe_watermarks_and_ddb(0);
         self.wr(TRANS_DDI_FUNC_CTL_A, func_ctl | (1 << 31));
         self.wr(TRANS_CONF_A, 1 << 31);
         let _ = self.wait_bits(TRANS_CONF_A, 1 << 30, 1 << 30, 50);
 
-        self.program_pipe_watermarks_and_ddb(0);
         self.enable_backlight_hw();
         self.pipes[0].enabled = true;
         dev_info!(
@@ -1689,10 +1705,11 @@ impl DisplayInner {
         let cl10 = self.rd(PORT_CL_DW10_B);
         self.wr(PORT_CL_DW10_B, cl10 & !(0xf << 4));
 
-        // 7. Program Transcoder B timings, sync polarity, AVI InfoFrame, and enable Transcoder B + DDI B.
+        // 7. Program Transcoder B timings, DDB/watermarks, sync polarity, AVI InfoFrame, and enable Transcoder B + DDI B.
         self.program_transcoder_timings(1, mode);
         self.wr(pipe_reg(PIPE_MISC_A, 1), 0x0080_0100);
         self.apply_gamma_lut(1, self.pipes[1].gamma_lut.as_deref());
+        self.program_pipe_watermarks_and_ddb(1);
 
         let mut func_ctl = (1u32 << 31) | (2u32 << 27); // ENABLE | DDI B | HDMI (0 << 24) | 8bpc
         if (mode.flags & MODE_FLAG_PHSYNC) != 0 {
@@ -1710,8 +1727,7 @@ impl DisplayInner {
         let _ = self.wait_bits(pipe_reg(TRANS_CONF_A, 1), 1 << 30, 1 << 30, 50);
         self.wr(DDI_BUF_CTL_B, 1 << 31);
 
-        // 8. Enable DBUF Slice 1 (blocks 1024..2047), Pipe B watermarks, and HDMI audio.
-        self.program_pipe_watermarks_and_ddb(1);
+        // 8. Mark Pipe B active and enable HDMI audio.
         self.pipes[1].enabled = true;
         self.enable_pipe_audio(1);
         dev_info!(
@@ -1727,19 +1743,20 @@ impl DisplayInner {
         );
     }
 
-    /// Pipe 2: Brings up Pipe C + DDI TC1/TC2 + Dekel PHY + DKL PLL for USB-C `DP-1`.
-    fn enable_tc_dp_pipe_c(&mut self, mode: &ModeTiming) {
-        self.pipes[2].mode = *mode;
-
-        let Some(tc) = self.detect_tc_dp_port() else {
-            dev_warn!(self.pdev(), "DP-1 (USB-C): no active Type-C DP Alt-Mode port found\n");
+    /// Pipe 2 (`DP-1` / TC1) or Pipe 3 (`DP-2` / TC2): Brings up Pipe C/D + DDI TC1/TC2 + Dekel PHY + DKL PLL.
+    fn enable_tc_dp_pipe(&mut self, pipe: usize, tc: usize, mode: &ModeTiming) {
+        self.pipes[pipe].mode = *mode;
+        if pipe == 3 {
+            self.ensure_pipe_d_power_well();
+        }
+        if !self.tc_port_connected(tc) {
+            dev_warn!(self.pdev(), "DP-{} (USB-C TC{}): port not connected\n", tc + 1, tc + 1);
             return;
-        };
+        }
         let Some((fia_lane_mask, fia_max_lanes)) = self.tc_phy_connect(tc) else {
-            dev_warn!(self.pdev(), "DP-1 (USB-C): FIA TC{} connect failed\n", tc + 1);
+            dev_warn!(self.pdev(), "DP-{} (USB-C TC{}): FIA connect failed\n", tc + 1, tc + 1);
             return;
         };
-        self.active_tc_port = Some(tc);
 
         // 1. Raise CDCLK to 307.2 MHz if pixel clock > 340 MHz (e.g. 4K@60 = 533.25 MHz).
         self.ensure_cdclk_for(mode.clock_khz);
@@ -1808,8 +1825,8 @@ impl DisplayInner {
         let pll_locked = self.program_dkl_pll(tc, link_clk);
         self.program_dkl_dp_mode(tc, lanes);
 
-        // 5. Route Transcoder C clock -> DDI TC(tc) (`(4 + tc) << 28`) & configure `TRANS_DDI_FUNC_CTL_C`.
-        self.wr(TRANS_CLK_SEL_C, ((4 + tc) as u32) << 28);
+        // 5. Route Transcoder C/D clock -> DDI TC(tc) (`(4 + tc) << 28`) & configure `TRANS_DDI_FUNC_CTL`.
+        self.wr(TRANS_CLK_SEL_A + pipe * 4, ((4 + tc) as u32) << 28);
         let mut func_ctl = (((4 + tc) as u32) << 27) | (2u32 << 24) | ((lanes - 1) << 1); // 8 bpc DP SST
         if (mode.flags & MODE_FLAG_PHSYNC) != 0 {
             func_ctl |= 1 << 16;
@@ -1817,16 +1834,16 @@ impl DisplayInner {
         if (mode.flags & MODE_FLAG_PVSYNC) != 0 {
             func_ctl |= 1 << 17;
         }
-        self.wr(pipe_reg(TRANS_DDI_FUNC_CTL_A, 2), func_ctl);
+        self.wr(pipe_reg(TRANS_DDI_FUNC_CTL_A, pipe), func_ctl);
 
         // 6. Initial Dekel PHY vswing (level 0 on all lanes).
         let mut lane_vs = [0u8; 4];
         let mut lane_pe = [0u8; 4];
         self.set_dkl_vswing(tc, link_clk, [0; 4]);
 
-        // 7. DP Link Training on Pipe C / DDI TC(tc): TP1 (CR) -> TP2/TPS3 (EQ) -> Idle -> Normal.
-        let tp_ctl = pipe_reg(TGL_DP_TP_CTL_A, 2);
-        let tp_status = pipe_reg(TGL_DP_TP_STATUS_A, 2);
+        // 7. DP Link Training on Pipe `pipe` / DDI TC(tc): TP1 (CR) -> TP2/TPS3 (EQ) -> Idle -> Normal.
+        let tp_ctl = pipe_reg(TGL_DP_TP_CTL_A, pipe);
+        let tp_status = pipe_reg(TGL_DP_TP_STATUS_A, pipe);
         let ddi_buf = DDI_BUF_CTL_TC1 + tc * 0x100;
         self.wr(tp_ctl, DP_TP_ENABLE | DP_TP_ENHANCED | DP_TP_PAT1);
         let _ = self.rd(tp_ctl);
@@ -1916,31 +1933,32 @@ impl DisplayInner {
         self.wr(tp_ctl, DP_TP_ENABLE | DP_TP_ENHANCED | DP_TP_NORMAL);
         let _ = self.dpcd_write_ch(aux_ctl, 0x102, &[0x00]);
 
-        // 8. Transcoder C timings, M/N, and enable Transcoder C.
-        self.program_transcoder_timings(2, mode);
+        // 8. Transcoder C/D timings, DDB/watermarks, M/N, and enable Transcoder.
+        self.program_transcoder_timings(pipe, mode);
         let pclk = mode.clock_khz.max(25_000) as u64;
         let data_n = 0x0080_0000u64;
         let data_m = ((pclk * 3 * data_n) / ((link_clk as u64) * (lanes as u64))).min(data_n - 1) as u32;
         let link_n = 0x0008_0000u64;
         let link_m = ((pclk * link_n) / (link_clk as u64)).min(link_n - 1) as u32;
-        self.wr(pipe_reg(TRANS_DATA_M1_A, 2), (63 << 25) | data_m);
-        self.wr(pipe_reg(TRANS_DATA_N1_A, 2), data_n as u32);
-        self.wr(pipe_reg(TRANS_LINK_M1_A, 2), link_m);
-        self.wr(pipe_reg(TRANS_LINK_N1_A, 2), link_n as u32);
+        self.wr(pipe_reg(TRANS_DATA_M1_A, pipe), (63 << 25) | data_m);
+        self.wr(pipe_reg(TRANS_DATA_N1_A, pipe), data_n as u32);
+        self.wr(pipe_reg(TRANS_LINK_M1_A, pipe), link_m);
+        self.wr(pipe_reg(TRANS_LINK_N1_A, pipe), link_n as u32);
 
-        self.wr(pipe_reg(TRANS_MSA_MISC_A, 2), 0x0000_0021); // 8 bpc RGB, sync clock
-        self.wr(pipe_reg(PIPE_MISC_A, 2), 0x0080_0100);
-        self.apply_gamma_lut(2, self.pipes[2].gamma_lut.as_deref());
-        self.wr(pipe_reg(TRANS_DDI_FUNC_CTL_A, 2), func_ctl | (1 << 31));
-        self.wr(pipe_reg(TRANS_CONF_A, 2), 1 << 31);
-        let _ = self.wait_bits(pipe_reg(TRANS_CONF_A, 2), 1 << 30, 1 << 30, 50);
+        self.wr(pipe_reg(TRANS_MSA_MISC_A, pipe), 0x0000_0021); // 8 bpc RGB, sync clock
+        self.wr(pipe_reg(PIPE_MISC_A, pipe), 0x0080_0100);
+        self.apply_gamma_lut(pipe, self.pipes[pipe].gamma_lut.as_deref());
+        self.program_pipe_watermarks_and_ddb(pipe);
+        self.wr(pipe_reg(TRANS_DDI_FUNC_CTL_A, pipe), func_ctl | (1 << 31));
+        self.wr(pipe_reg(TRANS_CONF_A, pipe), 1 << 31);
+        let _ = self.wait_bits(pipe_reg(TRANS_CONF_A, pipe), 1 << 30, 1 << 30, 50);
 
-        self.program_pipe_watermarks_and_ddb(2);
-        self.pipes[2].enabled = true;
-        self.enable_pipe_audio(2);
+        self.pipes[pipe].enabled = true;
+        self.enable_pipe_audio(pipe);
         dev_info!(
             self.pdev(),
-            "DP-1 (USB-C TC{}) bringup: {}x{}@{}kHz link={}kHzx{} pll={} transC={:#x} dpcd={:02x},{:02x},{:02x} adj={:02x},{:02x}\n",
+            "DP-{} (USB-C TC{}) bringup: {}x{}@{}kHz link={}kHzx{} pll={} trans={:#x} dpcd={:02x},{:02x},{:02x} adj={:02x},{:02x}\n",
+            tc + 1,
             tc + 1,
             mode.hdisplay,
             mode.vdisplay,
@@ -1948,7 +1966,7 @@ impl DisplayInner {
             link_clk,
             lanes,
             pll_locked,
-            self.rd(pipe_reg(TRANS_CONF_A, 2)),
+            self.rd(pipe_reg(TRANS_CONF_A, pipe)),
             status[0],
             status[1],
             status[2],
@@ -2010,12 +2028,13 @@ impl DisplayInner {
                 self.wr(DPLL1_ENABLE, self.rd(DPLL1_ENABLE) & !(1 << 31));
                 let _ = self.wait_bits(DPLL1_ENABLE, 1 << 30, 0, 10);
             }
-        } else if let Some(tc) = self.active_tc_port.take() {
-            self.wr(pipe_reg(TGL_DP_TP_CTL_A, 2), 0);
+        } else if pipe == 2 || pipe == 3 {
+            let tc = pipe - 2;
+            self.wr(pipe_reg(TGL_DP_TP_CTL_A, pipe), 0);
             let ddi_buf = DDI_BUF_CTL_TC1 + tc * 0x100;
             self.wr(ddi_buf, self.rd(ddi_buf) & !(1 << 31));
             let _ = self.wait_bits(ddi_buf, 1 << 7, 1 << 7, 10);
-            self.wr(TRANS_CLK_SEL_C, 0);
+            self.wr(TRANS_CLK_SEL_A + pipe * 4, 0);
             // Gate TC clock in `DPCLKA_CFGCR0` before clearing `DDI_CLK_SEL_TC`.
             self.wr(DPCLKA_CFGCR0, self.rd(DPCLKA_CFGCR0) | (1u32 << (12 + tc)));
             self.wr(DDI_CLK_SEL_TC1 + tc * 4, 0);
@@ -2236,16 +2255,21 @@ impl DisplayBridge {
                 PipeState::new(DEFAULT_EDP_MODE),
                 PipeState::new(DEFAULT_HDMI_MODE),
                 PipeState::new(DEFAULT_HDMI_MODE),
+                PipeState::new(DEFAULT_HDMI_MODE),
             ],
             pwm_freq: 91_428,
             pwm_duty: 45_714,
             cached_edp_edid: None,
-            active_tc_port: None,
             audio_freq_cntrl: AUD_FREQ_GEN12,
             audio_rate: [0; NUM_PIPES],
         };
         inner.detect_initial_state();
-        let init_en = [inner.pipes[0].enabled, inner.pipes[1].enabled, inner.pipes[2].enabled];
+        let init_en = [
+            inner.pipes[0].enabled,
+            inner.pipes[1].enabled,
+            inner.pipes[2].enabled,
+            inner.pipes[3].enabled,
+        ];
         let inner = Arc::pin_init(new_mutex!(Some(inner)), GFP_KERNEL)?;
         let irq = Arc::pin_init(
             new_spinlock_irq!(IrqBar {
@@ -2300,8 +2324,8 @@ impl DisplayBridge {
                             d.enable_edp_pipe_a(&mode);
                         } else if p == 1 && d.hdmi_b_connected() {
                             d.enable_hdmi_pipe_b(&mode);
-                        } else if p == 2 && d.detect_tc_dp_port().is_some() {
-                            d.enable_tc_dp_pipe_c(&mode);
+                        } else if (p == 2 || p == 3) && d.tc_port_connected(p - 2) {
+                            d.enable_tc_dp_pipe(p, p - 2, &mode);
                         }
                         if d.pipes[p].enabled {
                             let _ = d.program_plane(p, &lp);
@@ -2369,7 +2393,7 @@ impl DisplayCallbacks for DisplayBridge {
         let guard = self.inner.lock();
         match (&*guard).as_ref() {
             Some(d) if pipe == 1 => d.hdmi_b_connected(),
-            Some(d) if pipe == 2 => d.detect_tc_dp_port().is_some(),
+            Some(d) if pipe == 2 || pipe == 3 => d.tc_port_connected(pipe - 2),
             _ => false,
         }
     }
@@ -2379,7 +2403,7 @@ impl DisplayCallbacks for DisplayBridge {
         match (&mut *guard).as_mut() {
             Some(d) if pipe == 0 => d.read_edid_aux(out),
             Some(d) if pipe == 1 => d.read_edid_hdmi_b(out),
-            Some(d) if pipe == 2 => d.read_edid_tc_dp(out),
+            Some(d) if pipe == 2 || pipe == 3 => d.read_edid_tc_dp(pipe - 2, out),
             _ => 0,
         }
     }
@@ -2391,7 +2415,7 @@ impl DisplayCallbacks for DisplayBridge {
                 let ok = match pipe {
                     0 => true,
                     1 => d.hdmi_b_connected(),
-                    2 => d.detect_tc_dp_port().is_some(),
+                    2 | 3 => d.tc_port_connected(pipe - 2),
                     _ => false,
                 };
                 if ok { Some(d.pipes[pipe].mode) } else { None }
@@ -2411,7 +2435,7 @@ impl DisplayCallbacks for DisplayBridge {
                 match pipe {
                     0 => d.enable_edp_pipe_a(mode),
                     1 => d.enable_hdmi_pipe_b(mode),
-                    2 => d.enable_tc_dp_pipe_c(mode),
+                    2 | 3 => d.enable_tc_dp_pipe(pipe, pipe - 2, mode),
                     _ => {}
                 }
             }
@@ -2604,14 +2628,11 @@ impl DisplayCallbacks for DisplayBridge {
         let Some(d) = (&mut *guard).as_mut() else {
             return -19; // -ENODEV
         };
-        let target_pipe = if port == 1 && d.pipes[1].enabled {
-            Some(1usize)
-        } else if d.pipes[2].enabled
-            && d.active_tc_port.is_some_and(|tc| (3 + tc as i32) == port)
-        {
-            Some(2usize)
-        } else {
-            None
+        let target_pipe = match port {
+            1 if d.pipes[1].enabled => Some(1usize),
+            3 if d.pipes[2].enabled => Some(2usize),
+            4 if d.pipes[3].enabled => Some(3usize),
+            _ => None,
         };
         let Some(p) = target_pipe else {
             return -19; // -ENODEV
@@ -2628,7 +2649,8 @@ impl DisplayCallbacks for DisplayBridge {
         };
         match pipe {
             1 if d.pipes[1].enabled => 1, // PORT_B (HDMI-A-1)
-            2 if d.pipes[2].enabled => d.active_tc_port.map_or(-1, |tc| 3 + tc as i32), // PORT_TC1=3, PORT_TC2=4
+            2 if d.pipes[2].enabled => 3, // PORT_TC1 (DP-1)
+            3 if d.pipes[3].enabled => 4, // PORT_TC2 (DP-2)
             _ => -1,
         }
     }

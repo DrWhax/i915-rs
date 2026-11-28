@@ -47,8 +47,9 @@ use core::{
 static AUDIO_OWNER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
 /// Number of hardware display pipes exposed:
-/// `0` = Pipe A (`eDP-1`), `1` = Pipe B (`HDMI-A-1`), `2` = Pipe C (`DP-1` USB-C).
-pub const NUM_PIPES: usize = 3;
+/// `0` = Pipe A (`eDP-1`), `1` = Pipe B (`HDMI-A-1`),
+/// `2` = Pipe C (`DP-1` USB-C TC1), `3` = Pipe D (`DP-2` USB-C TC2).
+pub const NUM_PIPES: usize = 4;
 
 /// `DRM_FORMAT_XRGB8888` fourcc.
 pub const FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
@@ -428,6 +429,7 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         let conn_types = [
             bindings::DRM_MODE_CONNECTOR_eDP as c_int,
             bindings::DRM_MODE_CONNECTOR_HDMIA as c_int,
+            bindings::DRM_MODE_CONNECTOR_DisplayPort as c_int,
             bindings::DRM_MODE_CONNECTOR_DisplayPort as c_int,
         ];
         let blend_modes = (1u32 << bindings::DRM_MODE_BLEND_PIXEL_NONE)

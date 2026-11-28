@@ -363,6 +363,7 @@ fn ack_irq(bar: &Bar0<'_>) -> Result<([u32; 3], u8, bool)> {
             (0usize, crate::display::GEN11_DE_PIPE_A_IRQ),
             (1usize, crate::display::GEN11_DE_PIPE_B_IRQ),
             (2usize, crate::display::GEN11_DE_PIPE_C_IRQ),
+            (3usize, crate::display::GEN11_DE_PIPE_D_IRQ),
         ] {
             if disp_ctl & bit != 0 {
                 let iir_reg = crate::display::GEN8_DE_PIPE_IIR_BASE + pipe * 0x10;
