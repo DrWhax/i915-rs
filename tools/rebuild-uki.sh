@@ -113,7 +113,14 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 # Authenticate sudo upfront so the script does not pause halfway through.
-sudo -v
+run_sudo() {
+    if [ ! -t 0 ] && [ -n "${SUDO_ASKPASS:-}" ]; then
+        sudo -A "$@"
+    else
+        sudo "$@"
+    fi
+}
+run_sudo -v
 
 echo ""
 echo "[1/6] Installing Rust driver & bindings into $KERNEL_TREE ..."
@@ -132,7 +139,7 @@ fi
 echo ""
 echo "[3/6] Signing and installing modules into $MOD_DIR ..."
 if [ "$FULL_BUILD" -eq 1 ]; then
-    sudo make -C "$KERNEL_TREE" modules_install </dev/null
+    run_sudo make -C "$KERNEL_TREE" modules_install </dev/null
 else
     sign_and_install_mod() {
         local rel_ko="$1"
@@ -149,25 +156,25 @@ else
             echo "Warning: module signing key/tool not found; installing unsigned $base" >&2
         fi
         zstd -f -q "$tmp_ko" -o "${tmp_ko}.zst"
-        sudo install -Dm644 "${tmp_ko}.zst" "$dst_dir/${base}.zst"
+        run_sudo install -Dm644 "${tmp_ko}.zst" "$dst_dir/${base}.zst"
         rm -f "$tmp_ko" "${tmp_ko}.zst"
     }
 
     sign_and_install_mod "drivers/gpu/drm/i915_vdec/i915_vdec.ko"
     sign_and_install_mod "sound/hda/core/snd-hda-core.ko"
-    sudo depmod -a "$KERNELRELEASE"
+    run_sudo depmod -a "$KERNELRELEASE"
 fi
 
 if [ "$BUILD_VA" -eq 1 ]; then
     echo ""
     echo "[3b/6] Building and installing pure-Rust VA-API driver ..."
     cargo build --release --manifest-path "$REPO_DIR/va/Cargo.toml"
-    sudo install -Dm755 "$REPO_DIR/target/release/libi915_vdec_va.so" /usr/lib/dri/i915_vdec_drv_video.so
+    run_sudo install -Dm755 "$REPO_DIR/target/release/libi915_vdec_va.so" /usr/lib/dri/i915_vdec_drv_video.so
 fi
 
 echo ""
 echo "[4/6] Installing bzImage and generating UKI ($UKI_PATH) ..."
-sudo install -Dm644 "$KERNEL_TREE/arch/x86/boot/bzImage" "$VMLINUZ_PATH"
+run_sudo install -Dm644 "$KERNEL_TREE/arch/x86/boot/bzImage" "$VMLINUZ_PATH"
 
 TMP_OS_RELEASE="$(mktemp /tmp/safegpu-os-release.XXXXXX)"
 trap 'rm -f "$TMP_OS_RELEASE"' EXIT
@@ -183,7 +190,7 @@ BUILD_ID=safegpu
 EOF
 fi
 
-sudo mkinitcpio \
+run_sudo mkinitcpio \
     -c "$MKINITCPIO_CONF" \
     -k "$KERNELRELEASE" \
     --kernelimage "$VMLINUZ_PATH" \
@@ -193,18 +200,18 @@ sudo mkinitcpio \
 
 echo ""
 echo "[5/6] Signing kernel and UKI with sbctl ..."
-sudo sbctl sign -s "$VMLINUZ_PATH"
-sudo sbctl sign -s "$UKI_PATH"
+run_sudo sbctl sign -s "$VMLINUZ_PATH"
+run_sudo sbctl sign -s "$UKI_PATH"
 
 echo ""
 echo "[6/6] Verifying Secure Boot signatures ..."
-sudo sbctl verify | grep -E "safegpu|${KERNELRELEASE}" || true
+run_sudo sbctl verify | grep -E "safegpu|${KERNELRELEASE}" || true
 
 if [ "$BOOT_MODE" = "oneshot" ]; then
-    sudo bootctl set-oneshot "$UKI_NAME"
+    run_sudo bootctl set-oneshot "$UKI_NAME"
     echo "Set bootctl oneshot -> $UKI_NAME"
 elif [ "$BOOT_MODE" = "default" ]; then
-    sudo bootctl set-default "$UKI_NAME"
+    run_sudo bootctl set-default "$UKI_NAME"
     echo "Set bootctl default -> $UKI_NAME"
 fi
 

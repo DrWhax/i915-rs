@@ -109,6 +109,7 @@ const TGL_DPLL1_CFGCR1: usize = 0x164290;
 const GEN6_PCODE_MAILBOX: usize = 0x138124;
 const GEN6_PCODE_DATA: usize = 0x138128;
 const GEN6_PCODE_DATA1: usize = 0x13812c;
+const GEN9_PCODE_READ_MEM_LATENCY: u32 = 0x6;
 const SKL_PCODE_CDCLK_CONTROL: u32 = 0x7;
 const TGL_PCODE_TCCOLD: u32 = 0x26;
 
@@ -513,6 +514,7 @@ struct PipeState {
     prev_cursor_bo: Option<ARef<Bo>>,
     last_cursor: Option<LastCursor>,
     gamma_lut: Option<KBox<[u32; 256]>>,
+    has_audio: bool,
     enabled: bool,
 }
 
@@ -530,6 +532,7 @@ impl PipeState {
             prev_cursor_bo: None,
             last_cursor: None,
             gamma_lut: None,
+            has_audio: false,
             enabled: false,
         }
     }
@@ -544,6 +547,7 @@ struct DisplayInner {
     pwm_freq: u32,
     pwm_duty: u32,
     cached_edp_edid: Option<[u8; 128]>,
+    wm_latency_us: [u16; 8],
     audio_freq_cntrl: u32,
     audio_rate: [i32; NUM_PIPES],
 }
@@ -655,6 +659,8 @@ impl DisplayInner {
             }
             self.ensure_cdclk_for(533_250);
         }
+        // Read hardware DRAM watermark latencies from PCODE (`GEN9_PCODE_READ_MEM_LATENCY`).
+        self.read_wm_latencies();
         // Preserve BIOS AUD_FREQ_CNTRL unless it holds the known-broken TGL value (0x9010).
         let aud_init = self.rd(AUD_FREQ_CNTRL);
         self.audio_freq_cntrl = if aud_init == 0 || aud_init == AUD_FREQ_TGL_BROKEN {
@@ -664,6 +670,47 @@ impl DisplayInner {
         };
         // Enable PCH HPD (DDI B / TC) and DE HPD (TC1/TC2) detection.
         self.enable_hpd_irqs();
+    }
+
+    /// Reads Gen12 memory watermark latencies (levels 0..7, in microseconds) from PCODE.
+    fn read_wm_latencies(&mut self) {
+        const FALLBACK: [u16; 8] = [4, 15, 30, 50, 75, 100, 120, 150];
+        let mut lat = [0u16; 8];
+        let mut ok = false;
+        if let Some((w0, _)) = self.pcode_rw(GEN9_PCODE_READ_MEM_LATENCY, 0, 0) {
+            lat[0] = (w0 & 0xff) as u16;
+            lat[1] = ((w0 >> 8) & 0xff) as u16;
+            lat[2] = ((w0 >> 16) & 0xff) as u16;
+            lat[3] = ((w0 >> 24) & 0xff) as u16;
+            ok = true;
+        }
+        if let Some((w1, _)) = self.pcode_rw(GEN9_PCODE_READ_MEM_LATENCY, 1, 0) {
+            lat[4] = (w1 & 0xff) as u16;
+            lat[5] = ((w1 >> 8) & 0xff) as u16;
+            lat[6] = ((w1 >> 16) & 0xff) as u16;
+            lat[7] = ((w1 >> 24) & 0xff) as u16;
+        }
+        if !ok || (lat[0] == 0 && lat[1] == 0 && lat[2] == 0) {
+            self.wm_latency_us = FALLBACK;
+        } else {
+            // Intel Gen12 spec: if level 0 is reported as 0 us, add 2 us to all active levels.
+            if lat[0] == 0 {
+                lat[0] = 2;
+                for l in &mut lat[1..] {
+                    if *l > 0 {
+                        *l = l.saturating_add(2);
+                    }
+                }
+            }
+            // Enforce monotonic latencies and a safe 4 us floor on WM0.
+            lat[0] = lat[0].max(4);
+            for i in 1..8 {
+                if lat[i] > 0 && lat[i] < lat[i - 1] {
+                    lat[i] = lat[i - 1];
+                }
+            }
+            self.wm_latency_us = lat;
+        }
     }
 
     fn enable_hpd_irqs(&self) {
@@ -1116,8 +1163,33 @@ impl DisplayInner {
         128
     }
 
+    /// Returns `true` if the CEA-861 EDID extension block advertises Basic Audio
+    /// or contains a Short Audio Descriptor (Audio Data Block, tag 1).
+    fn edid_has_audio(edid: &[u8]) -> bool {
+        if edid.len() < 256 || edid[128] != 0x02 {
+            return false;
+        }
+        let ext = &edid[128..256];
+        // Byte 3 bit 6 = Basic Audio supported.
+        if (ext[3] & 0x40) != 0 {
+            return true;
+        }
+        let dtd_off = (ext[2] as usize).min(127);
+        let mut pos = 4usize;
+        while pos < dtd_off {
+            let hdr = ext[pos];
+            let tag = (hdr >> 5) & 0x7;
+            let len = (hdr & 0x1f) as usize;
+            if tag == 1 && len > 0 {
+                return true;
+            }
+            pos = pos.saturating_add(1 + len);
+        }
+        false
+    }
+
     /// Reads 128 or 256 bytes of EDID over USB-C Type-C DP AUX for `tc` (`0` = TC1, `1` = TC2).
-    fn read_edid_tc_dp(&self, tc: usize, out: &mut [u8; 256]) -> usize {
+    fn read_edid_tc_dp(&mut self, tc: usize, out: &mut [u8; 256]) -> usize {
         if !self.tc_port_connected(tc) || self.tc_phy_connect(tc).is_none() {
             return 0;
         }
@@ -1128,14 +1200,18 @@ impl DisplayInner {
             return 0;
         }
         out[..128].copy_from_slice(&blk0);
+        let mut len = 128usize;
         if blk0[126] >= 1 {
             let mut blk1 = [0u8; 128];
             if self.read_edid_block_aux(ctl_reg, 0x80, &mut blk1) {
                 out[128..256].copy_from_slice(&blk1);
-                return 256;
+                len = 256;
             }
         }
-        128
+        if 2 + tc < NUM_PIPES {
+            self.pipes[2 + tc].has_audio = Self::edid_has_audio(&out[..len]);
+        }
+        len
     }
 
     /// Clears a wedged or NAK'd GMBUS controller back to idle.
@@ -1239,7 +1315,7 @@ impl DisplayInner {
     }
 
     /// Reads 128 or 256 bytes of EDID from `HDMI-A-1` over PCH GMBUS Pin 2 (DDI B).
-    fn read_edid_hdmi_b(&self, out: &mut [u8; 256]) -> usize {
+    fn read_edid_hdmi_b(&mut self, out: &mut [u8; 256]) -> usize {
         const EDID_HDR: [u8; 8] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
         let mut blk0 = [0u8; 128];
         if !self.gmbus_read(GMBUS_PIN_DDI_B, 0x50, 0x00, &mut blk0) {
@@ -1250,66 +1326,118 @@ impl DisplayInner {
             return 0;
         }
         out[..128].copy_from_slice(&blk0);
+        let mut len = 128usize;
         if blk0[126] >= 1 {
             let mut blk1 = [0u8; 128];
             if self.gmbus_read(GMBUS_PIN_DDI_B, 0x50, 0x80, &mut blk1) {
                 let sum1 = blk1.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
                 if sum1 == 0 {
                     out[128..256].copy_from_slice(&blk1);
-                    return 256;
+                    len = 256;
                 }
             }
         }
-        128
+        self.pipes[1].has_audio = Self::edid_has_audio(&out[..len]);
+        len
     }
 
     fn program_pipe_watermarks_and_ddb(&self, pipe: usize) {
         // Intel TGL 4-pipe DBUF allocation (matches Linux `tgl_allowed_dbufs`):
         // - Slice 0 (blocks 0..1023): Pipe A (0..511) & Pipe B (512..1023)
-        // - Slice 1 (blocks 1024..2047): Pipe C (1024..1535) & Pipe D (1536..2047)
-        // Each pipe gets 496 primary blocks + 16 cursor blocks (fits up to 4K@60 on all 4 pipes).
-        let (pri_ddb, cur_ddb) = if pipe < 2 {
+        // - Slice 1 (blocks 1024..2047):
+        //     * When Pipe D is off: Pipe C gets the full Slice 1 (1008 pri + 16 cur)
+        //       so 4K@60 Y-tiled has 2x FIFO depth (250+ us of buffered scanlines).
+        //     * When Pipe D is active: Pipe C (1024..1535) & Pipe D (1536..2047) split Slice 1.
+        let (pri_ddb, cur_ddb, pri_blocks) = if pipe < 2 {
             let s0 = self.rd(DBUF_CTL_S0);
             if (s0 & (1 << 30)) == 0 {
                 self.wr(DBUF_CTL_S0, s0 | (1 << 31));
                 let _ = self.wait_bits(DBUF_CTL_S0, 1 << 30, 1 << 30, 10);
             }
             if pipe == 0 {
-                (0x01ef_0000u32, 0x01ff_01f0u32)
+                (0x01ef_0000u32, 0x01ff_01f0u32, 496u32)
             } else {
-                (0x03ef_0200u32, 0x03ff_03f0u32)
+                (0x03ef_0200u32, 0x03ff_03f0u32, 496u32)
             }
         } else {
-            let s1 = self.rd(DBUF_CTL_S1);
-            if (s1 & (1 << 30)) == 0 {
+            let s0_tracker = self.rd(DBUF_CTL_S0) & (0x7 << 16);
+            let mut s1 = self.rd(DBUF_CTL_S1);
+            if (s1 & (0x7 << 16)) == 0 && s0_tracker != 0 {
+                s1 |= s0_tracker;
+            }
+            if (s1 & (1 << 30)) == 0 || (self.rd(DBUF_CTL_S1) & (0x7 << 16)) == 0 {
                 self.wr(DBUF_CTL_S1, s1 | (1 << 31));
                 let _ = self.wait_bits(DBUF_CTL_S1, 1 << 30, 1 << 30, 10);
             }
-            if pipe == 2 {
-                (0x05ef_0400u32, 0x05ff_05f0u32)
+            if pipe == 2 && !self.pipes[3].enabled {
+                (0x07ef_0400u32, 0x07ff_07f0u32, 1008u32)
+            } else if pipe == 2 {
+                (0x05ef_0400u32, 0x05ff_05f0u32, 496u32)
             } else {
-                (0x07ef_0600u32, 0x07ff_07f0u32)
+                (0x07ef_0600u32, 0x07ff_07f0u32, 496u32)
             }
         };
         self.wr(pipe_reg(PLANE_BUF_CFG_1_A, pipe), pri_ddb);
         self.wr(pipe_reg(CUR_BUF_CFG_A, pipe), cur_ddb);
 
-        // Primary watermarks valid up to 4K@60 (max 490 blocks < 496-block allocation).
-        const WMS: [u32; 8] = [
-            0x8000_4020,
-            0x8001_0060,
-            0x8001_0060,
-            0x8002_00fa,
-            0x8002_00fa,
-            0x8004_01ea,
-            0x8004_01ea,
-            0x8004_01ea,
-        ];
+        // Compute Intel Gen12 Y-tiled (`min_scanlines = 4`, 4 B/px) primary watermarks
+        // from the active mode and PCODE latencies (`skl_compute_plane_wm` formula).
+        // Sizing for worst-case Y-tiled guarantees linear, X-tiled, and Y-tiled planes
+        // never under-provision DBUF bursts (e.g. 4K@60 Y-tiled needs >= 121 blocks for WM0).
+        let mode = &self.pipes[pipe].mode;
+        let hdisp = (mode.hdisplay as u32).max(640);
+        let htot = (mode.htotal as u32).max(hdisp + 16);
+        let clk_khz = mode.clock_khz.max(25_000);
+        let blocks_per_line = (hdisp * 4).div_ceil(512).max(1);
+        let y_min_lines = 4u32;
+        let y_tile_min = y_min_lines * blocks_per_line;
+
         let wm_base = pipe_reg(PLANE_WM_1_A_0, pipe);
-        for (i, &wm) in WMS.iter().enumerate() {
+        let mut prev_blocks = 0u32;
+        let mut prev_lines = 0u32;
+        let mut wm0_blocks = y_tile_min + 1;
+        let mut wm_regs = [0u32; 8];
+        for level in 0..8usize {
+            let lat_us = self.wm_latency_us[level] as u32;
+            if level > 0 && lat_us == 0 {
+                wm_regs[level] = 0;
+                continue;
+            }
+            let lat_eff = lat_us.max(4) as u64;
+            let raw_lines = (lat_eff * (clk_khz as u64)).div_ceil((htot as u64) * 1000).max(1) as u32;
+            let y_lines = raw_lines.div_ceil(y_min_lines) * y_min_lines;
+            let blocks = (y_lines * blocks_per_line + 1).max(prev_blocks);
+            let lines = y_lines.max(prev_lines);
+            let extra_lines = if (lines % y_min_lines) == 0 {
+                y_min_lines
+            } else {
+                y_min_lines * 2 - (lines % y_min_lines)
+            };
+            let min_ddb_alloc = ((lines + extra_lines) * blocks_per_line).max(blocks) + 1;
+            if lines <= 31 && min_ddb_alloc <= pri_blocks && blocks < pri_blocks {
+                wm_regs[level] = (1u32 << 31) | ((lines & 0x1fff) << 14) | (blocks & 0xfff);
+                prev_blocks = blocks;
+                prev_lines = lines;
+                if level == 0 {
+                    wm0_blocks = blocks;
+                }
+            } else {
+                wm_regs[level] = 0;
+            }
+        }
+        for (i, &wm) in wm_regs.iter().enumerate() {
             self.wr(wm_base + i * 4, wm);
         }
-        self.wr(pipe_reg(PLANE_WM_TRANS_1_A, pipe), 0x8000_0030);
+
+        // Gen12 transition watermark (`skl_compute_transition_wm`):
+        // trans_y_tile_min = 2 * y_tile_min, trans_offset = trans_min(4) + trans_amount(10).
+        let trans_blocks = (wm0_blocks.saturating_sub(1)).max(2 * y_tile_min) + 14 + 1;
+        let wm_trans = if trans_blocks + 1 <= pri_blocks {
+            (1u32 << 31) | (trans_blocks & 0xfff)
+        } else {
+            0
+        };
+        self.wr(pipe_reg(PLANE_WM_TRANS_1_A, pipe), wm_trans);
         self.wr(pipe_reg(PLANE_COLOR_CTL_1_A, pipe), 0x0000_2000);
 
         // Cursor watermarks (max 12 blocks < 16-block cursor DBUF allocation).
@@ -1508,6 +1636,10 @@ impl DisplayInner {
         self.wr(HSW_AUD_PIN_ELD_CP_VLD, self.rd(HSW_AUD_PIN_ELD_CP_VLD) & !eld_vld);
         fsleep(Delta::from_millis(34));
         self.wr(HSW_AUD_PIN_ELD_CP_VLD, self.rd(HSW_AUD_PIN_ELD_CP_VLD) & !out_en);
+        if pipe >= 2 {
+            let be = self.rd(AUD_CONFIG_BE);
+            self.wr(AUD_CONFIG_BE, be & !(1u32 << (24 + pipe)));
+        }
     }
 
     fn enable_backlight_hw(&self) {
@@ -1727,12 +1859,14 @@ impl DisplayInner {
         let _ = self.wait_bits(pipe_reg(TRANS_CONF_A, 1), 1 << 30, 1 << 30, 50);
         self.wr(DDI_BUF_CTL_B, 1 << 31);
 
-        // 8. Mark Pipe B active and enable HDMI audio.
+        // 8. Mark Pipe B active and enable HDMI audio only if the sink advertises audio.
         self.pipes[1].enabled = true;
-        self.enable_pipe_audio(1);
+        if self.pipes[1].has_audio {
+            self.enable_pipe_audio(1);
+        }
         dev_info!(
             self.pdev(),
-            "HDMI-A-1 bringup: {}x{}@{}kHz cfg0={:#x} cfg1={:#x} dpll1={:#x} transB={:#x}\n",
+            "HDMI-A-1 bringup: {}x{}@{}kHz cfg0={:#x} cfg1={:#x} dpll1={:#x} transB={:#x} audio={}\n",
             mode.hdisplay,
             mode.vdisplay,
             mode.clock_khz,
@@ -1740,6 +1874,7 @@ impl DisplayInner {
             cfgcr1,
             self.rd(DPLL1_ENABLE),
             self.rd(pipe_reg(TRANS_CONF_A, 1)),
+            self.pipes[1].has_audio,
         );
     }
 
@@ -1748,6 +1883,18 @@ impl DisplayInner {
         self.pipes[pipe].mode = *mode;
         if pipe == 3 {
             self.ensure_pipe_d_power_well();
+            // If Pipe C is already active using all of Slice 1, shrink Pipe C to its
+            // lower half (1024..1535) and wait one vblank to latch before Pipe D takes 1536..2047.
+            if self.pipes[2].enabled {
+                self.pipes[3].enabled = true;
+                self.program_pipe_watermarks_and_ddb(2);
+                let surf = self.rd(pipe_reg(PLANE_SURF_1_A, 2));
+                self.wr(pipe_reg(PLANE_SURF_1_A, 2), surf);
+                let cbase = self.rd(pipe_reg(CUR_BASE_A, 2));
+                self.wr(pipe_reg(CUR_BASE_A, 2), cbase);
+                fsleep(Delta::from_millis(20));
+                self.pipes[3].enabled = false;
+            }
         }
         if !self.tc_port_connected(tc) {
             dev_warn!(self.pdev(), "DP-{} (USB-C TC{}): port not connected\n", tc + 1, tc + 1);
@@ -1954,10 +2101,16 @@ impl DisplayInner {
         let _ = self.wait_bits(pipe_reg(TRANS_CONF_A, pipe), 1 << 30, 1 << 30, 50);
 
         self.pipes[pipe].enabled = true;
-        self.enable_pipe_audio(pipe);
+        if self.pipes[pipe].has_audio {
+            self.enable_pipe_audio(pipe);
+        } else {
+            // Ensure HBLANK_EARLY_ENABLE is cleared on non-audio DP sinks (critical for tight-HBLANK 4K@60).
+            let be = self.rd(AUD_CONFIG_BE);
+            self.wr(AUD_CONFIG_BE, be & !(1u32 << (24 + pipe)));
+        }
         dev_info!(
             self.pdev(),
-            "DP-{} (USB-C TC{}) bringup: {}x{}@{}kHz link={}kHzx{} pll={} trans={:#x} dpcd={:02x},{:02x},{:02x} adj={:02x},{:02x}\n",
+            "DP-{} (USB-C TC{}) bringup: {}x{}@{}kHz link={}kHzx{} pll={} trans={:#x} wm0={:#x} wmt={:#x} ddb={:#x} audio={} dpcd={:02x},{:02x},{:02x}\n",
             tc + 1,
             tc + 1,
             mode.hdisplay,
@@ -1967,11 +2120,13 @@ impl DisplayInner {
             lanes,
             pll_locked,
             self.rd(pipe_reg(TRANS_CONF_A, pipe)),
+            self.rd(pipe_reg(PLANE_WM_1_A_0, pipe)),
+            self.rd(pipe_reg(PLANE_WM_TRANS_1_A, pipe)),
+            self.rd(pipe_reg(PLANE_BUF_CFG_1_A, pipe)),
+            self.pipes[pipe].has_audio,
             status[0],
             status[1],
             status[2],
-            status[4],
-            status[5],
         );
     }
 
@@ -1997,7 +2152,7 @@ impl DisplayInner {
     fn disable_pipe(&mut self, pipe: usize) {
         if pipe == 0 {
             self.disable_backlight_hw();
-        } else if self.pipes[pipe].enabled {
+        } else if self.pipes[pipe].enabled && self.pipes[pipe].has_audio {
             self.disable_pipe_audio(pipe);
         }
         self.disable_cursor(pipe);
@@ -2260,6 +2415,7 @@ impl DisplayBridge {
             pwm_freq: 91_428,
             pwm_duty: 45_714,
             cached_edp_edid: None,
+            wm_latency_us: [4, 15, 30, 50, 75, 100, 120, 150],
             audio_freq_cntrl: AUD_FREQ_GEN12,
             audio_rate: [0; NUM_PIPES],
         };
@@ -2648,9 +2804,9 @@ impl DisplayCallbacks for DisplayBridge {
             return -1;
         };
         match pipe {
-            1 if d.pipes[1].enabled => 1, // PORT_B (HDMI-A-1)
-            2 if d.pipes[2].enabled => 3, // PORT_TC1 (DP-1)
-            3 if d.pipes[3].enabled => 4, // PORT_TC2 (DP-2)
+            1 if d.pipes[1].enabled && d.pipes[1].has_audio => 1, // PORT_B (HDMI-A-1)
+            2 if d.pipes[2].enabled && d.pipes[2].has_audio => 3, // PORT_TC1 (DP-1)
+            3 if d.pipes[3].enabled && d.pipes[3].has_audio => 4, // PORT_TC2 (DP-2)
             _ => -1,
         }
     }
