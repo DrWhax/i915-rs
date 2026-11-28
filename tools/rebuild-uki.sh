@@ -83,8 +83,13 @@ VMLINUZ_PATH="/boot/vmlinuz-${KERNELRELEASE}"
 UKI_NAME="i915-rs-${BASE_VER}.efi"
 UKI_PATH="/boot/EFI/Linux/${UKI_NAME}"
 MOD_DIR="/lib/modules/${KERNELRELEASE}"
+CFG_HASH_FILE="${MOD_DIR}/.i915-rs-config-hash"
+CUR_CFG_HASH="$(sha256sum "$KERNEL_TREE/.config" | awk '{print $1}')"
 
 if [ ! -d "$MOD_DIR" ]; then
+    FULL_BUILD=1
+elif [ ! -f "$CFG_HASH_FILE" ] || [ "$(cat "$CFG_HASH_FILE" 2>/dev/null || true)" != "$CUR_CFG_HASH" ]; then
+    echo "Notice: .config changed since last full module install -> forcing --full rebuild"
     FULL_BUILD=1
 fi
 
@@ -140,6 +145,7 @@ echo ""
 echo "[3/6] Signing and installing modules into $MOD_DIR ..."
 if [ "$FULL_BUILD" -eq 1 ]; then
     run_sudo make -C "$KERNEL_TREE" modules_install </dev/null
+    printf '%s\n' "$CUR_CFG_HASH" | run_sudo tee "$CFG_HASH_FILE" >/dev/null
 else
     sign_and_install_mod() {
         local rel_ko="$1"
