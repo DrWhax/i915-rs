@@ -1171,5 +1171,6 @@ macro_rules! entry_points {
 }
 entry_points!(
     __vaDriverInit_1_0, __vaDriverInit_1_16, __vaDriverInit_1_17, __vaDriverInit_1_18, __vaDriverInit_1_19,
-    __vaDriverInit_1_20, __vaDriverInit_1_21, __vaDriverInit_1_22
+    __vaDriverInit_1_20, __vaDriverInit_1_21, __vaDriverInit_1_22, __vaDriverInit_1_23, __vaDriverInit_1_24,
+    __vaDriverInit_1_25
 );
