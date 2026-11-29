@@ -91,7 +91,14 @@ pub fn params(p: &PictureParameters, s: &SliceParameters) -> Vp9Params {
         }
     });
     let key_frame = !flag(2);
+    let bit_depth = if p.bit_depth == 0 {
+        if p.profile == 2 { 10 } else { 8 }
+    } else {
+        p.bit_depth
+    };
     Vp9Params {
+        profile: p.profile,
+        bit_depth,
         width: p.frame_width as u32,
         height: p.frame_height as u32,
         key_frame,

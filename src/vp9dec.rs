@@ -1,4 +1,4 @@
-//! VP9 frames in, NV12 frames out. Profile 0 (8 bit, 4:2:0).
+//! VP9 frames in, NV12 (Profile 0, 8-bit) or P010 (Profile 2, 10-bit) frames out.
 //!
 //! The hardware decodes a frame from its compressed header on, and keeps
 //! the probability tables up to date as the frames ask for; what is done
@@ -12,7 +12,7 @@ use crate::drm::{Bo, Context, Device};
 use crate::error::{Error, Result};
 use crate::hcp::{self, PipeBuffers, Vp9Pic, Vp9Reference, Vp9Segment};
 use crate::surface::{Detile, Nv12Layout};
-use crate::vp9::tables::{AC_Q, DC_Q, MODE_PROBS, MODE_PROBS_LEN, PROB_DEFAULT, PROB_INTRA, PROB_SIZE, SEGMENT_PROBS};
+use crate::vp9::tables::{AC_Q, AC_Q_10, DC_Q, DC_Q_10, MODE_PROBS, MODE_PROBS_LEN, PROB_DEFAULT, PROB_INTRA, PROB_SIZE, SEGMENT_PROBS};
 use crate::vp9::{
     self, parse_frame_header, FrameHeader, FEATURE_FILTER, FEATURE_QUANTISER, FEATURE_REFERENCE, FEATURE_SKIP, REFS, REF_SLOTS,
     SEGMENTS,
@@ -30,6 +30,7 @@ struct Picture {
     layout: Nv12Layout,
     width: u32,
     height: u32,
+    bit_depth: u8,
 }
 
 /// A frame decoded by [`Vp9Decoder::decode_stateless`], to pass back as a
@@ -40,6 +41,10 @@ pub struct Decoded(Rc<Picture>);
 impl Decoded {
     pub fn size(&self) -> (u32, u32) {
         (self.0.width, self.0.height)
+    }
+
+    pub fn bit_depth(&self) -> u8 {
+        self.0.bit_depth
     }
 
     /// The buffer and its layout, if nothing else refers to the picture.
@@ -57,6 +62,8 @@ impl Decoded {
 /// what follows from it and from the frames before for each segment.
 #[derive(Clone, Debug)]
 pub struct Vp9Params {
+    pub profile: u8,
+    pub bit_depth: u8,
     pub width: u32,
     pub height: u32,
     pub key_frame: bool,
@@ -104,9 +111,9 @@ struct ProbContext {
     inter: Box<[u8; MODE_PROBS_LEN]>,
 }
 
-/// Working buffers that depend on the frame size only.
+/// Working buffers that depend on the frame size and bit depth.
 struct Scratch {
-    key: (u32, u32),
+    key: (u32, u32, bool),
     deblock: [Bo; 3],
     metadata: [Bo; 3],
     decoder: [Bo; 2],
@@ -270,7 +277,8 @@ impl Vp9Decoder {
     }
 
     fn read_back(&mut self, p: &Picture) -> Result<()> {
-        let crop = [0, p.layout.width - p.width, 0, p.layout.height - p.height];
+        let sample = if p.bit_depth > 8 { 2 } else { 1 };
+        let crop = [0, p.layout.width - p.width * sample, 0, p.layout.height - p.height];
         let mut nv12 = self.spare.pop().unwrap_or_default();
         let map = p.surface.map()?;
         let done = match p.layout.detile_direct(p.surface.size(), |band, out| map.scatter(band, out), crop, &mut nv12)? {
@@ -278,7 +286,7 @@ impl Vp9Decoder {
             None => {
                 nv12.clear();
                 let read = |at: usize, into: &mut [u8]| map.read(at, into);
-                p.layout.detile(p.surface.size(), read, crop, 1, &mut self.detile, &mut nv12)?
+                p.layout.detile(p.surface.size(), read, crop, sample, &mut self.detile, &mut nv12)?
             }
         };
         if !done {
@@ -288,22 +296,24 @@ impl Vp9Decoder {
         if self.pipelined {
             self.ctx.check()?;
         }
-        self.output.push(Frame { width: p.width, height: p.height, bit_depth: 8, nv12 });
+        self.output.push(Frame { width: p.width, height: p.height, bit_depth: p.bit_depth, nv12 });
         Ok(())
     }
 
-    fn scratch(&mut self, sb_cols: u32, sb_rows: u32) -> Result<()> {
-        let key = (sb_cols, sb_rows);
+    fn scratch(&mut self, sb_cols: u32, sb_rows: u32, ten_bit: bool) -> Result<()> {
+        let key = (sb_cols, sb_rows, ten_bit);
         if self.scratch.as_ref().is_some_and(|s| s.key == key) {
             return Ok(());
         }
-        // Sizes in cache lines per superblock column or row, as iHD has them.
+        // Sizes in cache lines per superblock column or row, as iHD has them
+        // (MhwVdboxHcpInterfaceG12::GetVp9BufferSize).
         let lines = |count: u32, per: u32| self.dev.create_bo((count * per * 64) as u64);
+        let (dblk_row, dblk_col) = if ten_bit { (36, 34) } else { (18, 17) };
         let segment_ids = self.dev.create_bo((sb_cols * sb_rows * 64) as u64)?;
         segment_ids.map()?.write(0, &vec![0; (sb_cols * sb_rows * 64) as usize])?;
         self.scratch = Some(Scratch {
             key,
-            deblock: [lines(sb_cols, 18)?, lines(sb_cols, 18)?, lines(sb_rows, 17)?],
+            deblock: [lines(sb_cols, dblk_row)?, lines(sb_cols, dblk_row)?, lines(sb_rows, dblk_col)?],
             metadata: [lines(sb_cols, 5)?, lines(sb_cols, 5)?, lines(sb_rows, 5)?],
             decoder: [lines(sb_cols, 1)?, lines(sb_cols, 1)?],
             segment_ids,
@@ -341,9 +351,6 @@ impl Vp9Decoder {
     }
 
     fn decode_frame(&mut self, h: &FrameHeader, data: &[u8]) -> Result<()> {
-        if h.profile != 0 || h.bit_depth != 8 || h.subsampling != (true, true) {
-            return Err(Error::Unsupported("VP9 other than profile 0 (8 bit, 4:2:0)"));
-        }
         let intra = h.intra();
         let mut refs: Vec<Decoded> = Vec::new();
         if !intra {
@@ -351,6 +358,11 @@ impl Vp9Decoder {
                 let r = self.slots[h.ref_frame_idx[i] as usize].clone().ok_or(Error::Invalid("VP9 inter frame refers to an empty slot"))?;
                 refs.push(Decoded(r));
             }
+        }
+        let bit_depth = if intra { h.bit_depth } else { refs[0].bit_depth() };
+        let supported = (h.profile == 0 && bit_depth == 8) || (h.profile == 2 && bit_depth == 10);
+        if !supported || h.subsampling != (true, true) {
+            return Err(Error::Unsupported("VP9 other than profile 0 (8-bit 4:2:0) or profile 2 (10-bit 4:2:0)"));
         }
 
         // Loop filter deltas and segment features persist from frame to
@@ -373,6 +385,8 @@ impl Vp9Decoder {
         }
 
         let params = Vp9Params {
+            profile: h.profile,
+            bit_depth,
             width: h.width,
             height: h.height,
             key_frame: h.key_frame,
@@ -398,7 +412,7 @@ impl Vp9Decoder {
             tile_rows_log2: h.tile_rows_log2,
             uncompressed_size: h.uncompressed_size,
             compressed_size: h.compressed_size,
-            segments: std::array::from_fn(|id| self.segment(h, id)),
+            segments: std::array::from_fn(|id| self.segment(h, id, bit_depth)),
         };
         let references = match refs.as_slice() {
             [last, golden, alternate] => Some([last, golden, alternate]),
@@ -430,6 +444,11 @@ impl Vp9Decoder {
     /// frame inherits are kept here. Every value in `p` is checked: it may
     /// come from an application rather than from a parsed header.
     pub fn decode_stateless(&mut self, p: &Vp9Params, data: &[u8], references: Option<[&Decoded; REFS]>, reuse: Option<Bo>) -> Result<Decoded> {
+        let supported = (p.profile == 0 && p.bit_depth == 8) || (p.profile == 2 && p.bit_depth == 10);
+        if !supported {
+            return Err(Error::Unsupported("VP9 other than profile 0 (8-bit 4:2:0) or profile 2 (10-bit 4:2:0)"));
+        }
+        let ten_bit = p.bit_depth > 8;
         if p.width == 0 || p.height == 0 || p.width > MAX_DIMENSION || p.height > MAX_DIMENSION {
             return Err(Error::Unsupported("VP9 frames larger than 8192x8192"));
         }
@@ -478,6 +497,9 @@ impl Vp9Decoder {
             if !fits {
                 return Err(Error::Invalid("VP9 reference of a size that cannot be scaled"));
             }
+            if r.bit_depth != p.bit_depth {
+                return Err(Error::Invalid("VP9 reference bit depth mismatch"));
+            }
         }
 
         // Frames that do not build on earlier ones start the probability
@@ -494,13 +516,14 @@ impl Vp9Decoder {
         let context = if intra || p.error_resilient_mode { 0 } else { p.frame_context_idx as usize };
 
         // Buffers.
-        let layout = Nv12Layout::new(width, height);
+        let sample = if ten_bit { 2 } else { 1 };
+        let layout = Nv12Layout::new(width * sample, height);
         let surface = match reuse {
             Some(buffer) if buffer.size() >= layout.size() => buffer,
             _ => self.dev.create_bo(layout.size())?,
         };
         let motion = self.dev.create_bo((sb_cols * sb_rows * 9 * 64) as u64)?;
-        self.scratch(sb_cols, sb_rows)?;
+        self.scratch(sb_cols, sb_rows, ten_bit)?;
         if intra || p.error_resilient_mode {
             // The segment map starts over as well: all blocks in segment 0.
             let scratch = self.scratch.as_ref().expect("just created");
@@ -526,9 +549,9 @@ impl Vp9Decoder {
         hcp::force_wakeup(&mut batch);
         hcp::vd_control_initialize(&mut batch);
         hcp::pipe_mode_select_vp9(&mut batch);
-        hcp::surface_state(&mut batch, hcp::SURFACE_DECODED, layout.pitch, layout.aligned_height, false);
+        hcp::surface_state(&mut batch, hcp::SURFACE_DECODED, layout.pitch, layout.aligned_height, ten_bit);
         for (r, id) in refs.iter().zip([hcp::SURFACE_LAST, hcp::SURFACE_GOLDEN, hcp::SURFACE_ALTERNATE]) {
-            hcp::surface_state(&mut batch, id, r.layout.pitch, r.layout.aligned_height, false);
+            hcp::surface_state(&mut batch, id, r.layout.pitch, r.layout.aligned_height, r.bit_depth > 8);
         }
         let reference_buffers = match refs.as_slice() {
             [last, golden, alternate] => [&last.surface, &golden.surface, &alternate.surface],
@@ -589,6 +612,8 @@ impl Vp9Decoder {
                 tile_rows_log2: p.tile_rows_log2,
                 uncompressed_header_bytes: p.uncompressed_size as u32,
                 compressed_header_bytes: p.compressed_size as u32,
+                profile: p.profile,
+                bit_depth: p.bit_depth,
             },
         );
         hcp::bsd_object(&mut batch, p.uncompressed_size as u32, (data.len() - p.uncompressed_size) as u32);
@@ -601,12 +626,12 @@ impl Vp9Decoder {
 
         self.motion = Some((motion, (sb_cols, sb_rows)));
         self.last = Last { width: p.width, height: p.height, intra, inter_frame: !p.key_frame, shown: p.show_frame };
-        Ok(Decoded(Rc::new(Picture { surface, layout, width: p.width, height: p.height })))
+        Ok(Decoded(Rc::new(Picture { surface, layout, width: p.width, height: p.height, bit_depth: p.bit_depth })))
     }
 
     /// What the hardware is told about segment `id`: its loop filter levels
     /// and quantiser steps, from the frame's values and the segment's features.
-    fn segment(&self, h: &FrameHeader, id: usize) -> Vp9Segment {
+    fn segment(&self, h: &FrameHeader, id: usize, bit_depth: u8) -> Vp9Segment {
         let features = if h.segmentation.enabled { self.features[id] } else { [None; 4] };
         let adjusted = |base: u8, feature: Option<i16>, max: i32| -> i32 {
             match feature {
@@ -636,7 +661,8 @@ impl Vp9Decoder {
 
         let q = adjusted(h.base_q_idx, features[FEATURE_QUANTISER], 255);
         let index = |delta: i8| (q + delta as i32).clamp(0, 255) as usize;
-        let quantisers = [DC_Q[index(h.delta_q_y_dc)], AC_Q[index(0)], DC_Q[index(h.delta_q_uv_dc)], AC_Q[index(h.delta_q_uv_ac)]];
+        let (dc_q, ac_q) = if bit_depth > 8 { (&DC_Q_10, &AC_Q_10) } else { (&DC_Q, &AC_Q) };
+        let quantisers = [dc_q[index(h.delta_q_y_dc)], ac_q[index(0)], dc_q[index(h.delta_q_uv_dc)], ac_q[index(h.delta_q_uv_ac)]];
 
         Vp9Segment {
             skip: features[FEATURE_SKIP].is_some(),

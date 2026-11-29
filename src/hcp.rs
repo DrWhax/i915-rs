@@ -202,6 +202,10 @@ pub struct Vp9Pic {
     pub tile_rows_log2: u8,
     pub uncompressed_header_bytes: u32,
     pub compressed_header_bytes: u32,
+    /// VP9 profile (0 for 8-bit 4:2:0, 2 for 10-bit 4:2:0).
+    pub profile: u8,
+    /// Pixel bit depth (8 or 10).
+    pub bit_depth: u8,
 }
 
 /// HCP_VP9_PIC_STATE.
@@ -251,7 +255,10 @@ pub fn vp9_pic_state(b: &mut Batch, p: &Vp9Pic) {
     w[0] = header(0x73b0_0000, 12);
     w[1] = (p.height - 1) << 16 | (p.width - 1);
     w[2] = flags;
-    w[3] = p.tile_cols_log2 as u32 | (p.tile_rows_log2 as u32) << 8;
+    w[3] = p.tile_cols_log2 as u32
+        | (p.tile_rows_log2 as u32) << 8
+        | ((p.bit_depth.saturating_sub(8) as u32) & 0xf) << 24
+        | ((p.profile as u32) & 0xf) << 28;
     (w[4], w[5], w[6]) = (scale(&refs[0]), scale(&refs[1]), scale(&refs[2]));
     (w[7], w[8], w[9]) = (size(&refs[0]), size(&refs[1]), size(&refs[2]));
     w[10] = p.compressed_header_bytes << 16 | p.uncompressed_header_bytes;

@@ -47,10 +47,11 @@ pub type Outcome<T> = Result<T, Status>;
 /// The pseudo-profile of video processing (scaling and format conversion).
 pub const PROCESSING: ffi::VAProfile = ffi::VAProfile_VAProfileNone;
 
-pub const PROFILES: [ffi::VAProfile; 12] = [
+pub const PROFILES: [ffi::VAProfile; 13] = [
     ffi::VAProfile_VAProfileHEVCMain10,
     ffi::VAProfile_VAProfileHEVCMain,
     ffi::VAProfile_VAProfileVP9Profile0,
+    ffi::VAProfile_VAProfileVP9Profile2,
     PROCESSING,
     ffi::VAProfile_VAProfileH264ConstrainedBaseline,
     ffi::VAProfile_VAProfileH264Main,
@@ -667,7 +668,9 @@ impl Driver {
             self.process(target, &picture)
         } else if picture.profile == ffi::VAProfile_VAProfileAV1Profile0 {
             self.decode_av1(target, &picture)
-        } else if picture.profile == ffi::VAProfile_VAProfileVP9Profile0 {
+        } else if picture.profile == ffi::VAProfile_VAProfileVP9Profile0
+            || picture.profile == ffi::VAProfile_VAProfileVP9Profile2
+        {
             self.decode_vp9(target, &picture)
         } else if picture.profile == ffi::VAProfile_VAProfileHEVCMain || picture.profile == ffi::VAProfile_VAProfileHEVCMain10 {
             self.decode_hevc(target, &picture)
@@ -759,7 +762,8 @@ impl Driver {
             _ if source.vp9.is_some() => {
                 let decoded = source.vp9.as_ref().expect("checked");
                 let (buffer, layout) = decoded.surface();
-                (buffer, layout, sfc::InputFormat::Nv12, decoded.size())
+                let fmt = if decoded.bit_depth() > 8 { sfc::InputFormat::P010 } else { sfc::InputFormat::Nv12 };
+                (buffer, layout, fmt, decoded.size())
             }
             _ if source.hevc.is_some() => {
                 let decoded = source.hevc.as_ref().expect("checked");
@@ -857,8 +861,9 @@ impl Driver {
             return Ok((surface.picture(), surface.layout));
         }
         if let Some(decoded) = &t.vp9 {
-            if bit_depth != 8 {
-                return Err(Unsupported("10-bit encoding from 8-bit VP9 surface"));
+            let bd = if decoded.bit_depth() > 8 { 10 } else { 8 };
+            if bd != bit_depth {
+                return Err(Unsupported("encoding source bit depth mismatch"));
             }
             let (bo, layout) = decoded.surface();
             return Ok((bo, *layout));
@@ -1515,8 +1520,13 @@ impl Driver {
             .checked_add(s.slice_data_size as usize)
             .and_then(|end| data.get(s.slice_data_offset as usize..end))
             .ok_or(Invalid("frame data outside its buffer"))?;
-        if p.profile != 0 || p.bit_depth != 8 {
-            return Err(i915_rs::Error::Unsupported("VP9 other than profile 0"));
+        let bit_depth = if p.bit_depth == 0 {
+            if p.profile == 2 { 10 } else { 8 }
+        } else {
+            p.bit_depth
+        };
+        if !((p.profile == 0 && bit_depth == 8) || (p.profile == 2 && bit_depth == 10)) {
+            return Err(i915_rs::Error::Unsupported("VP9 other than profile 0 (8-bit) or profile 2 (10-bit)"));
         }
         let params = crate::vp9::params(&p, &s);
 
@@ -2008,6 +2018,7 @@ impl Driver {
         let target = self.surfaces.get(&id).ok_or(ffi::VA_STATUS_ERROR_INVALID_SURFACE)?;
         Ok(match &target.av1 {
             _ if target.rgb => ffi::VA_FOURCC_BGRA,
+            _ if target.vp9.as_ref().is_some_and(|d| d.bit_depth() > 8) => ffi::VA_FOURCC_P010,
             _ if target.hevc.as_ref().is_some_and(|d| d.bit_depth() > 8) => ffi::VA_FOURCC_P010,
             Some((decoded, _)) if decoded.bit_depth() > 8 => ffi::VA_FOURCC_P010,
             _ if target.processed.as_ref().is_some_and(|(_, _, bd)| *bd > 8)
@@ -2070,7 +2081,8 @@ impl Driver {
                 let decoded = target.vp9.as_ref().expect("checked");
                 let decoder = self.vp9.as_mut().ok_or(ffi::VA_STATUS_ERROR_OPERATION_FAILED)?;
                 let frame = decoder.read(decoded).map_err(failed)?;
-                (frame.nv12, frame.width as usize, frame.height as usize, 1)
+                let sample = if frame.bit_depth > 8 { 2 } else { 1 };
+                (frame.nv12, frame.width as usize, frame.height as usize, sample)
             }
             _ if target.hevc.is_some() => {
                 let decoded = target.hevc.as_ref().expect("checked");
@@ -2147,7 +2159,7 @@ impl Driver {
                 let decoded = target.vp9.as_ref().expect("checked");
                 let (picture, layout) = decoded.surface();
                 let (w, h) = decoded.size();
-                Some((picture, layout, w, h, 1))
+                Some((picture, layout, w, h, if decoded.bit_depth() > 8 { 2 } else { 1 }))
             }
             _ if target.hevc.is_some() => {
                 let decoded = target.hevc.as_ref().expect("checked");
