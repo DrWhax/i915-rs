@@ -1738,6 +1738,11 @@ pub unsafe fn show_memory_stats(printer: *mut bindings::drm_printer, file: *mut 
     unsafe { bindings::drm_show_memory_stats(printer, file) };
 }
 
+/// Returns the raw `struct drm_device *` backing `dev` for DRM registration helpers.
+pub fn raw_device<T: Driver>(dev: &Device<T>) -> *mut bindings::drm_device {
+    dev.as_raw()
+}
+
 /// RAII handle for standard Intel `gt_*_freq_mhz` / `rc6_residency_ms` / `gt_busy_*_ns`
 /// sysfs telemetry attributes attached to `/sys/class/drm/cardN/`.
 pub struct TelemetrySysfs {
@@ -1797,8 +1802,8 @@ impl Shrinker {
     /// this `Shrinker` is dropped.
     pub unsafe fn register(
         ctx: *mut c_void,
-        count_fn: unsafe extern "C" fn(*mut c_void) -> core::ffi::c_ulong,
-        scan_fn: unsafe extern "C" fn(*mut c_void, core::ffi::c_ulong) -> core::ffi::c_ulong,
+        count_fn: unsafe extern "C" fn(*mut c_void) -> usize,
+        scan_fn: unsafe extern "C" fn(*mut c_void, usize) -> usize,
     ) -> Option<Self> {
         // SAFETY: caller upholds `ctx` lifetime invariant.
         let handle = unsafe { bindings::drm_shrinker_register(ctx, Some(count_fn), Some(scan_fn)) };

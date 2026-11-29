@@ -9,7 +9,8 @@ use kernel::{
         gem::{
             self,
             shmem,
-            BaseObject, //
+            BaseObject,
+            IntoGEMObject, //
         },
         kms, //
     },
@@ -257,7 +258,7 @@ impl PurgePool {
     }
 
     /// Shrinker `count_objects` callback (must never sleep or block).
-    pub(crate) fn count(pool: &Mutex<Self>) -> core::ffi::c_ulong {
+    pub(crate) fn count(pool: &Mutex<Self>) -> usize {
         let Some(guard) = pool.try_lock() else {
             return 0;
         };
@@ -267,16 +268,16 @@ impl PurgePool {
                 pages = pages.saturating_add(bo.size() / PAGE_SIZE);
             }
         }
-        pages as core::ffi::c_ulong
+        pages
     }
 
     /// Shrinker `scan_objects` callback (non-blocking; drops closed handles and
     /// purges idle, unmapped, non-exported `MADV_DONTNEED` shmem buffers).
-    pub(crate) fn scan(pool: &Mutex<Self>, nr_to_scan: core::ffi::c_ulong) -> core::ffi::c_ulong {
+    pub(crate) fn scan(pool: &Mutex<Self>, nr_to_scan: usize) -> usize {
         let Some(mut guard) = pool.try_lock() else {
             return 0;
         };
-        let target = (nr_to_scan as usize).max(1);
+        let target = nr_to_scan.max(1);
         let mut freed: usize = 0;
         let mut i = 0;
         while i < guard.entries.len() && freed < target {
@@ -318,7 +319,7 @@ impl PurgePool {
                 i += 1;
             }
         }
-        freed as core::ffi::c_ulong
+        freed
     }
 }
 

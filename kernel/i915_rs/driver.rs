@@ -204,7 +204,7 @@ impl pci::Driver for I915RsPciDriver {
         } else {
             None
         };
-        let drm_raw = drm.as_raw();
+        let drm_raw = kms::raw_device(&drm);
         let purge_pool = Arc::pin_init(new_mutex!(PurgePool::new()), GFP_KERNEL)?;
         let for_ioctls = engine.clone();
         let pool_for_ioctls = purge_pool.clone();
@@ -385,7 +385,7 @@ impl I915RsDrmDriver {
         }
     }
 
-    unsafe extern "C" fn shrinker_count(ctx: *mut core::ffi::c_void) -> core::ffi::c_ulong {
+    unsafe extern "C" fn shrinker_count(ctx: *mut core::ffi::c_void) -> usize {
         // SAFETY: `ctx` is `&Mutex<PurgePool>` whose `Arc` outlives `Shrinker`.
         let pool = unsafe { &*ctx.cast::<Mutex<PurgePool>>() };
         PurgePool::count(pool)
@@ -393,8 +393,8 @@ impl I915RsDrmDriver {
 
     unsafe extern "C" fn shrinker_scan(
         ctx: *mut core::ffi::c_void,
-        nr_to_scan: core::ffi::c_ulong,
-    ) -> core::ffi::c_ulong {
+        nr_to_scan: usize,
+    ) -> usize {
         // SAFETY: `ctx` is `&Mutex<PurgePool>` whose `Arc` outlives `Shrinker`.
         let pool = unsafe { &*ctx.cast::<Mutex<PurgePool>>() };
         PurgePool::scan(pool, nr_to_scan)

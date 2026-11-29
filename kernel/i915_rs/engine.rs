@@ -1500,14 +1500,15 @@ impl<'bound> Engine<'bound> {
         // preempt Port 0 via ELSP (Port 0 = urgent job, Port 1 = preempted context
         // which hardware saves and resumes automatically once the urgent job finishes).
         let head_prio = self.lanes[lane].flying[0].job.priority;
-        if job.priority > head_prio
+        let job_prio = job.priority;
+        let same = self.lanes[lane].flying.last().is_some_and(|last| Arc::ptr_eq(&last.job.image, &job.image));
+        let can_preempt = job_prio > head_prio
             && !self.lanes[lane].untold
-            && self.noted(lane)
             && !self.lanes[lane]
                 .flying
                 .iter()
-                .any(|f| Arc::ptr_eq(&f.job.vm, &job.vm) || f.job.number <= job.after[lane])
-        {
+                .any(|f| Arc::ptr_eq(&f.job.vm, &job.vm) || f.job.number <= job.after[lane]);
+        if can_preempt && self.noted(lane) {
             let Ok(job) = self.lanes[lane].queue.remove(0) else { return false };
             return match self.preempt_port0(lane, job) {
                 Ok(()) => true,
@@ -1520,8 +1521,7 @@ impl<'bound> Engine<'bound> {
         // The engine is at work on Port 0. A job of the same context follows in
         // Port 0's ring; a job of a different context is preloaded into ELSP Port 1
         // so the hardware switches directly without an IRQ/CPU bubble.
-        let same = self.lanes[lane].flying.last().is_some_and(|last| Arc::ptr_eq(&last.job.image, &job.image));
-        let max_flying = if job.priority < 0 { MAX_FLYING_LOW_PRIO } else { MAX_FLYING };
+        let max_flying = if job_prio < 0 { MAX_FLYING_LOW_PRIO } else { MAX_FLYING };
         if self.lanes[lane].flying.len() >= max_flying {
             return false;
         }

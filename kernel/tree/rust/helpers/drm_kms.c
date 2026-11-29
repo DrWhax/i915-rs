@@ -303,10 +303,11 @@ static ssize_t rust_telemetry_store(struct device *dev,
 	return ret < 0 ? ret : (ssize_t)count;
 }
 
-__rust_helper void *rust_helper_drm_telemetry_register(struct drm_device *drm,
-						       void *ctx,
-						       rust_telemetry_read_fn read_fn,
-						       rust_telemetry_write_fn write_fn)
+__rust_helper void *rust_helper_drm_telemetry_register(
+	struct drm_device *drm,
+	void *ctx,
+	u64 (*read_fn)(void *ctx, u32 id),
+	int (*write_fn)(void *ctx, u32 id, u64 val))
 {
 	static const char *const names[RUST_TELEMETRY_NUM_ATTRS] = {
 		"gt_cur_freq_mhz",
@@ -399,9 +400,10 @@ static unsigned long rust_shrinker_scan(struct shrinker *s,
 	return rc->scan_fn(rc->ctx, sc->nr_to_scan);
 }
 
-__rust_helper void *rust_helper_drm_shrinker_register(void *ctx,
-						      rust_shrinker_count_fn count_fn,
-						      rust_shrinker_scan_fn scan_fn)
+__rust_helper void *rust_helper_drm_shrinker_register(
+	void *ctx,
+	unsigned long (*count_fn)(void *ctx),
+	unsigned long (*scan_fn)(void *ctx, unsigned long nr_to_scan))
 {
 	struct rust_shrinker_ctx *rc;
 	struct shrinker *s;
