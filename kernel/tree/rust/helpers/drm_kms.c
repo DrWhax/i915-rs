@@ -3,6 +3,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_state_helper.h>
+#include <drm/drm_client_event.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_drv.h>
@@ -99,6 +100,11 @@ __rust_helper int rust_helper_drmm_add_action_or_reset(struct drm_device *dev,
 						       void *data)
 {
 	return drmm_add_action_or_reset(dev, action, data);
+}
+
+__rust_helper void rust_helper_drm_client_dev_unregister(struct drm_device *dev)
+{
+	drm_client_dev_unregister(dev);
 }
 
 #endif /* CONFIG_DRM */

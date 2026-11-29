@@ -789,8 +789,14 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         self.unregister_audio();
         self.unregister_backlight();
         self.vblank_ready.store(false, Ordering::Release);
-        // SAFETY: `self.dev` is still alive during `unbind`.
-        unsafe { bindings::drm_atomic_helper_shutdown(self.dev) };
+        // Tear down in-kernel DRM clients (e.g. fbdev) while `self.dev->dev` is
+        // still valid, before `device_unbind_cleanup` clears `drm_device->dev`
+        // and frees the fbdev GEM shmem SGTable.
+        // SAFETY: `self.dev` is still alive and bound during `unbind`.
+        unsafe {
+            bindings::drm_client_dev_unregister(self.dev);
+            bindings::drm_atomic_helper_shutdown(self.dev);
+        }
     }
 
     /// Signals a hardware vblank interrupt on `pipe`. Safe to call in hard-IRQ context.

@@ -63,6 +63,8 @@ grep -q drm_atomic_helper "$tree/rust/bindings/bindings_helper.h" ||
   sed -i 's|^#include <drm/drm_syncobj.h>|&\n#include <drm/drm_atomic.h>\n#include <drm/drm_atomic_helper.h>\n#include <drm/drm_atomic_state_helper.h>\n#include <drm/drm_blend.h>\n#include <drm/drm_connector.h>\n#include <drm/drm_crtc.h>\n#include <drm/drm_dumb_buffers.h>\n#include <drm/drm_edid.h>\n#include <drm/drm_encoder.h>\n#include <drm/drm_fbdev_shmem.h>\n#include <drm/drm_fourcc.h>\n#include <drm/drm_framebuffer.h>\n#include <drm/drm_gem_framebuffer_helper.h>\n#include <drm/drm_modes.h>\n#include <drm/drm_modeset_helper_vtables.h>\n#include <drm/drm_plane.h>\n#include <drm/drm_probe_helper.h>\n#include <drm/drm_vblank.h>\n#include <drm/clients/drm_client_setup.h>\n#include <linux/backlight.h>|' "$tree/rust/bindings/bindings_helper.h"
 grep -q drm_blend "$tree/rust/bindings/bindings_helper.h" ||
   sed -i 's|^#include <drm/drm_connector.h>|#include <drm/drm_blend.h>\n&|' "$tree/rust/bindings/bindings_helper.h"
+grep -q drm_client_event "$tree/rust/bindings/bindings_helper.h" ||
+  sed -i 's|^#include <drm/drm_connector.h>|#include <drm/drm_client_event.h>\n&|' "$tree/rust/bindings/bindings_helper.h"
 grep -q linux/aperture.h "$tree/rust/bindings/bindings_helper.h" ||
   sed -i 's|^#include <linux/backlight.h>|#include <linux/aperture.h>\n&|' "$tree/rust/bindings/bindings_helper.h"
 grep -q drm/intel/i915_component.h "$tree/rust/bindings/bindings_helper.h" ||
