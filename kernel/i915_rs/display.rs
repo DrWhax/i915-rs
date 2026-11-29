@@ -432,6 +432,7 @@ const PLANE_BUF_CFG_6_A: usize = 0x7077c;
 const PLANE_CTL_YUV420_Y_PLANE: u32 = 1 << 19;
 const PLANE_CTL_RENDER_DECOMPRESSION_ENABLE: u32 = 1 << 15;
 const PLANE_CTL_CLEAR_COLOR_DISABLE: u32 = 1 << 13;
+const PLANE_CTL_ASYNC_FLIP: u32 = 1 << 9;
 const PLANE_CUS_ENABLE: u32 = 1 << 31;
 const PLANE_CUS_Y_PLANE_6_ICL: u32 = 0 << 30;
 const PLANE_CUS_VPHASE_SIGN_NEGATIVE: u32 = 1 << 15;
@@ -682,6 +683,7 @@ struct LastPlane {
     color_encoding: u32,
     color_range: u32,
     blend_mode: u16,
+    async_flip: bool,
 }
 
 #[derive(Clone)]
@@ -3528,24 +3530,36 @@ impl DisplayInner {
             tile_bits
         };
 
-        let ctl = (1u32 << 31) | fmt_bits | eff_tile;
-        self.wr(pipe_reg(PLANE_STRIDE_1_A, pipe), stride_units);
-        self.wr(pipe_reg(PLANE_POS_1_A, pipe), 0);
-        self.wr(pipe_reg(PLANE_SIZE_1_A, pipe), ((h - 1) << 16) | (w - 1));
-        self.wr(pipe_reg(PLANE_OFFSET_1_A, pipe), (lp.src_y << 16) | lp.src_x);
-        self.wr(pipe_reg(PLANE_AUX_DIST_1_A, pipe), aux_dist);
-        self.wr(pipe_reg(PLANE_AUX_OFFSET_1_A, pipe), 0);
-        self.wr(pipe_reg(PLANE_CTL_1_A, pipe), ctl);
-        self.wr(pipe_reg(PLANE_SURF_1_A, pipe), main_surf);
-        if self.pipes[pipe].vrr_enabled {
-            self.wr(pipe_reg(TRANS_PUSH_A, pipe), TRANS_PUSH_EN | TRANS_PUSH_SEND);
+        let ctl = (1u32 << 31)
+            | fmt_bits
+            | eff_tile
+            | if lp.async_flip { PLANE_CTL_ASYNC_FLIP } else { 0 };
+        if lp.async_flip {
+            if pipe == 0 {
+                self.disable_fbc();
+            }
+            self.wr(pipe_reg(PLANE_AUX_DIST_1_A, pipe), aux_dist);
+            self.wr(pipe_reg(PLANE_CTL_1_A, pipe), ctl);
+            self.wr(pipe_reg(PLANE_SURF_1_A, pipe), main_surf);
+        } else {
+            self.wr(pipe_reg(PLANE_STRIDE_1_A, pipe), stride_units);
+            self.wr(pipe_reg(PLANE_POS_1_A, pipe), 0);
+            self.wr(pipe_reg(PLANE_SIZE_1_A, pipe), ((h - 1) << 16) | (w - 1));
+            self.wr(pipe_reg(PLANE_OFFSET_1_A, pipe), (lp.src_y << 16) | lp.src_x);
+            self.wr(pipe_reg(PLANE_AUX_DIST_1_A, pipe), aux_dist);
+            self.wr(pipe_reg(PLANE_AUX_OFFSET_1_A, pipe), 0);
+            self.wr(pipe_reg(PLANE_CTL_1_A, pipe), ctl);
+            self.wr(pipe_reg(PLANE_SURF_1_A, pipe), main_surf);
+            if self.pipes[pipe].vrr_enabled {
+                self.wr(pipe_reg(TRANS_PUSH_A, pipe), TRANS_PUSH_EN | TRANS_PUSH_SEND);
+            }
         }
 
         let prev = self.pipes[pipe].active_bo.replace(lp.bo.clone());
         self.pipes[pipe].prev_bo = prev;
         let prev_aux = core::mem::replace(&mut self.pipes[pipe].active_aux_bo, lp.aux_bo.clone());
         self.pipes[pipe].prev_aux_bo = prev_aux;
-        if pipe == 0 {
+        if pipe == 0 && !lp.async_flip {
             self.update_fbc_pipe_a(lp);
         }
         Ok(())
@@ -4227,9 +4241,12 @@ impl DisplayCallbacks for DisplayBridge {
                     color_encoding: p.color_encoding,
                     color_range: p.color_range,
                     blend_mode: p.blend_mode,
+                    async_flip: p.async_flip,
                 };
                 if d.program_plane(pipe, &lp).is_ok() {
-                    d.pipes[pipe].last_plane = Some(lp);
+                    let mut saved = lp;
+                    saved.async_flip = false;
+                    d.pipes[pipe].last_plane = Some(saved);
                 }
             }
             None => {
@@ -4272,6 +4289,7 @@ impl DisplayCallbacks for DisplayBridge {
                     color_encoding: p.color_encoding,
                     color_range: p.color_range,
                     blend_mode: p.blend_mode,
+                    async_flip: false,
                 };
                 if d.program_overlay(pipe, &lp).is_ok() {
                     d.pipes[pipe].last_overlay = Some(lp);

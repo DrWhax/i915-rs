@@ -153,6 +153,8 @@ pub struct ScanoutPlane<'a, O: IntoGEMObject> {
     pub color_range: u32,
     /// DRM pixel blend mode (`0`=premultiplied, `1`=coverage, `2`=none).
     pub blend_mode: u16,
+    /// True when `DRM_MODE_PAGE_FLIP_ASYNC` is requested for this primary plane flip.
+    pub async_flip: bool,
 }
 
 /// Active hardware cursor plane state passed to [`DisplayCallbacks::update_cursor`].
@@ -314,10 +316,11 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         FORMAT_P010,
         FORMAT_YUYV,
     ];
-    const MODIFIERS: [u64; 4] = [
-        MOD_LINEAR,
-        MOD_INTEL_X_TILED,
+    const MODIFIERS: [u64; 5] = [
+        MOD_INTEL_Y_TILED_GEN12_RC_CCS,
         MOD_INTEL_Y_TILED,
+        MOD_INTEL_X_TILED,
+        MOD_LINEAR,
         MOD_INVALID,
     ];
     const CURSOR_FORMATS: [u32; 1] = [FORMAT_ARGB8888];
@@ -326,7 +329,8 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
     const MODE_CONFIG_FUNCS: bindings::drm_mode_config_funcs = {
         // SAFETY: all-zero `drm_mode_config_funcs` has every optional callback set to `None`.
         let mut f: bindings::drm_mode_config_funcs = unsafe { core::mem::zeroed() };
-        f.fb_create = Some(bindings::drm_gem_fb_create);
+        f.fb_create = Some(Self::mode_config_fb_create);
+        f.get_format_info = Some(Self::mode_config_get_format_info);
         f.atomic_check = Some(bindings::drm_atomic_helper_check);
         f.atomic_commit = Some(bindings::drm_atomic_helper_commit);
         f
@@ -342,6 +346,7 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         f.atomic_duplicate_state = Some(bindings::drm_atomic_helper_plane_duplicate_state);
         f.atomic_destroy_state = Some(bindings::drm_atomic_helper_plane_destroy_state);
         f.format_mod_supported = Some(Self::plane_format_mod_supported);
+        f.format_mod_supported_async = Some(Self::plane_format_mod_supported_async);
         f
     };
 
@@ -505,6 +510,7 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
             (*raw_dev).mode_config.cursor_width = 256;
             (*raw_dev).mode_config.cursor_height = 256;
             (*raw_dev).mode_config.preferred_depth = 24;
+            (*raw_dev).mode_config.async_page_flip = true;
             (*raw_dev).mode_config.funcs = &Self::MODE_CONFIG_FUNCS;
         }
 
@@ -859,6 +865,24 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
         }
     }
 
+    unsafe extern "C" fn mode_config_fb_create(
+        dev: *mut bindings::drm_device,
+        file: *mut bindings::drm_file,
+        info: *const bindings::drm_format_info,
+        mode_cmd: *const bindings::drm_mode_fb_cmd2,
+    ) -> *mut bindings::drm_framebuffer {
+        // SAFETY: pointers are supplied by the DRM core framebuffer creation path.
+        unsafe { bindings::drm_intel_fb_create(dev, file, info, mode_cmd) }
+    }
+
+    unsafe extern "C" fn mode_config_get_format_info(
+        pixel_format: u32,
+        modifier: u64,
+    ) -> *const bindings::drm_format_info {
+        // SAFETY: pure static table lookup returning a `'static` descriptor or NULL.
+        unsafe { bindings::drm_intel_get_format_info(pixel_format, modifier) }
+    }
+
     unsafe extern "C" fn plane_format_mod_supported(
         plane: *mut bindings::drm_plane,
         format: u32,
@@ -880,8 +904,28 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                     Self::FORMATS.contains(&format)
                 }
             }
+            MOD_INTEL_Y_TILED_GEN12_RC_CCS => Self::FORMATS.contains(&format),
             _ => false,
         }
+    }
+
+    unsafe extern "C" fn plane_format_mod_supported_async(
+        plane: *mut bindings::drm_plane,
+        format: u32,
+        modifier: u64,
+    ) -> bool {
+        if plane.is_null() {
+            return false;
+        }
+        // SAFETY: `plane` is initialized by `drm_universal_plane_init`.
+        let ptype = unsafe { (*plane).type_ };
+        if ptype != bindings::drm_plane_type_DRM_PLANE_TYPE_PRIMARY {
+            return false;
+        }
+        matches!(
+            modifier,
+            MOD_LINEAR | MOD_INTEL_X_TILED | MOD_INTEL_Y_TILED | MOD_INTEL_Y_TILED_GEN12_RC_CCS
+        ) && Self::FORMATS.contains(&format)
     }
 
     unsafe extern "C" fn plane_atomic_check(
@@ -898,19 +942,61 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
             if new_crtc_state.is_null() {
                 return 0;
             }
-            bindings::drm_atomic_helper_check_plane_state(
+            let ret = bindings::drm_atomic_helper_check_plane_state(
                 new_plane_state,
                 new_crtc_state,
                 bindings::DRM_PLANE_NO_SCALING as c_int,
                 bindings::DRM_PLANE_NO_SCALING as c_int,
                 false,
                 true,
-            )
+            );
+            if ret != 0 {
+                return ret;
+            }
+            if (*new_crtc_state).async_flip {
+                if !(*new_crtc_state).active
+                    || (*new_crtc_state).mode_changed()
+                    || (*new_crtc_state).active_changed()
+                    || (*new_crtc_state).connectors_changed()
+                {
+                    return -(bindings::EINVAL as c_int);
+                }
+                let old_plane_state = bindings::drm_atomic_get_old_plane_state(state, plane);
+                if old_plane_state.is_null()
+                    || (*old_plane_state).fb.is_null()
+                    || (*new_plane_state).fb.is_null()
+                    || !(*new_plane_state).visible
+                {
+                    return -(bindings::EINVAL as c_int);
+                }
+                let old_fb = (*old_plane_state).fb;
+                let new_fb = (*new_plane_state).fb;
+                let same_fmt = bindings::drm_fb_fourcc(old_fb) == bindings::drm_fb_fourcc(new_fb);
+                let same_geom = (*old_fb).modifier == (*new_fb).modifier
+                    && (*old_fb).width == (*new_fb).width
+                    && (*old_fb).height == (*new_fb).height
+                    && (*old_fb).pitches[0] == (*new_fb).pitches[0]
+                    && ((*old_fb).modifier != MOD_INTEL_Y_TILED_GEN12_RC_CCS
+                        || (*old_fb).pitches[1] == (*new_fb).pitches[1])
+                    && (*old_plane_state).src.x1 == (*new_plane_state).src.x1
+                    && (*old_plane_state).src.y1 == (*new_plane_state).src.y1
+                    && (*old_plane_state).src.x2 == (*new_plane_state).src.x2
+                    && (*old_plane_state).src.y2 == (*new_plane_state).src.y2
+                    && (*old_plane_state).dst.x1 == (*new_plane_state).dst.x1
+                    && (*old_plane_state).dst.y1 == (*new_plane_state).dst.y1
+                    && (*old_plane_state).dst.x2 == (*new_plane_state).dst.x2
+                    && (*old_plane_state).dst.y2 == (*new_plane_state).dst.y2;
+                if !same_fmt || !same_geom {
+                    return -(bindings::EINVAL as c_int);
+                }
+            }
+            0
         }
     }
 
     unsafe fn build_scanout_plane<'a>(
         new_state: *mut bindings::drm_plane_state,
+        async_flip: bool,
     ) -> Option<ScanoutPlane<'a, H::Object>> {
         // SAFETY: caller guarantees `new_state` is valid and non-null with a live `fb`.
         unsafe {
@@ -957,6 +1043,7 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                 color_encoding: (*new_state).color_encoding,
                 color_range: (*new_state).color_range,
                 blend_mode: (*new_state).pixel_blend_mode,
+                async_flip,
             })
         }
     }
@@ -973,7 +1060,13 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                 kms.callbacks.update_plane(pipe, None);
                 return;
             }
-            let scanout = Self::build_scanout_plane(new_state);
+            let async_flip = if !(*new_state).crtc.is_null() {
+                let crtc_state = bindings::drm_atomic_get_new_crtc_state(state, (*new_state).crtc);
+                !crtc_state.is_null() && (*crtc_state).async_flip
+            } else {
+                false
+            };
+            let scanout = Self::build_scanout_plane(new_state, async_flip);
             kms.callbacks.update_plane(pipe, scanout);
         }
     }
@@ -1025,7 +1118,7 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                 kms.callbacks.update_overlay(pipe, None);
                 return;
             }
-            let scanout = Self::build_scanout_plane(new_state);
+            let scanout = Self::build_scanout_plane(new_state, false);
             kms.callbacks.update_overlay(pipe, scanout);
         }
     }
@@ -1334,7 +1427,11 @@ impl<H: DisplayCallbacks> DualPipeKms<H> {
                 let event = (*(*crtc).state).event;
                 if !event.is_null() {
                     (*(*crtc).state).event = ptr::null_mut();
-                    bindings::drm_crtc_commit_vblank_event(crtc, event);
+                    if !new_state.is_null() && (*new_state).async_flip {
+                        bindings::drm_crtc_send_vblank_event_locked(crtc, event);
+                    } else {
+                        bindings::drm_crtc_commit_vblank_event(crtc, event);
+                    }
                 }
             }
         }

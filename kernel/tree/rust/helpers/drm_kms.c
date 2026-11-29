@@ -17,6 +17,7 @@
 #include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_modes.h>
+#include <drm/drm_modeset_helper.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_print.h>
@@ -57,6 +58,124 @@ rust_helper_drm_atomic_get_new_plane_state(const struct drm_atomic_commit *state
 					   struct drm_plane *plane)
 {
 	return drm_atomic_get_new_plane_state(state, plane);
+}
+
+__rust_helper struct drm_plane_state *
+rust_helper_drm_atomic_get_old_plane_state(const struct drm_atomic_commit *state,
+					   struct drm_plane *plane)
+{
+	return drm_atomic_get_old_plane_state(state, plane);
+}
+
+static const struct drm_format_info rust_gen12_rc_ccs_formats[] = {
+	{ .format = DRM_FORMAT_XRGB8888, .depth = 24, .num_planes = 2,
+	  .char_per_block = { 4, 1 }, .block_w = { 1, 2 }, .block_h = { 1, 1 },
+	  .hsub = 1, .vsub = 1 },
+	{ .format = DRM_FORMAT_ARGB8888, .depth = 32, .num_planes = 2,
+	  .char_per_block = { 4, 1 }, .block_w = { 1, 2 }, .block_h = { 1, 1 },
+	  .hsub = 1, .vsub = 1, .has_alpha = true },
+	{ .format = DRM_FORMAT_XRGB2101010, .depth = 30, .num_planes = 2,
+	  .char_per_block = { 4, 1 }, .block_w = { 1, 2 }, .block_h = { 1, 1 },
+	  .hsub = 1, .vsub = 1 },
+};
+
+__rust_helper const struct drm_format_info *
+rust_helper_drm_intel_get_format_info(u32 pixel_format, u64 modifier)
+{
+	size_t i;
+
+	if (modifier != I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS)
+		return NULL;
+	for (i = 0; i < ARRAY_SIZE(rust_gen12_rc_ccs_formats); i++) {
+		if (rust_gen12_rc_ccs_formats[i].format == pixel_format)
+			return &rust_gen12_rc_ccs_formats[i];
+	}
+	return NULL;
+}
+
+static const struct drm_framebuffer_funcs rust_intel_ccs_fb_funcs = {
+	.destroy = drm_gem_fb_destroy,
+	.create_handle = drm_gem_fb_create_handle,
+};
+
+__rust_helper struct drm_framebuffer *
+rust_helper_drm_intel_fb_create(struct drm_device *dev,
+				struct drm_file *file,
+				const struct drm_format_info *info,
+				const struct drm_mode_fb_cmd2 *mode_cmd)
+{
+	struct drm_gem_object *objs[2];
+	struct drm_framebuffer *fb;
+	u64 main_min, aux_min;
+	u32 expected_aux_pitch;
+	int ret;
+
+	if (mode_cmd->modifier[0] != I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS)
+		return drm_gem_fb_create(dev, file, info, mode_cmd);
+
+	if (!info || info->num_planes != 2 ||
+	    mode_cmd->modifier[1] != I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS)
+		return ERR_PTR(-EINVAL);
+
+	/*
+	 * Gen12 RC_CCS main plane: Y-tiled 4x1 tile stride multiple (512 B),
+	 * 16 KiB aligned main offset (`tgl_plane_min_alignment`), 4 KiB aligned AUX.
+	 */
+	if (mode_cmd->width == 0 || mode_cmd->height == 0 ||
+	    mode_cmd->pitches[0] == 0 || (mode_cmd->pitches[0] & 511) != 0 ||
+	    (mode_cmd->offsets[0] & 0x3fff) != 0 ||
+	    (mode_cmd->offsets[1] & 0xfff) != 0)
+		return ERR_PTR(-EINVAL);
+
+	expected_aux_pitch = DIV_ROUND_UP(mode_cmd->pitches[0], 512) * 64;
+	if (mode_cmd->pitches[1] != expected_aux_pitch)
+		return ERR_PTR(-EINVAL);
+
+	objs[0] = drm_gem_object_lookup(file, mode_cmd->handles[0]);
+	if (!objs[0])
+		return ERR_PTR(-ENOENT);
+	objs[1] = drm_gem_object_lookup(file, mode_cmd->handles[1]);
+	if (!objs[1]) {
+		drm_gem_object_put(objs[0]);
+		return ERR_PTR(-ENOENT);
+	}
+
+	/* Gen12 PLANE_AUX_DIST is unsigned (aux_surf > main_surf) when sharing one BO. */
+	if (objs[0] == objs[1] && mode_cmd->offsets[1] <= mode_cmd->offsets[0]) {
+		ret = -EINVAL;
+		goto err_put;
+	}
+
+	main_min = (u64)mode_cmd->offsets[0] +
+		   (u64)(mode_cmd->height - 1) * mode_cmd->pitches[0] +
+		   (u64)mode_cmd->width * 4;
+	aux_min = (u64)mode_cmd->offsets[1] +
+		  (u64)DIV_ROUND_UP(mode_cmd->height, 32) * mode_cmd->pitches[1];
+	if (objs[0]->size < main_min || objs[1]->size < aux_min) {
+		ret = -EINVAL;
+		goto err_put;
+	}
+
+	fb = kzalloc(sizeof(*fb), GFP_KERNEL);
+	if (!fb) {
+		ret = -ENOMEM;
+		goto err_put;
+	}
+
+	drm_helper_mode_fill_fb_struct(dev, fb, info, mode_cmd);
+	fb->obj[0] = objs[0];
+	fb->obj[1] = objs[1];
+	ret = drm_framebuffer_init(dev, fb, &rust_intel_ccs_fb_funcs);
+	if (ret) {
+		kfree(fb);
+		goto err_put;
+	}
+	return fb;
+
+err_put:
+	drm_gem_object_put(objs[1]);
+	drm_gem_object_put(objs[0]);
+	return ERR_PTR(ret);
 }
 
 __rust_helper struct drm_crtc_state *
