@@ -160,3 +160,82 @@ pub fn busy<O: IntoGEMObject>(obj: &O) -> bool {
     // SAFETY: `resv` is valid (see `resv`).
     !unsafe { bindings::dma_resv_test_signaled(resv(obj), bindings::dma_resv_usage_DMA_RESV_USAGE_READ) }
 }
+
+/// Resolves `sync_file` file descriptor `fd` to its underlying `dma_fence`.
+///
+/// Returns `Err(EINVAL)` if `fd` is not a valid `sync_file`. If the fence is
+/// already signalled, returns `Ok(None)`. If the fence is an unsignalled fence
+/// created by [`Fence::new`], returns `Ok(Some((context, seqno)))` so the
+/// caller can order it on the GPU without blocking the CPU. Otherwise waits
+/// for the foreign (or merged) fence up to `timeout` and returns `Ok(None)`.
+pub fn sync_file_wait(fd: i32, timeout: Jiffies) -> Result<Option<(u64, u64)>> {
+    if fd < 0 {
+        return Err(EINVAL);
+    }
+    // SAFETY: `sync_file_get_fence` validates `fd` and returns either null or
+    // a `dma_fence` reference that we release with `dma_fence_put`.
+    let fence = unsafe { bindings::sync_file_get_fence(fd) };
+    if fence.is_null() {
+        return Err(EINVAL);
+    }
+    let timeout = timeout.try_into().unwrap_or(isize::MAX);
+    // SAFETY: `fence` is a live `dma_fence` reference owned by us until
+    // `dma_fence_put` below.
+    let res = unsafe {
+        let signaled_bit = 1usize << bindings::dma_fence_flag_bits_DMA_FENCE_FLAG_SIGNALED_BIT;
+        if ((*fence).flags & signaled_bit) != 0 {
+            Ok(None)
+        } else if made_here(fence) {
+            Ok(Some(((*fence).context, (*fence).seqno)))
+        } else {
+            let left = bindings::dma_fence_wait_timeout(fence, true, timeout);
+            match left {
+                0 => Err(ETIME),
+                n if n < 0 => Err(Error::from_errno(n as i32)),
+                _ => Ok(None),
+            }
+        }
+    };
+    // SAFETY: releases the reference obtained from `sync_file_get_fence`.
+    unsafe { bindings::dma_fence_put(fence) };
+    res
+}
+
+/// A reserved `O_CLOEXEC` file descriptor for an output `sync_file`.
+///
+/// Dropping this value without calling [`OutFenceFd::install`] releases the
+/// unused file descriptor.
+pub struct OutFenceFd {
+    fd: i32,
+}
+
+impl OutFenceFd {
+    /// Reserves an unused `O_CLOEXEC` file descriptor in the current task.
+    pub fn reserve() -> Result<Self> {
+        // SAFETY: `sync_file_reserve_fd` calls `get_unused_fd_flags(O_CLOEXEC)`.
+        let fd = unsafe { bindings::sync_file_reserve_fd() };
+        to_result(fd)?;
+        Ok(Self { fd })
+    }
+
+    /// Creates a `sync_file` wrapping `fence` and installs it at the reserved
+    /// file descriptor, returning the fd number. On error, the reserved fd is
+    /// released when `self` is dropped.
+    pub fn install(self, fence: &Fence) -> Result<i32> {
+        // SAFETY: `self.fd` is an unused fd reserved by `reserve()`, and
+        // `fence.as_raw()` is a valid `dma_fence`. On success, ownership of
+        // `self.fd` transfers to the task's fd table via `fd_install`.
+        let ret = unsafe { bindings::sync_file_install(self.fd, fence.as_raw()) };
+        to_result(ret)?;
+        let fd = self.fd;
+        core::mem::forget(self);
+        Ok(fd)
+    }
+}
+
+impl Drop for OutFenceFd {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` was reserved by `reserve()` and never installed.
+        unsafe { bindings::sync_file_release_fd(self.fd) };
+    }
+}
