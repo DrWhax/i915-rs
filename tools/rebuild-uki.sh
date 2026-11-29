@@ -84,7 +84,13 @@ UKI_NAME="i915-rs-${BASE_VER}.efi"
 UKI_PATH="/boot/EFI/Linux/${UKI_NAME}"
 MOD_DIR="/lib/modules/${KERNELRELEASE}"
 CFG_HASH_FILE="${MOD_DIR}/.i915-rs-config-hash"
+VMLINUX_HASH_FILE="${MOD_DIR}/.i915-rs-vmlinux-hash"
 CUR_CFG_HASH="$(sha256sum "$KERNEL_TREE/.config" | awk '{print $1}')"
+STRICT_BTF=0
+if grep -q '^CONFIG_DEBUG_INFO_BTF_MODULES=y$' "$KERNEL_TREE/.config" \
+   && ! grep -q '^CONFIG_MODULE_ALLOW_BTF_MISMATCH=y$' "$KERNEL_TREE/.config"; then
+    STRICT_BTF=1
+fi
 
 if [ ! -d "$MOD_DIR" ]; then
     FULL_BUILD=1
@@ -137,8 +143,15 @@ if [ "$FULL_BUILD" -eq 1 ]; then
     make -C "$KERNEL_TREE" -j"$JOBS" bzImage modules </dev/null
 else
     make -C "$KERNEL_TREE" -j"$JOBS" bzImage </dev/null
-    make -C "$KERNEL_TREE" -j"$JOBS" drivers/gpu/drm/i915_rs/i915_rs.ko </dev/null
-    make -C "$KERNEL_TREE" -j"$JOBS" KBUILD_MODPOST_WARN=1 sound/hda/core/snd-hda-core.ko </dev/null
+    CUR_VMLINUX_HASH="$(sha256sum "$KERNEL_TREE/vmlinux" | awk '{print $1}')"
+    if [ "$STRICT_BTF" -eq 1 ] && [ "$(cat "$VMLINUX_HASH_FILE" 2>/dev/null || true)" != "$CUR_VMLINUX_HASH" ]; then
+        echo "Notice: vmlinux BTF changed (CONFIG_DEBUG_INFO_BTF_MODULES=y) -> promoting to full module rebuild"
+        FULL_BUILD=1
+        make -C "$KERNEL_TREE" -j"$JOBS" modules </dev/null
+    else
+        make -C "$KERNEL_TREE" -j"$JOBS" drivers/gpu/drm/i915_rs/i915_rs.ko </dev/null
+        make -C "$KERNEL_TREE" -j"$JOBS" KBUILD_MODPOST_WARN=1 sound/hda/core/snd-hda-core.ko </dev/null
+    fi
 fi
 
 echo ""
@@ -146,6 +159,7 @@ echo "[3/6] Signing and installing modules into $MOD_DIR ..."
 if [ "$FULL_BUILD" -eq 1 ]; then
     run_sudo make -C "$KERNEL_TREE" INSTALL_MOD_STRIP=1 modules_install </dev/null
     printf '%s\n' "$CUR_CFG_HASH" | run_sudo tee "$CFG_HASH_FILE" >/dev/null
+    sha256sum "$KERNEL_TREE/vmlinux" | awk '{print $1}' | run_sudo tee "$VMLINUX_HASH_FILE" >/dev/null
 else
     sign_and_install_mod() {
         local rel_ko="$1"
