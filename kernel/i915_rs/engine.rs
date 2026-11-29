@@ -132,6 +132,14 @@ const LAYOUTS: [Layout; 3] = [
     },
 ];
 
+/// HWSP dword index for context `slot`'s completion seqno.
+/// Spaced by 2 dwords (8 bytes) because `MI_FLUSH_DW` uses address bit 2 for
+/// `GLOBAL_ADDRESS` and therefore requires 8-byte aligned destination addresses.
+#[inline]
+const fn hwsp_seqno_word(slot: usize) -> usize {
+    HWSP_SEQNO + slot * 2
+}
+
 /// One engine's memory and bookkeeping.
 struct Ring {
     /// (Shared with the interrupt handler: see `Signals`.)
@@ -144,7 +152,7 @@ struct Ring {
     ggtt: u32,
     context_pages: usize,
     seqno: u32,
-    /// Last completion seqno emitted per GGTT context slot (`HWSP[HWSP_SEQNO + slot]`).
+    /// Last completion seqno emitted per GGTT context slot (`HWSP[hwsp_seqno_word(slot)]`).
     slot_seqno: [u32; CONTEXT_SLOTS],
 }
 
@@ -613,7 +621,7 @@ impl<'bound> Signals<'bound> {
                 let Some((slot, seqno, _)) = st.waiting[lane][idx] else {
                     break;
                 };
-                let Ok(reached) = (|| -> Result<u32> { Ok(io_read!(page, [try: HWSP_SEQNO + slot])) })() else {
+                let Ok(reached) = (|| -> Result<u32> { Ok(io_read!(page, [try: hwsp_seqno_word(slot)])) })() else {
                     break;
                 };
                 if (reached.wrapping_sub(seqno) as i32) >= 0 {
@@ -1192,7 +1200,7 @@ impl<'bound> Engine<'bound> {
         let reset_index = CSB_ENTRIES - 1;
         io_write!(ring.hwsp, [try: HWSP_CSB_WRITE], reset_index);
         for slot in 0..CONTEXT_SLOTS {
-            io_write!(ring.hwsp, [try: HWSP_SEQNO + slot], ring.slot_seqno[slot]);
+            io_write!(ring.hwsp, [try: hwsp_seqno_word(slot)], ring.slot_seqno[slot]);
         }
 
         self.wr(base + RING_MODE, masked_enable(1 << 3))?;
@@ -1282,7 +1290,7 @@ impl<'bound> Engine<'bound> {
     }
 
     fn finished(ring: &Ring, slot: usize, seqno: u32) -> Result<bool> {
-        Ok(io_read!(ring.hwsp, [try: HWSP_SEQNO + slot]) == seqno && Self::idle(ring)?)
+        Ok(io_read!(ring.hwsp, [try: hwsp_seqno_word(slot)]) == seqno && Self::idle(ring)?)
     }
 
     /// Makes room for one more job, so that accepting it cannot fail.
@@ -1420,7 +1428,7 @@ impl<'bound> Engine<'bound> {
             let slot = head.slot;
             let seqno = head.seqno;
             let done = (|| -> Result<bool> {
-                let reached = io_read!(ring.hwsp, [try: HWSP_SEQNO + slot]);
+                let reached = io_read!(ring.hwsp, [try: hwsp_seqno_word(slot)]);
                 if (reached.wrapping_sub(seqno) as i32) < 0 {
                     return Ok(false);
                 }
@@ -2297,7 +2305,7 @@ impl<'bound> Engine<'bound> {
         // the batch set in motion has reached memory: the video pipelines
         // work on after the commands that started them are done with, and
         // whoever waits for the job reads the picture next.
-        let seqno_addr = ring.ggtt + ((HWSP_SEQNO + slot) * 4) as u32;
+        let seqno_addr = ring.ggtt + (hwsp_seqno_word(slot) * 4) as u32;
         if which == Which::Render {
             emit(&[0x20 << 23 | 1 << 22 | 2, seqno_addr, 0, seqno]);
         } else {
@@ -2618,7 +2626,7 @@ impl<'bound> Engine<'bound> {
             // (An engine at work has not left its last completion marker yet.)
             if lane.flying.is_empty() {
                 for slot in 0..CONTEXT_SLOTS {
-                    intact &= io_read!(ring.hwsp, [try: HWSP_SEQNO + slot]) == ring.slot_seqno[slot];
+                    intact &= io_read!(ring.hwsp, [try: hwsp_seqno_word(slot)]) == ring.slot_seqno[slot];
                 }
             }
         }
