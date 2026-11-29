@@ -207,13 +207,15 @@ struct SliceBatch {
     data: Option<Rc<[u8]>>,
 }
 
-/// A video processing job: which surface to read, and how much of it.
+/// A video processing job: which surface to read, how much of it, and any
+/// VEBOX / SFC post-processing filters to apply.
 #[derive(Clone, Copy)]
 pub struct Pipeline {
     pub source: u32,
     /// Width and height of the part to use, from the top-left corner;
     /// the whole picture if not given.
     pub region: Option<(u32, u32)>,
+    pub filters: i915_rs::sfc::Filters,
 }
 
 #[derive(Clone, Copy)]
@@ -828,7 +830,17 @@ impl Driver {
             },
             _ => return Err(Invalid("target surface has no storage")),
         };
-        sfc::convert_with_format(&self.dev, &self.ctx, buffer, layout, input_format, visible, &destination, scratch)?;
+        sfc::convert_with_filters(
+            &self.dev,
+            &self.ctx,
+            buffer,
+            layout,
+            input_format,
+            visible,
+            &destination,
+            scratch,
+            &pipeline.filters,
+        )?;
         if let Some(t) = self.surfaces.get_mut(&target_id) {
             t.stale = true;
         }

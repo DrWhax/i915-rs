@@ -87,6 +87,204 @@ pub enum InputFormat {
     P010,
 }
 
+/// Color balance (Procamp) parameters for VEBOX IECP.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorBalance {
+    /// Brightness offset (-100.0..=100.0, neutral 0.0).
+    pub brightness: f32,
+    /// Contrast multiplier (0.0..=10.0, neutral 1.0).
+    pub contrast: f32,
+    /// Hue rotation in degrees (-180.0..=180.0, neutral 0.0).
+    pub hue: f32,
+    /// Saturation multiplier (0.0..=10.0, neutral 1.0).
+    pub saturation: f32,
+}
+
+impl Default for ColorBalance {
+    fn default() -> Self {
+        Self { brightness: 0.0, contrast: 1.0, hue: 0.0, saturation: 1.0 }
+    }
+}
+
+/// Input color matrix standard for YUV->RGB conversion in SFC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorStandard {
+    #[default]
+    Bt601,
+    Bt709,
+    Bt2020,
+}
+
+/// Hardware deinterlacing request on VEBOX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deinterlace {
+    /// True if bottom field is first in the interlaced frame.
+    pub bottom_field_first: bool,
+    /// True to output the bottom field (second field); false for top field (first field).
+    pub bottom_field: bool,
+}
+
+/// Optional VEBOX / SFC video post-processing filters.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Filters {
+    /// Spatial denoise strength (0.0 = off, up to 64.0).
+    pub denoise: f32,
+    /// Hardware deinterlacing (edge-directed / bob DI on VEBOX).
+    pub deinterlace: Option<Deinterlace>,
+    /// SFC IEF sharpening strength (0.0 = off, up to 64.0).
+    pub sharpness: f32,
+    /// VEBOX IECP Procamp color balance (brightness/contrast/hue/saturation).
+    pub color_balance: Option<ColorBalance>,
+    /// Input YUV color standard for YUV->RGB CSC.
+    pub color_standard: ColorStandard,
+}
+
+impl Filters {
+    pub fn uses_vebox_state(&self) -> bool {
+        self.denoise > 0.0 || self.deinterlace.is_some() || self.color_balance.is_some()
+    }
+}
+
+/// Writes Gen12 VEBOX_DNDI_STATE (offset 0x0000) and VEBOX_IECP_STATE.ProcampState
+/// (offset 0x1000 + 71*4 = 0x111c) into a 32 KiB VEBOX state buffer.
+fn build_vebox_state_bytes(f: &Filters) -> Vec<u8> {
+    let mut buf = vec![0u8; STATE_BYTES as usize];
+    let put = |buf: &mut [u8], byte_off: usize, val: u32| {
+        buf[byte_off..byte_off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+
+    if f.denoise > 0.0 || f.deinterlace.is_some() {
+        let mut dw = [0u32; 49];
+        // Gen12 VEBOX_DNDI_STATE hardware defaults (from mhw_vebox_hwcmd_g12_X).
+        dw[1] = 8 << 28; // DenoiseHistoryIncrease = 8
+        dw[2] = 32 << 5; // InitialDenoiseHistory = 32
+        dw[6] = 80 << 10; // BlockNoiseEstimateEdgeThreshold = 80
+
+        if f.denoise > 0.0 {
+            let s = f.denoise.clamp(0.0, 64.0) / 64.0;
+            let lerp = |a: f32, b: f32| (a + (b - a) * s).round() as u32;
+            if f.deinterlace.is_none() {
+                dw[3] |= 1 << 10; // ProgressiveDn = 1
+            }
+            dw[6] |= 1; // ChromaDenoiseEnable = 1
+
+            let wr = [
+                16u32,
+                lerp(9.0, 15.0),
+                lerp(2.0, 13.0),
+                lerp(0.0, 10.0),
+                lerp(0.0, 7.0),
+                lerp(0.0, 4.0),
+            ];
+            let prt = [
+                lerp(32.0, 384.0),
+                lerp(64.0, 576.0),
+                lerp(128.0, 896.0),
+                lerp(128.0, 1280.0),
+                lerp(128.0, 1920.0),
+                lerp(128.0, 2560.0),
+            ];
+            let pack_wr = |w: [u32; 6]| {
+                (w[0] & 0x1f)
+                    | ((w[1] & 0x1f) << 5)
+                    | ((w[2] & 0x1f) << 10)
+                    | ((w[3] & 0x1f) << 15)
+                    | ((w[4] & 0x1f) << 20)
+                    | ((w[5] & 0x1f) << 25)
+            };
+            // Spatial 5x5 distance weights: wd20=10, wd21=10, wd22=8; wd00=12, wd01=12, wd02=10, wd10=12, wd11=11, wd12=10.
+            let wd_hi = 10u32 | (10 << 5) | (8 << 10);
+            let wd_lo = 12u32 | (12 << 5) | (10 << 10) | (12 << 15) | (11 << 20) | (10 << 25);
+
+            // Luma (DW9..DW15), Chroma U (DW16..DW22), Chroma V (DW23..DW29) share the same layout.
+            for base in [9usize, 16, 23] {
+                dw[base] = pack_wr(wr);
+                dw[base + 1] = 512 | (2048 << 16); // Thmin=512, Thmax=2048
+                dw[base + 2] = 256 | ((prt[5] & 0x1fff) << 16); // DynThmin=256, Prt5
+                dw[base + 3] = (prt[3] & 0x1fff) | ((prt[4] & 0x1fff) << 16);
+                dw[base + 4] = (prt[1] & 0x1fff) | ((prt[2] & 0x1fff) << 16);
+                dw[base + 5] = wd_hi | ((prt[0] & 0x1fff) << 16);
+                dw[base + 6] = wd_lo;
+            }
+        }
+
+        // Deinterlacing edge-directed / Sobel defaults (DW30..DW48).
+        dw[30] = 480 | (1024 << 16);
+        dw[31] = 2400 | (480 << 12) | (6 << 24); // SmallSobelCountThreshold=6
+        dw[32] = 480 | (6 << 12) | (40 << 18); // LargeSobelCount=6, MedianSobelCount=40
+        dw[33] = 1440;
+        dw[34] = 5 | (9 << 8) | (2 << 24);
+        dw[36] = 4 | (6 << 16) | (4 << 20);
+        dw[37] = 255 | (5 << 8) | (255 << 16) | (5 << 24);
+        if let Some(di) = f.deinterlace {
+            // DW38 bit 3: DnDiTopFirst (1 = top field first, 0 = bottom field first).
+            let top_first = !di.bottom_field_first;
+            dw[38] = (top_first as u32) << 3;
+        }
+        dw[39] = 5 | (10 << 4);
+        dw[44] = 32 | (64 << 8) | (128 << 16) | (255 << 24);
+        dw[45] = 100 | (30 << 7) | (4 << 13) | (4 << 16) | (1500 << 20);
+        dw[46] = 4 | (4 << 3) | (6 << 6) | (6 << 9) | (8 << 12) | (15 << 16) | (200 << 21);
+        dw[47] = 67108863;
+        dw[48] = 32 | (50 << 6) | (3 << 12) | (4 << 16);
+
+        for (i, &w) in dw.iter().enumerate() {
+            put(&mut buf, i * 4, w);
+        }
+    }
+
+    if let Some(cb) = f.color_balance {
+        // VEBOX_PROCAMP_STATE starts at DWORD 71 (byte offset 284 = 0x11c) inside VEBOX_IECP_STATE (0x1000).
+        let off = STATE_BLOCKS[1] as usize + 71 * 4;
+        let bright = ((cb.brightness.clamp(-100.0, 100.0) * 16.0).round() as i32) & 0xfff;
+        let contrast = ((cb.contrast.clamp(0.0, 10.0) * 128.0).round() as u32) & 0x7ff;
+        let sat = cb.saturation.clamp(0.0, 10.0);
+        let rad = cb.hue.clamp(-180.0, 180.0).to_radians();
+        let cs = cb.contrast.clamp(0.0, 10.0) * sat;
+        let sin_cs = (cs * rad.sin() * 256.0).round().clamp(-32768.0, 32767.0) as i16 as u16 as u32;
+        let cos_cs = (cs * rad.cos() * 256.0).round().clamp(-32768.0, 32767.0) as i16 as u16 as u32;
+        put(&mut buf, off, 1 | ((bright as u32) << 1) | (contrast << 17));
+        put(&mut buf, off + 4, sin_cs | (cos_cs << 16));
+    }
+
+    buf
+}
+
+/// Encodes a signed S2.10 fixed-point 13-bit CSC matrix coefficient for SFC_IEF_STATE.
+fn csc_s2_10(v: f32) -> u32 {
+    ((v * 1024.0).round().clamp(-4096.0, 4095.0) as i32 as u32) & 0x1fff
+}
+
+/// Builds SFC_IEF_STATE with optional sharpening and YUV->RGB CSC matrix.
+fn build_sfc_ief_state(sharpness: f32, csc: bool, standard: ColorStandard) -> [u32; 24] {
+    let mut ief = IEF_AND_COLOUR_CONVERSION;
+    if sharpness > 0.0 {
+        let gain = ((sharpness.clamp(0.0, 64.0) / 64.0) * 44.0).round() as u32;
+        // Gen12 SFC_IEF_STATE defaults: WeakEdge=1, StrongEdge=8, R3X=5, R3C=5,
+        // GlobalNoiseEst=255, NonEdge=1, Regular=2, StrongEdge=7, R5X=7, R5CX=7, R5C=7.
+        ief[1] = (gain & 0x3f) | (1 << 6) | (8 << 12) | (5 << 18) | (5 << 23);
+        ief[2] = 255 | (1 << 8) | (2 << 11) | (7 << 14) | (7 << 17) | (7 << 22) | (7 << 27);
+    }
+    if csc {
+        // Limited-range YCbCr -> full-range RGB matrices (BT.601, BT.709, BT.2020).
+        // SFC_IEF_STATE DW16..DW20 pack C0..C8 (13-bit S2.10 each); DW21..DW23 hold OffsetIn = (-16, -128, -128).
+        let (c0, c1, c2, c3, c4, c5, c6, c7, c8) = match standard {
+            ColorStandard::Bt601 => (1.16438, 0.0, 1.59603, 1.16438, -0.39176, -0.81297, 1.16438, 2.01723, 0.0),
+            ColorStandard::Bt709 => (1.16438, 0.0, 1.79274, 1.16438, -0.21325, -0.53291, 1.16438, 2.11240, 0.0),
+            ColorStandard::Bt2020 => (1.16438, 0.0, 1.67867, 1.16438, -0.18733, -0.65042, 1.16438, 2.14177, 0.0),
+        };
+        ief[16] = 1 | (csc_s2_10(c0) << 3) | (csc_s2_10(c1) << 16);
+        ief[17] = csc_s2_10(c2) | (csc_s2_10(c3) << 13);
+        ief[18] = csc_s2_10(c4) | (csc_s2_10(c5) << 13);
+        ief[19] = csc_s2_10(c6) | (csc_s2_10(c7) << 13);
+        ief[20] = csc_s2_10(c8);
+    } else {
+        // Disable CSC transform when writing YUV output with sharpening only.
+        ief[16] &= !1;
+    }
+    ief
+}
+
 /// What the converter writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Output {
@@ -180,9 +378,26 @@ pub fn build_with_format<'a>(
     source: &'a Bo,
     layout: &Nv12Layout,
     input: InputFormat,
+    visible: (u32, u32),
+    target: &Target<'a>,
+    scratch: &'a Scratch,
+) -> Result<()> {
+    build_with_filters(b, source, layout, input, visible, target, scratch, None, &Filters::default())
+}
+
+/// Full VEBOX + SFC command builder with optional hardware filters (denoise,
+/// deinterlacing, sharpening, color balance/procamp, and color standard).
+/// When `filters.uses_vebox_state()` is true, pass a populated `state_bo`.
+pub fn build_with_filters<'a>(
+    b: &mut Batch<'a>,
+    source: &'a Bo,
+    layout: &Nv12Layout,
+    input: InputFormat,
     (width, height): (u32, u32),
     target: &Target<'a>,
     scratch: &'a Scratch,
+    state_bo: Option<&'a Bo>,
+    filters: &Filters,
 ) -> Result<()> {
     let in_sample_bytes = match input {
         InputFormat::Nv12 => 1u32,
@@ -223,18 +438,35 @@ pub fn build_with_format<'a>(
     }
     let scaled = (width, height) != (target.width, target.height);
     let size = |w: u32, h: u32| (w - 1) | (h - 1) << 16;
+    let vebox_state_bo = state_bo.unwrap_or(&scratch.state);
 
     mfx::flush(b, mfx::FLUSH_VIDEO_PIPELINE_CACHE_INVALIDATE);
 
-    // VEBOX_STATE: only the pass-through pipe is on (global IECP enable with
-    // every IECP block zero); the state blocks are read from zeroed memory.
-    let mut state = vec![0x7402_0011, 0x0c02_0204];
+    // VEBOX_STATE DW1: GlobalIecpEnable (bit 2), DisableEncoderStatistics (bit 17),
+    // DiOutputFrames (bits 8..9), StateSurfaceControlBits (0x0c00_0000).
+    let mut dw1 = 0x0c02_0204u32;
+    if filters.denoise > 0.0 {
+        // DnEnable (bit 3) | DnDiFirstFrame (bit 5) | DisableTemporalDenoiseFilter (bit 18).
+        dw1 |= (1 << 3) | (1 << 5) | (1 << 18);
+    }
+    if let Some(di) = filters.deinterlace {
+        // DiEnable (bit 4) | DnDiFirstFrame (bit 5).
+        // DiOutputFrames (bits 8..9): 2 = current frame (first field), 1 = second field.
+        dw1 &= !(0x3 << 8);
+        let second_field = di.bottom_field != di.bottom_field_first;
+        let out_sel = if second_field { 1u32 } else { 2u32 };
+        dw1 |= (1 << 4) | (1 << 5) | (out_sel << 8);
+    }
+    // When IECP Procamp or DI/DN runs on 4:2:0, enable VEBOX chroma up/downsampling so
+    // chroma samples pass cleanly through the active VEBOX filters.
+    let chroma_dw18 = if filters.uses_vebox_state() { 0x0000_0000 } else { 0x0000_0c00 };
+    let mut state = vec![0x7402_0011, dw1];
     for block in STATE_BLOCKS {
-        state.extend(b.addr(&scratch.state, block, false)?);
+        state.extend(b.addr(vebox_state_bo, block, false)?);
     }
     state.extend([0, 0]);
-    state.extend(b.addr(&scratch.state, STATE_LAST_BLOCK, false)?);
-    state.extend([0, 0, 0x0000_0c00]); // chroma up- and downsampling bypassed
+    state.extend(b.addr(vebox_state_bo, STATE_LAST_BLOCK, false)?);
+    state.extend([0, 0, chroma_dw18]);
     b.emit(&state);
 
     // VEBOX_SURFACE_STATE for the input: Y-tiled NV12 (4) or P010 (12).
@@ -270,10 +502,12 @@ pub fn build_with_format<'a>(
         // Gen12 SFC P010/P016 output format type = 9 (10-bit 4:2:0 semi-planar).
         Output::P010 { .. } => (9, 4 << 8, 0, 1 << 27),
     };
+    const IEF_ENABLE: u32 = 1 << 0;
     const POLYPHASE: u32 = 1 << 4;
     const SCALING: u32 = 1 << 7;
     const NO_ADAPTIVE_FILTER: u32 = 0b11 << 8;
     const CHROMA_UPSAMPLING: u32 = 1 << 12;
+    let ief_bit = if filters.sharpness > 0.0 { IEF_ENABLE } else { 0 };
     // Input size over output size with 19 fractional bits, and the phase of
     // the first output sample, half the difference from one.
     let factor = |from: u32, to: u32| ((from as u64) << 19) / to as u64;
@@ -284,7 +518,7 @@ pub fn build_with_format<'a>(
     sfc[1] = 0x11; // VEBOX-to-SFC mode, 4:2:0 input
     sfc[2] = size(width, height);
     sfc[3] = format | swap_and_siting;
-    sfc[4] = POLYPHASE | CHROMA_UPSAMPLING | convert | if scaled { SCALING } else { NO_ADAPTIVE_FILTER };
+    sfc[4] = ief_bit | POLYPHASE | CHROMA_UPSAMPLING | convert | if scaled { SCALING } else { NO_ADAPTIVE_FILTER };
     sfc[5] = size(width, height);
     sfc[7] = size(target.width, target.height);
     sfc[8] = size(target.width, target.height);
@@ -311,8 +545,9 @@ pub fn build_with_format<'a>(
     b.emit(&AVS_STATE);
     b.emit(&AVS_LUMA_COEFFICIENTS);
     b.emit(&AVS_CHROMA_COEFFICIENTS);
-    if target.output == Output::Bgra {
-        b.emit(&IEF_AND_COLOUR_CONVERSION);
+    if target.output == Output::Bgra || filters.sharpness > 0.0 {
+        let ief = build_sfc_ief_state(filters.sharpness, target.output == Output::Bgra, filters.color_standard);
+        b.emit(&ief);
     }
     b.emit(&[0x7504_0000, 0]); // SFC_FRAME_START
 
@@ -339,7 +574,7 @@ pub fn convert(
     target: &Target,
     scratch: &Scratch,
 ) -> Result<()> {
-    convert_with_format(dev, ctx, source, layout, InputFormat::Nv12, visible, target, scratch)
+    convert_with_filters(dev, ctx, source, layout, InputFormat::Nv12, visible, target, scratch, &Filters::default())
 }
 
 /// Scales and converts an NV12 or P010 picture, and waits for the result.
@@ -353,7 +588,30 @@ pub fn convert_with_format(
     target: &Target,
     scratch: &Scratch,
 ) -> Result<()> {
+    convert_with_filters(dev, ctx, source, layout, input, visible, target, scratch, &Filters::default())
+}
+
+/// Scales, filters (denoise / deinterlace / sharpen / color balance), and converts
+/// an NV12 or P010 picture on VEBOX + SFC, waiting for completion.
+pub fn convert_with_filters(
+    dev: &Device,
+    ctx: &Context,
+    source: &Bo,
+    layout: &Nv12Layout,
+    input: InputFormat,
+    visible: (u32, u32),
+    target: &Target,
+    scratch: &Scratch,
+    filters: &Filters,
+) -> Result<()> {
+    let custom_state = if filters.uses_vebox_state() {
+        let bo = dev.create_bo(STATE_BYTES)?;
+        bo.map()?.write(0, &build_vebox_state_bytes(filters))?;
+        Some(bo)
+    } else {
+        None
+    };
     let mut batch = Batch::new();
-    build_with_format(&mut batch, source, layout, input, visible, target, scratch)?;
+    build_with_filters(&mut batch, source, layout, input, visible, target, scratch, custom_state.as_ref(), filters)?;
     batch.run_on(dev, ctx, Engine::Enhance, TIMEOUT_NS)
 }

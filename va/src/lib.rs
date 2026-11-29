@@ -605,7 +605,71 @@ unsafe extern "C" fn render_picture(
                 if rectangle(parameters.output_region).is_some_and(|r| r.x != 0 || r.y != 0) {
                     return Err(VA_STATUS_ERROR_UNIMPLEMENTED);
                 }
-                driver.set_pipeline(context, Pipeline { source: parameters.surface, region })?;
+                let mut filters = i915_rs::sfc::Filters {
+                    color_standard: match parameters.surface_color_standard {
+                        _VAProcColorStandardType_VAProcColorStandardBT709
+                        | _VAProcColorStandardType_VAProcColorStandardXVYCC709 => i915_rs::sfc::ColorStandard::Bt709,
+                        _VAProcColorStandardType_VAProcColorStandardBT2020 => i915_rs::sfc::ColorStandard::Bt2020,
+                        _ => i915_rs::sfc::ColorStandard::Bt601,
+                    },
+                    ..i915_rs::sfc::Filters::default()
+                };
+                if !parameters.filters.is_null() && parameters.num_filters > 0 {
+                    let filter_ids = take(parameters.filters.cast_const(), (parameters.num_filters as usize).min(16));
+                    let mut cb = i915_rs::sfc::ColorBalance::default();
+                    let mut cb_active = false;
+                    for fid in filter_ids {
+                        let fbuf = driver.buffer(fid)?;
+                        if fbuf.kind != VABufferType_VAProcFilterParameterBufferType {
+                            return Err(VA_STATUS_ERROR_INVALID_BUFFER);
+                        }
+                        let raw = fbuf.memory.snapshot();
+                        if raw.len() < 4 {
+                            return Err(VA_STATUS_ERROR_INVALID_PARAMETER);
+                        }
+                        let ftype = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                        match ftype {
+                            _VAProcFilterType_VAProcFilterNoiseReduction => {
+                                let p: VppFilterParam = mem::read(&raw)?;
+                                filters.denoise = p.value.clamp(0.0, 64.0);
+                            }
+                            _VAProcFilterType_VAProcFilterSharpening => {
+                                let p: VppFilterParam = mem::read(&raw)?;
+                                filters.sharpness = p.value.clamp(0.0, 64.0);
+                            }
+                            _VAProcFilterType_VAProcFilterDeinterlacing => {
+                                let p: VppFilterDeinterlace = mem::read(&raw)?;
+                                if p.algorithm != 0 {
+                                    filters.deinterlace = Some(i915_rs::sfc::Deinterlace {
+                                        bottom_field_first: p.flags & VA_DEINTERLACING_BOTTOM_FIELD_FIRST != 0,
+                                        bottom_field: p.flags & VA_DEINTERLACING_BOTTOM_FIELD != 0,
+                                    });
+                                }
+                            }
+                            _VAProcFilterType_VAProcFilterColorBalance => {
+                                let elem_sz = std::mem::size_of::<VppFilterColorBalance>();
+                                let count = fbuf.elements.min(raw.len() / elem_sz);
+                                for chunk in raw[..count * elem_sz].chunks_exact(elem_sz) {
+                                    let p: VppFilterColorBalance = mem::read(chunk)?;
+                                    cb_active = true;
+                                    match p.attrib {
+                                        1 => cb.hue = p.value,
+                                        2 => cb.saturation = p.value,
+                                        3 => cb.brightness = p.value,
+                                        4 => cb.contrast = p.value,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _VAProcFilterType_VAProcFilterNone => {}
+                            _ => return Err(VA_STATUS_ERROR_UNSUPPORTED_FILTER),
+                        }
+                    }
+                    if cb_active {
+                        filters.color_balance = Some(cb);
+                    }
+                }
+                driver.set_pipeline(context, Pipeline { source: parameters.surface, region, filters })?;
             }
             Ok(())
         })
@@ -920,17 +984,111 @@ unsafe extern "C" fn query_surface_attributes(
     }
 }
 
-// Video processing: scaling and format conversion only, no filters.
+// ============================================================================
+// Video Processing (VEBOX + SFC) Filter Capabilities & ABI Structs
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VppValueRange {
+    min_value: f32,
+    max_value: f32,
+    default_value: f32,
+    step: f32,
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VppFilterCap {
+    range: VppValueRange,
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VppFilterCapDeinterlacing {
+    type_: u32,
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VppFilterCapColorBalance {
+    type_: u32,
+    range: VppValueRange,
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VppFilterParam {
+    type_: u32,
+    value: f32,
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VppFilterDeinterlace {
+    type_: u32,
+    algorithm: u32,
+    flags: u32,
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VppFilterColorBalance {
+    type_: u32,
+    attrib: u32,
+    value: f32,
+    va_reserved: [u32; 4],
+}
+
+// SAFETY: plain integer/float repr(C) structs matching libva `va/va_vpp.h` ABI.
+unsafe impl mem::Plain for VppFilterParam {}
+// SAFETY: as above.
+unsafe impl mem::Plain for VppFilterDeinterlace {}
+// SAFETY: as above.
+unsafe impl mem::Plain for VppFilterColorBalance {}
+
+const _: () = assert!(std::mem::size_of::<VppValueRange>() == 32);
+const _: () = assert!(std::mem::size_of::<VppFilterCap>() == 48);
+const _: () = assert!(std::mem::size_of::<VppFilterCapDeinterlacing>() == 20);
+const _: () = assert!(std::mem::size_of::<VppFilterCapColorBalance>() == 52);
+const _: () = assert!(std::mem::size_of::<VppFilterParam>() == 24);
+const _: () = assert!(std::mem::size_of::<VppFilterDeinterlace>() == 28);
+const _: () = assert!(std::mem::size_of::<VppFilterColorBalance>() == 28);
+
+const VPP_FILTERS: [VAProcFilterType; 4] = [
+    _VAProcFilterType_VAProcFilterNoiseReduction,
+    _VAProcFilterType_VAProcFilterDeinterlacing,
+    _VAProcFilterType_VAProcFilterSharpening,
+    _VAProcFilterType_VAProcFilterColorBalance,
+];
+
 unsafe extern "C" fn query_video_proc_filters(
     _: VADriverContextP,
     _: VAContextID,
-    _: *mut VAProcFilterType,
+    filters: *mut VAProcFilterType,
     count: *mut c_uint,
 ) -> VAStatus {
-    // SAFETY: `count`, if given, is an out pointer.
+    // SAFETY: `count` is an in/out pointer; `filters` (if non-null) holds `*count` entries.
     unsafe {
-        if !count.is_null() {
-            count.write(0);
+        if count.is_null() {
+            return VA_STATUS_ERROR_INVALID_PARAMETER as VAStatus;
+        }
+        let room = count.read() as usize;
+        count.write(VPP_FILTERS.len() as c_uint);
+        if filters.is_null() {
+            return VA_STATUS_SUCCESS as VAStatus;
+        }
+        if room < VPP_FILTERS.len() {
+            return VA_STATUS_ERROR_MAX_NUM_EXCEEDED as VAStatus;
+        }
+        for (i, f) in VPP_FILTERS.into_iter().enumerate() {
+            filters.add(i).write(f);
         }
     }
     VA_STATUS_SUCCESS as VAStatus
@@ -939,56 +1097,131 @@ unsafe extern "C" fn query_video_proc_filters(
 unsafe extern "C" fn query_video_proc_filter_caps(
     _: VADriverContextP,
     _: VAContextID,
-    _: VAProcFilterType,
-    _: *mut c_void,
+    kind: VAProcFilterType,
+    caps: *mut c_void,
     count: *mut c_uint,
 ) -> VAStatus {
-    // SAFETY: `count`, if given, is an out pointer.
+    // SAFETY: `count` is an in/out pointer; `caps` (if non-null) has room for `*count` structs of the queried filter type.
     unsafe {
-        if !count.is_null() {
-            count.write(0);
+        if count.is_null() {
+            return VA_STATUS_ERROR_INVALID_PARAMETER as VAStatus;
+        }
+        let room = count.read() as usize;
+        let range = |min_value, max_value, default_value, step| VppValueRange {
+            min_value,
+            max_value,
+            default_value,
+            step,
+            va_reserved: [0; 4],
+        };
+        match kind {
+            _VAProcFilterType_VAProcFilterNoiseReduction | _VAProcFilterType_VAProcFilterSharpening => {
+                count.write(1);
+                if !caps.is_null() {
+                    if room < 1 {
+                        return VA_STATUS_ERROR_MAX_NUM_EXCEEDED as VAStatus;
+                    }
+                    caps.cast::<VppFilterCap>().write(VppFilterCap {
+                        range: range(0.0, 64.0, 0.0, 1.0),
+                        va_reserved: [0; 4],
+                    });
+                }
+                VA_STATUS_SUCCESS as VAStatus
+            }
+            _VAProcFilterType_VAProcFilterDeinterlacing => {
+                // Bob (1) and MotionAdaptive/Edge-directed (3) on VEBOX.
+                let modes = [1u32, 3u32];
+                count.write(modes.len() as c_uint);
+                if !caps.is_null() {
+                    if room < modes.len() {
+                        return VA_STATUS_ERROR_MAX_NUM_EXCEEDED as VAStatus;
+                    }
+                    let out = caps.cast::<VppFilterCapDeinterlacing>();
+                    for (i, m) in modes.into_iter().enumerate() {
+                        out.add(i).write(VppFilterCapDeinterlacing { type_: m, va_reserved: [0; 4] });
+                    }
+                }
+                VA_STATUS_SUCCESS as VAStatus
+            }
+            _VAProcFilterType_VAProcFilterColorBalance => {
+                let entries = [
+                    VppFilterCapColorBalance { type_: 1, range: range(-180.0, 180.0, 0.0, 1.0), va_reserved: [0; 4] },
+                    VppFilterCapColorBalance { type_: 2, range: range(0.0, 10.0, 1.0, 0.01), va_reserved: [0; 4] },
+                    VppFilterCapColorBalance { type_: 3, range: range(-100.0, 100.0, 0.0, 0.1), va_reserved: [0; 4] },
+                    VppFilterCapColorBalance { type_: 4, range: range(0.0, 10.0, 1.0, 0.01), va_reserved: [0; 4] },
+                ];
+                count.write(entries.len() as c_uint);
+                if !caps.is_null() {
+                    if room < entries.len() {
+                        return VA_STATUS_ERROR_MAX_NUM_EXCEEDED as VAStatus;
+                    }
+                    let out = caps.cast::<VppFilterCapColorBalance>();
+                    for (i, e) in entries.into_iter().enumerate() {
+                        out.add(i).write(e);
+                    }
+                }
+                VA_STATUS_SUCCESS as VAStatus
+            }
+            _ => {
+                count.write(0);
+                VA_STATUS_ERROR_UNSUPPORTED_FILTER as VAStatus
+            }
         }
     }
-    VA_STATUS_ERROR_UNSUPPORTED_FILTER as VAStatus
 }
 
 unsafe extern "C" fn query_video_proc_pipeline_caps(
-    _: VADriverContextP,
+    ctx: VADriverContextP,
     _: VAContextID,
-    _: *mut VABufferID,
+    filter_bufs: *mut VABufferID,
     filters: c_uint,
     caps: *mut VAProcPipelineCaps,
 ) -> VAStatus {
-    if filters != 0 {
-        return VA_STATUS_ERROR_UNSUPPORTED_FILTER as VAStatus;
-    }
-    // SAFETY: `caps`, if given, points at a structure for us to fill in.
+    // SAFETY: `filter_bufs` holds `filters` buffer IDs; `caps`, if given, points at a structure for us to fill in.
     unsafe {
-        if let Some(caps) = caps.as_mut() {
-            // The lists the application lent us (colour standards) stay as they are, empty.
-            caps.pipeline_flags = 0;
-            caps.filter_flags = 0;
-            caps.num_forward_references = 0;
-            caps.num_backward_references = 0;
-            caps.num_input_color_standards = 0;
-            caps.num_output_color_standards = 0;
-            caps.rotation_flags = 0;
-            caps.blend_flags = 0;
-            caps.mirror_flags = 0;
-            caps.num_additional_outputs = 0;
-            caps.num_input_pixel_formats = 0;
-            caps.num_output_pixel_formats = 0;
-            caps.min_input_width = 16;
-            caps.min_input_height = 16;
-            caps.max_input_width = MAX_SIZE;
-            caps.max_input_height = MAX_SIZE;
-            caps.min_output_width = 16;
-            caps.min_output_height = 16;
-            caps.max_output_width = MAX_SIZE;
-            caps.max_output_height = MAX_SIZE;
-        }
+        let fids = take(filter_bufs.cast_const(), (filters as usize).min(16));
+        with(ctx, |driver| {
+            for fid in fids {
+                let b = driver.buffer(fid)?;
+                if b.kind != VABufferType_VAProcFilterParameterBufferType {
+                    return Err(VA_STATUS_ERROR_INVALID_BUFFER);
+                }
+                let raw = b.memory.snapshot();
+                if raw.len() < 4 {
+                    return Err(VA_STATUS_ERROR_INVALID_PARAMETER);
+                }
+                let ftype = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                if ftype != _VAProcFilterType_VAProcFilterNone && !VPP_FILTERS.contains(&ftype) {
+                    return Err(VA_STATUS_ERROR_UNSUPPORTED_FILTER);
+                }
+            }
+            if let Some(caps) = caps.as_mut() {
+                // Callers like FFmpeg's `vf_deinterlace_vaapi` may pass an uninitialized
+                // `VAProcPipelineCaps`; never write through its list pointers.
+                caps.pipeline_flags = 0;
+                caps.filter_flags = 0;
+                caps.num_forward_references = 0;
+                caps.num_backward_references = 0;
+                caps.num_input_color_standards = 0;
+                caps.num_output_color_standards = 0;
+                caps.rotation_flags = 0;
+                caps.blend_flags = 0;
+                caps.mirror_flags = 0;
+                caps.num_additional_outputs = 0;
+                caps.num_input_pixel_formats = 0;
+                caps.num_output_pixel_formats = 0;
+                caps.min_input_width = 16;
+                caps.min_input_height = 16;
+                caps.max_input_width = MAX_SIZE;
+                caps.max_input_height = MAX_SIZE;
+                caps.min_output_width = 16;
+                caps.min_output_height = 16;
+                caps.max_output_width = MAX_SIZE;
+                caps.max_output_height = MAX_SIZE;
+            }
+            Ok(())
+        })
     }
-    VA_STATUS_SUCCESS as VAStatus
 }
 
 // What follows is required to exist by libva but has no meaning for a
