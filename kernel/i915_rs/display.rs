@@ -60,6 +60,11 @@ use kernel::{
 };
 
 use crate::{
+    dmc::{
+        Dmc,
+        TGL_DMC_DEBUG_DC5_COUNT,
+        TGL_DMC_DEBUG_DC6_COUNT, //
+    },
     engine::Bar0,
     gem::Bo,
     regs::{
@@ -116,9 +121,28 @@ const MBUS_ABOX2_CTL: usize = 0x4504c;
 const MBUS_ABOX_CTL_MASK: u32 = (0x3 << 20) | (0xf << 16) | (0x1f << 8) | 0x1f;
 const MBUS_ABOX_CTL_TGL: u32 = (1 << 20) | (1 << 16) | (16 << 8) | 16;
 const DC_STATE_EN: usize = 0x45504;
+const DC_STATE_DISABLE: u32 = 0;
+const DC_STATE_EN_UPTO_DC5: u32 = 1;
+const DC_STATE_EN_UPTO_DC6: u32 = 2;
+const DC_STATE_MASK_TGL: u32 = 0x0b; // DC3CO/DC5/DC6 (bits 1:0) | DC9 (bit 3)
+const DC_STATE_RO_MASK_TGL: u32 = 1 << 29; // DC_STATE_DC3CO_STATUS
+const UTIL_PIN_CTL: usize = 0x48400;
+const PWR_WELL_CTL1: usize = 0x45400;
 const PWR_WELL_CTL2: usize = 0x45404;
+const ICL_PWR_WELL_CTL_AUX1: usize = 0x45440;
 const ICL_PWR_WELL_CTL_AUX2: usize = 0x45444;
+const ICL_PWR_WELL_CTL_DDI1: usize = 0x45450;
 const ICL_PWR_WELL_CTL_DDI2: usize = 0x45454;
+const PW1_REQ: u32 = 0x002;
+const PW1_STATE: u32 = 0x001;
+const PW2_REQ: u32 = 0x008;
+const PW2_STATE: u32 = 0x004;
+const PW3_REQ: u32 = 0x020;
+const PW3_STATE: u32 = 0x010;
+const PW4_REQ: u32 = 0x080;
+const PW4_STATE: u32 = 0x040;
+const PW5_REQ: u32 = 0x200;
+const PW5_STATE: u32 = 0x100;
 const CDCLK_CTL: usize = 0x46000;
 const CDCLK_PLL_ENABLE: usize = 0x46070;
 const DPLL0_ENABLE: usize = 0x46010;
@@ -754,6 +778,9 @@ struct DisplayInner {
     sagv_block_time_us: u32,
     audio_freq_cntrl: u32,
     audio_rate: [i32; NUM_PIPES],
+    audio_power_refs: u32,
+    dmc: Option<Dmc>,
+    dmc_loaded: bool,
     fbc_cfb_ready: bool,
     fbc_active: bool,
     fbc_dims: (u32, u32, u32),
@@ -869,9 +896,28 @@ impl DisplayInner {
             }
             self.ensure_cdclk_for(533_250);
         }
-        // Disable DC5/DC6/DC9 states so DMC never powers down display wells behind us.
-        let dc = self.rd(DC_STATE_EN);
-        self.wr(DC_STATE_EN, dc & !0x0f);
+        // Disable DC5/DC6/DC9 states during init and take over any BIOS power well
+        // requests in `PWR_WELL_CTL1` / `AUX1` / `DDI1` so the driver owns gating.
+        self.disable_dc_states();
+        self.takeover_bios_power_wells();
+        // Load Tiger Lake DMC firmware (`i915/tgl_dmc_ver2_12.bin`) so hardware
+        // can save/restore display state across DC5/DC6 and reach Package C9/C10.
+        // SAFETY: `self.pdev` is bound for the lifetime of `DisplayInner`.
+        self.dmc = Dmc::load(unsafe { &*self.pdev });
+        if let Some(ref dmc) = self.dmc {
+            self.dmc_loaded = dmc.upload(&self.bar, self.pdev());
+            if self.dmc_loaded {
+                let (maj, min) = dmc.version();
+                dev_info!(
+                    self.pdev(),
+                    "DMC v{}.{} loaded (dc5_cnt={} dc6_cnt={})\n",
+                    maj,
+                    min,
+                    self.rd(TGL_DMC_DEBUG_DC5_COUNT),
+                    self.rd(TGL_DMC_DEBUG_DC6_COUNT),
+                );
+            }
+        }
         // Gen12 Tiger Lake core display arbiter setup (`icl_display_core_init`):
         // - DBUF tracker state service = 8 on both slices (`gen12_dbuf_slices_config`)
         // - MBUS ABOX0/1/2 credits (`icl_mbus_init`)
@@ -926,8 +972,10 @@ impl DisplayInner {
             self.psr_supported,
             self.psr_enabled,
         );
-        // Enable PCH HPD (DDI B / TC) and DE HPD (TC1/TC2) detection.
+        // Enable PCH HPD (DDI B / TC) and DE HPD (TC1/TC2) detection, then gate
+        // unused display power wells (PG2..PG5 / AUX) and arm DC5/DC6 if eligible.
         self.enable_hpd_irqs();
+        self.sync_power_wells_and_dc();
     }
 
     /// Programs Tiger Lake `MBUS_ABOX_CTL(0..2)` credits, `DBUF_CTL_S0/S1` tracker
@@ -1066,6 +1114,160 @@ impl DisplayInner {
         false
     }
 
+    /// Unblocks Tiger Lake TC-cold via PCODE when no Type-C display is active so
+    /// the SoC can reach deep Package C9/C10 states.
+    fn tc_cold_unblock(&self) {
+        for _ in 0..3 {
+            if self.pcode_rw(TGL_PCODE_TCCOLD, 1, 0).is_some() {
+                return;
+            }
+            fsleep(Delta::from_millis(1));
+        }
+    }
+
+    /// Unblocks TC-cold if neither Type-C pipe (Pipe C / Pipe D) is currently active.
+    fn sync_tc_cold(&self) {
+        if !self.pipes[2].enabled && !self.pipes[3].enabled {
+            self.tc_cold_unblock();
+        }
+    }
+
+    /// Writes `DC_STATE_EN` (`0x45504`) with Linux i915's `gen9_write_dc_state`
+    /// verify/retry loop so DMC transitions always stick cleanly.
+    fn write_dc_state(&self, target: u32) {
+        let cur = self.rd(DC_STATE_EN);
+        let want = (cur & !DC_STATE_MASK_TGL) | (target & DC_STATE_MASK_TGL);
+        self.wr(DC_STATE_EN, want);
+        let mut rewrites = 0u32;
+        let mut rereads = 0u32;
+        while rewrites < 100 {
+            let v = self.rd(DC_STATE_EN);
+            if (v & !DC_STATE_RO_MASK_TGL) != (want & !DC_STATE_RO_MASK_TGL) {
+                self.wr(DC_STATE_EN, want);
+                rewrites += 1;
+                rereads = 0;
+            } else {
+                rereads += 1;
+                if rereads > 5 {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Synchronously disables DC5/DC6/DC9 states before touching display power
+    /// wells, AUX, GMBUS, CDCLK, or modeset registers.
+    fn disable_dc_states(&self) {
+        if (self.rd(DC_STATE_EN) & DC_STATE_MASK_TGL) != 0 {
+            self.write_dc_state(DC_STATE_DISABLE);
+        }
+    }
+
+    /// Transfers any UEFI/BIOS power-well requests (`PWR_WELL_CTL1` / `AUX1` / `DDI1`)
+    /// to the driver request registers (`*2`) so unused wells can actually power down.
+    fn takeover_bios_power_wells(&self) {
+        const MAIN_REQS: u32 = PW1_REQ | PW2_REQ | PW3_REQ | PW4_REQ | PW5_REQ;
+        const PORT_REQS: u32 = 0x02aa; // A, B, C, TC1, TC2 request bits
+        for (bios_reg, drv_reg, mask) in [
+            (PWR_WELL_CTL1, PWR_WELL_CTL2, MAIN_REQS),
+            (ICL_PWR_WELL_CTL_DDI1, ICL_PWR_WELL_CTL_DDI2, PORT_REQS),
+            (ICL_PWR_WELL_CTL_AUX1, ICL_PWR_WELL_CTL_AUX2, PORT_REQS),
+        ] {
+            let bios = self.rd(bios_reg);
+            let active = bios & mask;
+            if active != 0 {
+                let drv = self.rd(drv_reg);
+                if (drv & active) != active {
+                    self.wr(drv_reg, drv | active);
+                }
+                self.wr(bios_reg, bios & !active);
+            }
+        }
+        // Keep PW_1 requested (`always_on = true` on TGL; DMC saves/restores it in DC5/DC6).
+        let pw = self.rd(PWR_WELL_CTL2);
+        if (pw & PW1_REQ) == 0 {
+            self.wr(PWR_WELL_CTL2, pw | PW1_REQ);
+            let _ = self.wait_bits(PWR_WELL_CTL2, PW1_STATE, PW1_STATE, 20);
+        }
+    }
+
+    /// Dynamically gates unused PG2/PG3/PG4/PG5, DDI IO, and AUX power wells and
+    /// enables DC5/DC6 when DMC firmware is loaded and PG3..PG5 are all off.
+    fn sync_power_wells_and_dc(&self) {
+        let pipe_a = self.pipes[0].enabled;
+        let pipe_b = self.pipes[1].enabled;
+        let pipe_c = self.pipes[2].enabled;
+        let pipe_d = self.pipes[3].enabled;
+        let need_pw5 = pipe_d;
+        let need_pw4 = need_pw5 || pipe_c;
+        let need_pw3 = need_pw4 || pipe_b || self.audio_power_refs > 0;
+        let need_pw2 = need_pw3;
+
+        // Release all transient AUX power wells (re-acquired on demand per transaction).
+        let aux = self.rd(ICL_PWR_WELL_CTL_AUX2);
+        const AUX_REQS: u32 = 0x02aa; // AUX A, B, C, TC1, TC2
+        if (aux & AUX_REQS) != 0 {
+            self.wr(ICL_PWR_WELL_CTL_AUX2, aux & !AUX_REQS);
+            let _ = self.wait_bits(ICL_PWR_WELL_CTL_AUX2, 0x0155, 0, 20);
+        }
+
+        // Keep only DDI IO power wells for active pipes.
+        let mut ddi_keep = 0u32;
+        if pipe_a {
+            ddi_keep |= 0x002; // DDI_IO_A
+        }
+        if pipe_b {
+            ddi_keep |= 0x008; // DDI_IO_B
+        }
+        if pipe_c {
+            ddi_keep |= 1 << 7; // DDI_IO_TC1
+        }
+        if pipe_d {
+            ddi_keep |= 1 << 9; // DDI_IO_TC2
+        }
+        const DDI_REQS: u32 = 0x02aa;
+        let ddi = self.rd(ICL_PWR_WELL_CTL_DDI2);
+        let ddi_drop = (ddi & DDI_REQS) & !ddi_keep;
+        if ddi_drop != 0 {
+            self.wr(ICL_PWR_WELL_CTL_DDI2, ddi & !ddi_drop);
+            let _ = self.wait_bits(ICL_PWR_WELL_CTL_DDI2, ddi_drop >> 1, 0, 20);
+        }
+
+        // Power down PG5 -> PG4 -> PG3 -> PG2 in top-down dependency order.
+        let wells = [
+            (need_pw5, PW5_REQ, PW5_STATE),
+            (need_pw4, PW4_REQ, PW4_STATE),
+            (need_pw3, PW3_REQ, PW3_STATE),
+            (need_pw2, PW2_REQ, PW2_STATE),
+        ];
+        for (needed, req, st) in wells {
+            if !needed {
+                let pw = self.rd(PWR_WELL_CTL2);
+                if (pw & req) != 0 {
+                    self.wr(PWR_WELL_CTL2, pw & !req);
+                    let _ = self.wait_bits(PWR_WELL_CTL2, st, 0, 20);
+                }
+            }
+        }
+
+        self.sync_tc_cold();
+
+        // Enable DC5/DC6 only when DMC firmware is loaded and PG3/PG4/PG5 are
+        // confirmed OFF in hardware (`assert_can_enable_dc5` invariant on Gen12).
+        let high_pg_off = (self.rd(PWR_WELL_CTL2) & (PW3_STATE | PW4_STATE | PW5_STATE)) == 0;
+        let aux_off = (self.rd(ICL_PWR_WELL_CTL_AUX2) & 0x0155) == 0;
+        if self.dmc_loaded && !need_pw3 && high_pg_off && aux_off {
+            // Match `assert_can_enable_dc6`: UTIL_PIN must not be in PWM mode.
+            let util_pwm = (self.rd(UTIL_PIN_CTL) & ((1 << 31) | (0xf << 24))) == (1 << 31);
+            let target = if util_pwm { DC_STATE_EN_UPTO_DC5 } else { DC_STATE_EN_UPTO_DC6 };
+            if (self.rd(DC_STATE_EN) & DC_STATE_MASK_TGL) != target {
+                self.write_dc_state(target);
+            }
+        } else {
+            self.disable_dc_states();
+        }
+    }
+
     /// Programs Tiger Lake CDCLK PLL (38.4 MHz refclk) to one of the standard BSpec tiers:
     /// `172_800`, `307_200`, `556_800`, or `652_800` kHz.
     ///
@@ -1084,6 +1286,7 @@ impl DisplayInner {
         if (self.rd(CDCLK_CTL) & 0x7ff) == dec && (self.rd(CDCLK_PLL_ENABLE) & (1 << 30)) != 0 {
             return;
         }
+        self.disable_dc_states();
         let any_pipe_on = ((self.rd(TRANS_CONF_A)
             | self.rd(pipe_reg(TRANS_CONF_A, 1))
             | self.rd(pipe_reg(TRANS_CONF_A, 2))
@@ -1327,6 +1530,7 @@ impl DisplayInner {
     }
 
     fn ensure_core_power_wells(&self) {
+        self.disable_dc_states();
         // Enable PG1 (bits 1:0), PG2 (3:2), PG3 (5:4, Pipe B), and PG4 (7:6, Pipe C).
         let pw = self.rd(PWR_WELL_CTL2);
         if (pw & 0xff) != 0xff {
@@ -3098,6 +3302,7 @@ impl DisplayInner {
     }
 
     fn disable_pipe(&mut self, pipe: usize) {
+        self.disable_dc_states();
         if pipe == 0 {
             self.disable_edp_psr1();
             self.disable_fbc();
@@ -3675,6 +3880,9 @@ impl DisplayBridge {
             sagv_block_time_us: 30,
             audio_freq_cntrl: AUD_FREQ_GEN12,
             audio_rate: [0; NUM_PIPES],
+            audio_power_refs: 0,
+            dmc: None,
+            dmc_loaded: false,
             fbc_cfb_ready: false,
             fbc_active: false,
             fbc_dims: (0, 0, 0),
@@ -3718,6 +3926,7 @@ impl DisplayBridge {
                 }
             }
             d.maybe_downclock_cdclk();
+            d.sync_power_wells_and_dc();
         }
     }
 
@@ -3745,6 +3954,7 @@ impl DisplayBridge {
             return;
         };
         dev_info!(d.pdev(), "TC HPD event: ctl={:#x}\n", tc_hpd_ctl);
+        d.disable_dc_states();
         for tc in 0..2usize {
             let pipe = 2 + tc;
             if !d.pipes[pipe].enabled || !d.tc_port_connected(tc) {
@@ -3783,6 +3993,7 @@ impl DisplayBridge {
                 }
             }
         }
+        d.sync_power_wells_and_dc();
     }
 
     /// Restores active display pipes (`eDP-1`, `HDMI-A-1`, `DP-1` USB-C) and HPD after S0ix/S3 resume.
@@ -3791,8 +4002,11 @@ impl DisplayBridge {
         {
             let mut guard = self.inner.lock();
             if let Some(d) = (&mut *guard).as_mut() {
-                let dc = d.rd(DC_STATE_EN);
-                d.wr(DC_STATE_EN, dc & !0x0f);
+                d.disable_dc_states();
+                d.takeover_bios_power_wells();
+                if let Some(ref dmc) = d.dmc {
+                    d.dmc_loaded = dmc.upload(&d.bar, d.pdev());
+                }
                 d.init_gen12_mbus_and_ipc();
                 d.enable_hpd_irqs();
                 // Proactively restore CDCLK to at least 307.2 MHz (533.25 MHz pixel clock tier)
@@ -3828,6 +4042,7 @@ impl DisplayBridge {
                         }
                     }
                 }
+                d.sync_power_wells_and_dc();
             }
         }
         let mut irq = self.irq.lock();
@@ -3855,6 +4070,7 @@ impl DisplayBridge {
         }
         let mut guard = self.inner.lock();
         if let Some(mut d) = guard.take() {
+            d.disable_dc_states();
             for p in 0..NUM_PIPES {
                 let ps_off = p * 0x800;
                 d.wr(PS_CTRL_1A + ps_off, 0);
@@ -3900,19 +4116,28 @@ impl DisplayCallbacks for DisplayBridge {
         let guard = self.inner.lock();
         match (&*guard).as_ref() {
             Some(d) if pipe == 1 => d.hdmi_b_connected(),
-            Some(d) if pipe == 2 || pipe == 3 => d.tc_port_connected(pipe - 2),
+            Some(d) if pipe == 2 || pipe == 3 => {
+                let conn = d.tc_port_connected(pipe - 2);
+                d.sync_tc_cold();
+                conn
+            }
             _ => false,
         }
     }
 
     fn read_edid(&self, pipe: usize, out: &mut [u8; 256]) -> usize {
         let mut guard = self.inner.lock();
-        match (&mut *guard).as_mut() {
-            Some(d) if pipe == 0 => d.read_edid_aux(out),
-            Some(d) if pipe == 1 => d.read_edid_hdmi_b(out),
-            Some(d) if pipe == 2 || pipe == 3 => d.read_edid_tc_dp(pipe - 2, out),
+        let Some(d) = (&mut *guard).as_mut() else {
+            return 0;
+        };
+        let n = match pipe {
+            0 => d.read_edid_aux(out),
+            1 => d.read_edid_hdmi_b(out),
+            2 | 3 => d.read_edid_tc_dp(pipe - 2, out),
             _ => 0,
-        }
+        };
+        d.sync_power_wells_and_dc();
+        n
     }
 
     fn fallback_mode(&self, pipe: usize) -> Option<ModeTiming> {
@@ -3945,6 +4170,7 @@ impl DisplayCallbacks for DisplayBridge {
                     2 | 3 => d.enable_tc_dp_pipe(pipe, pipe - 2, mode),
                     _ => {}
                 }
+                d.sync_power_wells_and_dc();
             }
         }
         let mut irq = self.irq.lock();
@@ -3966,6 +4192,8 @@ impl DisplayCallbacks for DisplayBridge {
         let mut guard = self.inner.lock();
         if let Some(d) = (&mut *guard).as_mut() {
             d.disable_pipe(pipe);
+            d.maybe_downclock_cdclk();
+            d.sync_power_wells_and_dc();
         }
     }
 
@@ -4216,13 +4444,20 @@ impl DisplayCallbacks for DisplayBridge {
     fn audio_get_power(&self) {
         let mut guard = self.inner.lock();
         if let Some(d) = (&mut *guard).as_mut() {
+            d.audio_power_refs = d.audio_power_refs.saturating_add(1);
             d.ensure_core_power_wells();
             d.wr(AUD_FREQ_CNTRL, d.audio_freq_cntrl);
             d.wr(AUD_PIN_BUF_CTL, d.rd(AUD_PIN_BUF_CTL) | AUD_PIN_BUF_ENABLE);
         }
     }
 
-    fn audio_put_power(&self) {}
+    fn audio_put_power(&self) {
+        let mut guard = self.inner.lock();
+        if let Some(d) = (&mut *guard).as_mut() {
+            d.audio_power_refs = d.audio_power_refs.saturating_sub(1);
+            d.sync_power_wells_and_dc();
+        }
+    }
 
     fn audio_codec_wake_override(&self, enable: bool) {
         let mut guard = self.inner.lock();
@@ -4237,6 +4472,8 @@ impl DisplayCallbacks for DisplayBridge {
                 let cur = d.rd(HSW_AUD_CHICKENBIT);
                 d.wr(HSW_AUD_CHICKENBIT, cur | SKL_AUD_CODEC_WAKE_SIGNAL);
                 fsleep(Delta::from_millis(1));
+            } else {
+                d.sync_power_wells_and_dc();
             }
         }
     }

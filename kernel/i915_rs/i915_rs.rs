@@ -6,6 +6,7 @@
 //! (eDP, HDMI, USB-C DP), display audio, and backlight.
 
 mod display;
+mod dmc;
 mod driver;
 mod engine;
 mod file;
