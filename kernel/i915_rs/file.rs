@@ -233,9 +233,12 @@ impl File {
             | uapi::I915_PARAM_HAS_EXEC_CONSTANTS => 1,
             // Full 48-bit per-client address spaces.
             uapi::I915_PARAM_HAS_ALIASING_PPGTT => 2,
-            // A scheduler that honours context priorities (and does not
-            // interrupt a running job for a more urgent one).
-            uapi::I915_PARAM_HAS_SCHEDULER => (uapi::I915_SCHEDULER_CAP_ENABLED | uapi::I915_SCHEDULER_CAP_PRIORITY) as i32,
+            // A scheduler that honours context priorities and mid-batch ELSP preemption.
+            uapi::I915_PARAM_HAS_SCHEDULER => {
+                (uapi::I915_SCHEDULER_CAP_ENABLED
+                    | uapi::I915_SCHEDULER_CAP_PRIORITY
+                    | uapi::I915_SCHEDULER_CAP_PREEMPTION) as i32
+            }
             uapi::I915_PARAM_SLICE_MASK => 1,
             uapi::I915_PARAM_SUBSLICE_MASK => reg.topology.0.into(),
             uapi::I915_PARAM_SUBSLICE_TOTAL => reg.topology.0.count_ones() as i32,

@@ -144,6 +144,8 @@ struct Ring {
     ggtt: u32,
     context_pages: usize,
     seqno: u32,
+    /// Last completion seqno emitted per GGTT context slot (`HWSP[HWSP_SEQNO + slot]`).
+    slot_seqno: [u32; CONTEXT_SLOTS],
 }
 
 /// Number of per-engine GGTT context windows kept mapped so alternating
@@ -280,7 +282,9 @@ pub(crate) struct Job {
 /// A job the hardware has been given.
 struct Flight {
     job: Job,
-    /// What the engine leaves in its status page when the job is done.
+    /// GGTT context slot (`0..CONTEXT_SLOTS`) this job was emitted for.
+    slot: usize,
+    /// What the engine leaves in `HWSP[HWSP_SEQNO + slot]` when the job is done.
     seqno: u32,
     /// Whether the interrupt handler was told to signal the job's fence.
     announced: bool,
@@ -340,7 +344,7 @@ struct Lane {
 
 /// State shared with the hard-IRQ handler under a `SpinLockIrq`.
 struct SignalState {
-    waiting: [[Option<(u32, Fence)>; MAX_FLYING]; 3],
+    waiting: [[Option<(usize, u32, Fence)>; MAX_FLYING]; 3],
     /// Non-completion events (`WATCHDOG | COMMAND_ERROR`) raised in hard-IRQ,
     /// drained by the threaded handler.
     raised: [u32; 3],
@@ -491,12 +495,12 @@ impl<'bound> Signals<'bound> {
     /// A job was given to an engine, behind those it already has.
     /// False if there was no room to note it (the fence is then signalled
     /// with the rest of the job's completion).
-    fn expect(&self, lane: usize, seqno: u32, fence: &Fence) -> bool {
+    fn expect(&self, lane: usize, slot: usize, seqno: u32, fence: &Fence) -> bool {
         let fence = fence.clone();
         let mut st = self.state.lock();
         match st.waiting[lane].iter_mut().find(|place| place.is_none()) {
             Some(place) => {
-                *place = Some((seqno, fence));
+                *place = Some((slot, seqno, fence));
                 true
             }
             None => false,
@@ -505,9 +509,12 @@ impl<'bound> Signals<'bound> {
 
     /// A job is no longer in flight. True if its fence was still waiting
     /// here, false if the interrupt handler has signalled it.
-    fn forget(&self, lane: usize, seqno: u32) -> bool {
+    fn forget(&self, lane: usize, slot: usize, seqno: u32) -> bool {
         let mut st = self.state.lock();
-        let Some(index) = st.waiting[lane].iter().position(|place| place.as_ref().is_some_and(|(s, _)| *s == seqno)) else {
+        let Some(index) = st.waiting[lane]
+            .iter()
+            .position(|place| place.as_ref().is_some_and(|(sl, s, _)| *sl == slot && *s == seqno))
+        else {
             return false;
         };
         st.waiting[lane][index] = None;
@@ -601,15 +608,25 @@ impl<'bound> Signals<'bound> {
             }
             let had_waiting = st.waiting[lane][0].is_some();
             let page = &*self.pages[lane];
-            let Ok(reached) = (|| -> Result<u32> { Ok(io_read!(page, [try: HWSP_SEQNO])) })() else { continue };
-            while st.waiting[lane][0].as_ref().is_some_and(|(seqno, _)| (reached.wrapping_sub(*seqno) as i32) >= 0) {
-                if let Some((_, fence)) = st.waiting[lane][0].take() {
-                    fence.signal(None);
-                    any_signalled = true;
+            let mut idx = 0usize;
+            while idx < st.waiting[lane].len() {
+                let Some((slot, seqno, _)) = st.waiting[lane][idx] else {
+                    break;
+                };
+                let Ok(reached) = (|| -> Result<u32> { Ok(io_read!(page, [try: HWSP_SEQNO + slot])) })() else {
+                    break;
+                };
+                if (reached.wrapping_sub(seqno) as i32) >= 0 {
+                    if let Some((_, _, fence)) = st.waiting[lane][idx].take() {
+                        fence.signal(None);
+                        any_signalled = true;
+                    }
+                    st.waiting[lane][idx..].rotate_left(1);
+                } else {
+                    idx += 1;
                 }
-                st.waiting[lane].rotate_left(1);
             }
-            if had_waiting && st.waiting[lane][0].is_none() {
+            if had_waiting && (st.waiting[lane][0].is_none() || any_signalled) {
                 wake = true;
             }
         }
@@ -863,6 +880,7 @@ impl<'bound> Engine<'bound> {
                 ggtt: GGTT_BASE + (before * PAGE) as u32,
                 context_pages: LAYOUTS[index].context_pages,
                 seqno: 0,
+                slot_seqno: [0; CONTEXT_SLOTS],
             })
         };
         let lane = || -> Result<Lane> {
@@ -1173,7 +1191,9 @@ impl<'bound> Engine<'bound> {
         Self::zero(&ring.hwsp)?;
         let reset_index = CSB_ENTRIES - 1;
         io_write!(ring.hwsp, [try: HWSP_CSB_WRITE], reset_index);
-        io_write!(ring.hwsp, [try: HWSP_SEQNO], ring.seqno);
+        for slot in 0..CONTEXT_SLOTS {
+            io_write!(ring.hwsp, [try: HWSP_SEQNO + slot], ring.slot_seqno[slot]);
+        }
 
         self.wr(base + RING_MODE, masked_enable(1 << 3))?;
         self.wr(base + RING_MI_MODE, masked_disable(STOP_RING))?;
@@ -1261,8 +1281,8 @@ impl<'bound> Engine<'bound> {
         Ok(Self::active_ctx(ring)? == 0x7ff)
     }
 
-    fn finished(ring: &Ring, seqno: u32) -> Result<bool> {
-        Ok(io_read!(ring.hwsp, [try: HWSP_SEQNO]) == seqno && Self::idle(ring)?)
+    fn finished(ring: &Ring, slot: usize, seqno: u32) -> Result<bool> {
+        Ok(io_read!(ring.hwsp, [try: HWSP_SEQNO + slot]) == seqno && Self::idle(ring)?)
     }
 
     /// Makes room for one more job, so that accepting it cannot fail.
@@ -1396,10 +1416,11 @@ impl<'bound> Engine<'bound> {
                 Some(p1) => p1.start_idx == 1,
                 None => self.lanes[lane].flying.len() == 1,
             };
-            let port0_ctx_id = self.lanes[lane].active_slot as u32 + 1;
+            let port0_ctx_id = head.slot as u32 + 1;
+            let slot = head.slot;
             let seqno = head.seqno;
             let done = (|| -> Result<bool> {
-                let reached = io_read!(ring.hwsp, [try: HWSP_SEQNO]);
+                let reached = io_read!(ring.hwsp, [try: HWSP_SEQNO + slot]);
                 if (reached.wrapping_sub(seqno) as i32) < 0 {
                     return Ok(false);
                 }
@@ -1474,6 +1495,28 @@ impl<'bound> Engine<'bound> {
         if self.lanes[lane].port1.is_some() {
             return false;
         }
+        // Mid-batch priority preemption: if a higher-priority job from another
+        // independent VM arrives while a lower-priority context runs in Port 0,
+        // preempt Port 0 via ELSP (Port 0 = urgent job, Port 1 = preempted context
+        // which hardware saves and resumes automatically once the urgent job finishes).
+        let head_prio = self.lanes[lane].flying[0].job.priority;
+        if job.priority > head_prio
+            && !self.lanes[lane].untold
+            && self.noted(lane)
+            && !self.lanes[lane]
+                .flying
+                .iter()
+                .any(|f| Arc::ptr_eq(&f.job.vm, &job.vm) || f.job.number <= job.after[lane])
+        {
+            let Ok(job) = self.lanes[lane].queue.remove(0) else { return false };
+            return match self.preempt_port0(lane, job) {
+                Ok(()) => true,
+                Err(job) => {
+                    let _ = self.lanes[lane].queue.insert_within_capacity(0, job);
+                    false
+                }
+            };
+        }
         // The engine is at work on Port 0. A job of the same context follows in
         // Port 0's ring; a job of a different context is preloaded into ELSP Port 1
         // so the hardware switches directly without an IRQ/CPU bubble.
@@ -1486,12 +1529,14 @@ impl<'bound> Engine<'bound> {
             if self.lanes[lane].tail + JOB_WORDS > RING_WORDS {
                 return false;
             }
+            let slot = self.lanes[lane].active_slot;
             let Ok(job) = self.lanes[lane].queue.remove(0) else { return false };
             return match self.follow(lane, &job) {
                 Ok(seqno) => {
-                    let announced = self.signals.expect(lane, seqno, &job.fence);
+                    let announced = self.signals.expect(lane, slot, seqno, &job.fence);
                     if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight {
                         job,
+                        slot,
                         seqno,
                         announced,
                         started: Instant::now(),
@@ -1520,6 +1565,79 @@ impl<'bound> Engine<'bound> {
         }
     }
 
+    /// Preempts the lower-priority context running in ELSP Port 0 with `job`:
+    /// submits `job` in Port 0 and demotes the preempted context to Port 1 so
+    /// hardware saves its mid-batch state and resumes it automatically once
+    /// `job` completes.
+    fn preempt_port0(&mut self, lane: usize, job: Job) -> core::result::Result<(), Job> {
+        let which = LAYOUTS_WHICH[lane];
+        let old_slot = self.lanes[lane].active_slot;
+        let old_ring = self.lanes[lane].active_ring;
+        let old_tail = self.lanes[lane].tail;
+        let ring_b = 1 - old_ring;
+        let (slot_b, remap) = self.pick_slot(lane, &job.image, Some(old_slot));
+        let depth = 1 + self.lanes[lane].flying.len() + self.lanes[lane].queue.len();
+        self.rps.on_busy(&self.bar, depth);
+        let prepared = (|| -> Result<(u32, usize)> {
+            let pml4 = job.vm.lock().pml4();
+            let mut image = job.image.lock();
+            if let (true, Some(default)) = (image.fresh, &self.defaults[lane]) {
+                for i in 0..default.memory.len() {
+                    let word = io_read!(default.memory, [try: i]);
+                    io_write!(image.memory, [try: i], word);
+                }
+                image.fresh = false;
+            }
+            if remap {
+                self.map_context(which, slot_b, Some(&image))?;
+            }
+            let settings = if which == Which::Render && image.fresh { Some(self.render_context_settings()?) } else { None };
+            let (words, count, seqno) = self.commands(which, slot_b, settings, Some(job.batch), true)?;
+            let ring = &self.rings[which as usize];
+            for (i, word) in words[..count].iter().enumerate() {
+                io_write!(ring.rings[ring_b], [try: i], *word);
+            }
+            let restore = if image.fresh { masked_enable(1) } else { masked_disable(1) };
+            image.reg(0x03, masked_enable(1 << 3) | restore)?;
+            image.reg(0x05, 0)?;
+            image.reg(0x07, (count * 4) as u32)?;
+            image.reg(0x09, ring.ring_ggtt(ring_b))?;
+            image.reg(0x0b, ((RING_PAGES - 1) * PAGE) as u32 | 1)?;
+            image.reg(0x31, (pml4 >> 32) as u32)?;
+            image.reg(0x33, pml4 as u32)?;
+            self.submit_ports(which, (slot_b, true), Some((old_slot, false)))?;
+            Ok((seqno, count))
+        })();
+        match prepared {
+            Ok((seqno, words)) => {
+                let now = Instant::now();
+                self.lanes[lane].used = true;
+                self.lanes[lane].active_slot = slot_b;
+                self.lanes[lane].active_ring = ring_b;
+                self.lanes[lane].tail = words;
+                self.lanes[lane].started = now;
+                self.lanes[lane].port1 = Some(Port1 { start_idx: 1, slot: old_slot, ring: old_ring, tail: old_tail });
+                self.lanes[lane].last_vm = None;
+                self.park_slot(lane, slot_b, Some(job.image.clone()));
+                let announced = self.signals.expect(lane, slot_b, seqno, &job.fence);
+                if let Err(refused) = self.lanes[lane].flying.insert_within_capacity(
+                    0,
+                    Flight { job, slot: slot_b, seqno, announced, started: now },
+                ) {
+                    core::mem::forget(refused);
+                }
+                Ok(())
+            }
+            Err(_) => {
+                if remap && !self.dead {
+                    let _ = self.map_context(which, slot_b, None);
+                    self.park_slot(lane, slot_b, None);
+                }
+                Err(job)
+            }
+        }
+    }
+
     /// Preloads a job of a different context into ELSP Port 1 behind Port 0.
     fn preload_port1(&mut self, lane: usize, job: Job) -> core::result::Result<(), Job> {
         let which = LAYOUTS_WHICH[lane];
@@ -1544,7 +1662,7 @@ impl<'bound> Engine<'bound> {
                 self.map_context(which, slot1, Some(&image))?;
             }
             let settings = if which == Which::Render && image.fresh { Some(self.render_context_settings()?) } else { None };
-            let (words, count, seqno) = self.commands(which, settings, Some(job.batch), true)?;
+            let (words, count, seqno) = self.commands(which, slot1, settings, Some(job.batch), true)?;
             let ring = &self.rings[which as usize];
             for (i, word) in words[..count].iter().enumerate() {
                 io_write!(ring.rings[ring1], [try: i], *word);
@@ -1567,9 +1685,10 @@ impl<'bound> Engine<'bound> {
                 self.lanes[lane].port1 = Some(Port1 { start_idx, slot: slot1, ring: ring1, tail: words });
                 self.lanes[lane].last_vm = Some((vm_key, vm_gen));
                 self.park_slot(lane, slot1, Some(job.image.clone()));
-                let announced = self.signals.expect(lane, seqno, &job.fence);
+                let announced = self.signals.expect(lane, slot1, seqno, &job.fence);
                 if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight {
                     job,
+                    slot: slot1,
                     seqno,
                     announced,
                     started: Instant::now(),
@@ -1634,9 +1753,10 @@ impl<'bound> Engine<'bound> {
                 self.lanes[lane].port1 = None;
                 self.lanes[lane].last_vm = Some((vm_key, vm_gen));
                 self.park_slot(lane, slot, Some(job.image.clone()));
-                let announced = self.signals.expect(lane, seqno, &job.fence);
+                let announced = self.signals.expect(lane, slot, seqno, &job.fence);
                 if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight {
                     job,
+                    slot,
                     seqno,
                     announced,
                     started: Instant::now(),
@@ -1666,9 +1786,10 @@ impl<'bound> Engine<'bound> {
         let which = LAYOUTS_WHICH[lane];
         let depth = 1 + self.lanes[lane].flying.len() + self.lanes[lane].queue.len();
         self.rps.on_busy(&self.bar, depth);
+        let slot = self.lanes[lane].active_slot;
         let vm_key = core::ptr::from_ref(&*job.vm) as usize;
         let tlb_dirty = self.lanes[lane].last_vm != Some((vm_key, job.vm_gen));
-        let (words, count, seqno) = self.commands(which, None, Some(job.batch), tlb_dirty)?;
+        let (words, count, seqno) = self.commands(which, slot, None, Some(job.batch), tlb_dirty)?;
         let at = self.lanes[lane].tail;
         let ring_idx = self.lanes[lane].active_ring;
         let ring = &self.rings[lane];
@@ -1720,7 +1841,7 @@ impl<'bound> Engine<'bound> {
         let mut job = flight.job;
         job.client_busy[lane].fetch_add(elapsed, Relaxed);
         self.engine_busy_ns[lane] = self.engine_busy_ns[lane].saturating_add(elapsed as u64);
-        job.signalled |= flight.announced && !self.signals.forget(lane, flight.seqno);
+        job.signalled |= flight.announced && !self.signals.forget(lane, flight.slot, flight.seqno);
         let ended = self.lanes[lane].flying.is_empty();
         if error.is_some() {
             let mut image = job.image.lock();
@@ -1869,7 +1990,7 @@ impl<'bound> Engine<'bound> {
     /// the engine is about to forget them.
     fn recall(&mut self, lane: usize) {
         while let Some(mut flight) = self.lanes[lane].flying.pop() {
-            flight.job.signalled |= flight.announced && !self.signals.forget(lane, flight.seqno);
+            flight.job.signalled |= flight.announced && !self.signals.forget(lane, flight.slot, flight.seqno);
             // (Either list has room for every job of the engine.)
             if let Err(refused) = self.lanes[lane].queue.insert_within_capacity(0, flight.job) {
                 core::mem::forget(refused);
@@ -1892,7 +2013,7 @@ impl<'bound> Engine<'bound> {
         // (Before the reset below, which leaves the status page saying that
         // everything is done: the interrupt handler must not take this job
         // for one that finished.)
-        flight.job.signalled |= flight.announced && !self.signals.forget(lane, flight.seqno);
+        flight.job.signalled |= flight.announced && !self.signals.forget(lane, flight.slot, flight.seqno);
         flight.announced = false;
         let layout = &LAYOUTS[lane];
         self.hangs += 1;
@@ -2049,8 +2170,8 @@ impl<'bound> Engine<'bound> {
         let ring = &self.rings[which as usize];
         // Most batches finish within tens of microseconds, less than a sleep
         // takes: look without sleeping for that long first.
-        let done = read_poll_timeout_atomic(|| Self::finished(ring, seqno), |&done| done, Delta::from_micros(2), 40)
-            .or_else(|_| read_poll_timeout(|| Self::finished(ring, seqno), |&done| done, Delta::from_micros(50), limit));
+        let done = read_poll_timeout_atomic(|| Self::finished(ring, 0, seqno), |&done| done, Delta::from_micros(2), 40)
+            .or_else(|_| read_poll_timeout(|| Self::finished(ring, 0, seqno), |&done| done, Delta::from_micros(50), limit));
         done.map_err(|_| ETIMEDOUT)?;
         image.fresh = false;
         // The image belongs to its context again, which may free it.
@@ -2067,6 +2188,7 @@ impl<'bound> Engine<'bound> {
     fn commands(
         &mut self,
         which: Which,
+        slot: usize,
         settings: Option<[(u32, u32); 6]>,
         batch: Option<u64>,
         tlb_dirty: bool,
@@ -2075,6 +2197,7 @@ impl<'bound> Engine<'bound> {
         let ring = &mut self.rings[which as usize];
         ring.seqno = ring.seqno.wrapping_add(1);
         let seqno = ring.seqno;
+        ring.slot_seqno[slot] = seqno;
         let mut words = [0u32; JOB_WORDS];
         let mut count = 0;
         let mut emit = |chunk: &[u32]| {
@@ -2155,12 +2278,13 @@ impl<'bound> Engine<'bound> {
         // the batch set in motion has reached memory: the video pipelines
         // work on after the commands that started them are done with, and
         // whoever waits for the job reads the picture next.
+        let seqno_addr = ring.ggtt + ((HWSP_SEQNO + slot) * 4) as u32;
         if which == Which::Render {
-            emit(&[0x20 << 23 | 1 << 22 | 2, ring.ggtt + (HWSP_SEQNO * 4) as u32, 0, seqno]);
+            emit(&[0x20 << 23 | 1 << 22 | 2, seqno_addr, 0, seqno]);
         } else {
             const STORE: u32 = 1 << 14;
             const GLOBAL_ADDRESS: u32 = 1 << 2;
-            emit(&[0x26 << 23 | STORE | 2, (ring.ggtt + (HWSP_SEQNO * 4) as u32) | GLOBAL_ADDRESS, 0, seqno]);
+            emit(&[0x26 << 23 | STORE | 2, seqno_addr | GLOBAL_ADDRESS, 0, seqno]);
         }
         // The job is done: interrupt.
         emit(&[0x02 << 23, 0]);
@@ -2246,7 +2370,7 @@ impl<'bound> Engine<'bound> {
         // state is recorded from) gets the settings every render context
         // must have (see `render_context_settings`).
         let settings = if which == Which::Render && image.fresh { Some(self.render_context_settings()?) } else { None };
-        let (words, count, seqno) = self.commands(which, settings, batch, tlb_dirty)?;
+        let (words, count, seqno) = self.commands(which, slot, settings, batch, tlb_dirty)?;
         let ring = &self.rings[which as usize];
         for (i, word) in words[..count].iter().enumerate() {
             io_write!(ring.rings[ring_idx], [try: i], *word);
@@ -2473,7 +2597,11 @@ impl<'bound> Engine<'bound> {
         for ((layout, ring), lane) in LAYOUTS.iter().zip(&self.rings).zip(&self.lanes) {
             intact &= self.rd(layout.base + RING_HWS_PGA)? == ring.ggtt;
             // (An engine at work has not left its last completion marker yet.)
-            intact &= !lane.flying.is_empty() || io_read!(ring.hwsp, [try: HWSP_SEQNO]) == ring.seqno;
+            if lane.flying.is_empty() {
+                for slot in 0..CONTEXT_SLOTS {
+                    intact &= io_read!(ring.hwsp, [try: HWSP_SEQNO + slot]) == ring.slot_seqno[slot];
+                }
+            }
         }
         if intact { Ok(()) } else { Err(EIO) }
     }
