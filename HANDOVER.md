@@ -1,261 +1,78 @@
-# Handover: Rust GPU driver stack for the Intel N97 (Alder Lake-N)
+# Handover: Pure-Rust Intel Gen12 GPU, Display, and Media Stack (`i915-rs`)
 
-As of 2026-11-27, commit `6d6dfec` on `main`. Nothing is pushed; all work is local commits.
+As of 2026-11-29 on `main` (local commits; no remote configured).
 
-`linux-handover.md` is the original handover from 2026-11-25 (hardware, Proxmox host, how the
-project started). It is out of date on everything below but still right about the machines.
+`linux-handover.md` is the original 2026-11-25 N97/Proxmox bring-up note (historical).
 
 ## 1. What exists
 
-A stack for the N97's iGPU (8086:46d1) with no C GPU driver in the decode, render or encode path:
+A pure-Rust Intel Gen12 (Tiger Lake GT2 & Alder Lake-N) kernel GPU/display/media driver and userspace VA-API stack with zero C GPU driver in the display, 3D, decode, or encode path:
 
 | Layer | Where | State |
 |---|---|---|
-| Kernel driver (Rust, out of tree) | `kernel/i915_rs/` | Render, video and enhancement engines; registers as DRM driver `i915` so Mesa's iris/anv run on it |
-| Kernel tree patch | `kernel/tree/`, applied by `kernel/install.sh` | Rust wrappers the driver needs that Linux 7.3.6 lacks |
-| Userspace decoders | `src/` | H.264, AV1, VP9, HEVC (Main, Main 10) |
-| Userspace encoders | `src/h264enc/`, `src/hevcenc.rs` | H.264 and HEVC, constant quantiser |
-| VA-API driver | `va/` | Decode for all four codecs, encode for H.264 High and HEVC Main, video processing |
-| Sandboxed decode binary | `src/bin/vdec.rs` | Takes H.264, HEVC, AV1 (IVF/OBU), VP9 (IVF) on stdin |
+| Kernel driver (pure Rust) | `kernel/i915_rs/` | `RCS0`, `VCS0`, `VECS0` engines; ELSP dual-port submission; GuC 70.49.4 + HuC 7.9.3 authentication; dynamic RPS with waitboost (`GEN6_RP_MEDIA_IS_GFX`) & RC6; 4-pipe atomic KMS (`eDP-1`, `HDMI-A-1`, USB-C `DP-1`/`DP-2`), 12 universal planes (Primary + YUV/RGB Overlay + Cursor), HW backlight, `I915_COMPONENT_AUDIO`, FBC, VRR, HDR, degamma/CTM/gamma LUTs, dynamic CDCLK, VDSC, TBT; registers as DRM driver `i915` for Mesa Iris (`GL 4.6`) & ANV (`Vulkan 1.4`) |
+| Kernel tree wrappers | `kernel/tree/`, applied by `kernel/install.sh` | Safe Rust wrappers for atomic KMS, syncobj (binary & timeline), dma-fence, huge pages, meminfo, capability, and PCI sleep on Linux 7.3.6 |
+| Userspace decoders | `src/` | H.264, HEVC (Main & Main 10), VP9 (Profile 0), AV1 (8/10-bit), VP8, MPEG-2, JPEG (baseline MFX) |
+| Userspace encoders | `src/h264enc/`, `src/hevcenc.rs`, `src/vp9enc.rs` | VDENC (`EncSliceLP`) for H.264 (CQP/CBR/VBR w/ HuC BRC), HEVC (8/10-bit, B-frames, CQP/CBR/VBR), VP9 (Profile 0 w/ HuC) |
+| VA-API driver | `va/` → `/usr/lib/dri/i915_rs_drv_video.so` (1.4 MB) | All 7 hardware decoders, 3 hardware VDENC encoders (async pipelined), SFC scaling/CSC, zero-copy `vaExportSurfaceHandle` DMA-BUF, Chromium/Brave AV1/VP9/H.264 + `mpv` OpenGL/Vulkan playback |
+| UKI & Secure Boot tooling | `tools/rebuild-uki.sh` | One-command incremental/full build of `7.3.6-safegpu-rust`, stripped + module-signed `.ko.zst`, `ukify` UKI (`/boot/EFI/Linux/i915-rs-7.3.6.efi`), and `sbctl` signing (never touches `cachyos.efi`) |
 
-There is no display support: nothing reaches a monitor without the C i915 driver. That is the
-largest missing piece (section 7).
+## 2. Standing rules
 
-## 2. Standing rules from the user
+- Zero C files in `kernel/i915_rs/`; every `unsafe` block must carry a `// SAFETY:` comment.
+- Always sign custom kernels/UKIs with `sbctl sign -s` and modules with `scripts/sign-file` (Secure Boot stays enabled).
+- Never touch `/boot/EFI/Linux/cachyos.efi`; always write `/boot/EFI/Linux/i915-rs-7.3.6.efi`.
+- Always build `i915_rs.ko` in-tree (`make drivers/gpu/drm/i915_rs/i915_rs.ko`), never `M=`.
+- Keep `drm::DriverInfo::name = c"i915"` (Mesa Iris/ANV) and the `"Intel iHD driver"` prefix in `va/src/lib.rs` `VENDOR` (Chromium/Brave VA-API allowlist).
+- Always compare encoders apples-to-apples (VDENC `-low_power 1` on `iHD` vs VDENC on `i915_rs`, never VDENC vs EU shaders).
 
-- No C in the new driver. `unsafe` only where the kernel's Rust API demands it, each use justified in a comment.
-- Commit after each working step. Work only in VM 104; never touch the Proxmox host except through the power-only API token.
-- Stop and report if the kernel's Rust support lacks something essential that cannot be written as a safe wrapper in a reasonable amount of code. Do not fall back to C.
-- Keep going without waiting for a go-ahead. The VM may be rebooted at any time.
-- Never create websites, claude.ai artifacts or Docs without asking. Write documents as local Markdown.
-- The user dislikes a lecturing tone.
-
-## 3. The dev VM and how to get in
-
-Everything is built and tested on one VM, which has the N97's iGPU passed through whole.
+## 3. Target Bare-Metal Hardware
 
 | | |
 |---|---|
-| VM | Proxmox VM 104 on node `pve`, hostname `rust`, Debian trixie with KDE |
-| Address | `192.168.1.100` |
-| Login | user `jurre`, key `~/.ssh/id_nopass` on the Mac, passwordless `sudo` |
-| Machine | q35 with a virtual IOMMU, 2 virtual CPUs (no AVX, no SHA extensions), about 8 GiB of RAM |
-| GPU | `0000:01:00.0` (8086:46d1), alone in its IOMMU group; a `bochs` virtual display is card 0 |
-| Kernels | stock Debian 6.12 (GRUB's saved default) and the self-built `7.3.6-rust` in `~/kernel/linux-7.3.6` |
-| Proxmox host | `192.168.1.9`; reachable only through a power-only API token |
+| Machine | Fujitsu Lifebook U7311 (`192.168.1.82`), Intel Core i5-1135G7 (Tiger Lake-LP GT2 Iris Xe `8086:9a49` rev 01) |
+| OS | CachyOS Linux, `systemd-boot`, LUKS2 root (Plymouth PIN), Secure Boot ON (`sbctl`), Wayland (`niri`) |
+| Displays tested | `eDP-1` (1920×1080@60) + USB-C TC1 `DP-1` (Dell P3225QE 3840×2160@60) simultaneously |
+| SSH | `ssh -i ~/.ssh/id_nopass jurre@192.168.1.82` (remote login shell is `fish`; wrap scripts in `bash -s`) |
+| Paths on laptop | `~/dev/safeGPU/repo/`, `~/dev/safeGPU/linux-7.3.6/`, `~/dev/safeGPU/rebuild-uki.sh`, `~/dev/safeGPU/bench/` |
+| Extra kernel modules enabled | `CONFIG_BT_HCIVHCI=m` (`/dev/vhci`), `CONFIG_UHID=m` (`/dev/uhid`), `CONFIG_VFIO=m`, `CONFIG_VFIO_IOMMU_TYPE1=m`, `CONFIG_VFIO_PCI=m` |
+| Desktop VA-API env | `LIBVA_DRIVER_NAME=i915_rs` in `~/.config/environment.d/i915-rs.conf` |
 
-```sh
-ssh -i ~/.ssh/id_nopass -o IdentitiesOnly=yes jurre@192.168.1.100
-```
+## 4. Verified Bare-Metal State (`7.3.6-safegpu-rust #18/#19`)
 
-For long commands add `-o ServerAliveInterval=30`.
+- **Boot & Desktop:** Cold boot → Plymouth LUKS PIN → SDDM → Wayland `niri` with `eDP-1` 1080p + `DP-1` 4K@60, GuC 70.49.4 + HuC 7.9.3 authenticated, `sof-hda-dsp` audio, backlight, zero kernel warnings, zero GPU hangs, zero display FIFO underruns.
+- **3D & Vulkan:** Mesa `iris` OpenGL 4.6 + ES 3.2 (Brave WebGL2), Mesa `ANV` Vulkan 1.4.363 (`mpv --vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vaapi` on 8-bit NV12 and 10-bit `P010`).
+- **Browser & Media Playback:**
+  - `mpv` Wayland zero-copy VA-API (`vaapi[nv12]` and `vaapi[p010]`) across H.264, HEVC (8/10-bit), VP9, AV1.
+  - Brave `VaapiVideoDecoder` playing simultaneous H.264 + VP9 + AV1 `<video>` streams on Wayland with zero VA errors (including Chromium's `SliceData`-before-`SliceParameter` AV1 buffer ordering, fixed in `91ebb21`).
+  - Bit-exact MD5 verified against software FFmpeg on all 240 frames of H.264, HEVC (8-bit & 10-bit `P010`), VP9, and AV1 (8-bit & 10-bit `P010`), plus VP8 (bit-exact), MPEG-2 (71.9 dB), and JPEG (72.6 dB).
+- **Suspend/Resume (S0ix `pm_test=devices`):** Suspend downclocks CDCLK to 172.8 MHz (`v=0`); resume re-authenticates GuC/HuC, restores CDCLK 307.2 MHz (`v=1`) + `eDP-1` + `DP-1` in ~113 ms with zero warnings, followed by passing AV1 decode and VP9 HuC encode.
+- **Idle Power / RC6:** GPU idles at **100 MHz** with **99.7% RC6 residency** (`1994 ms / 2000 ms`) and reaches Package C8 with dual monitors active.
+- **Module Unbind:** `DualPipeKms::shutdown()` calls `drm_client_dev_unregister()` before `device_unbind_cleanup` (`#19`, `14a3293`) to avoid `dma_unmap_sg_attrs(NULL)` oops on `rmmod i915_rs`.
 
-**Booting the right kernel.** The Rust driver needs the `7.3.6-rust` kernel, through the GRUB
-entry `rust-pt`. It is not the default, so after any plain reboot or reset:
+### 1080p Codec Benchmarks on U7311 (240 frames, identical clips in `~/dev/safeGPU/bench/`)
 
-```sh
-sudo grub-reboot rust-pt && sudo systemctl reboot     # then wait about 80 s
-uname -rv                                             # 7.3.6-rust #13
-sudo ~/i915-rs/tools/kernel-setup.sh 0000:01:00.0   # bind the Rust driver
-```
+| Workload | Stock `i915` + `iHD` | Stock `i915` + `i915_rs` | **`i915_rs.ko #18` + `i915_rs`** |
+|---|---:|---:|---:|
+| DEC H.264 (GPU-only / `+hwdownload`) | 593.6 / 477.7 fps | 830.1 / 614.6 fps | **822.6 / 625.6 fps** |
+| DEC HEVC (GPU-only / `+hwdownload`) | 1061.1 / 475.9 fps | 1326.7 / 761.2 fps | **1346.2 / 745.2 fps** |
+| DEC VP9 (GPU-only / `+hwdownload`) | 1318.4 / 461.6 fps | 1680.1 / 778.4 fps | **1692.6 / 810.1 fps** |
+| DEC AV1 (GPU-only / `+hwdownload`) | 832.9 / 460.3 fps | 1192.5 / 640.7 fps | **1175.7 / 653.6 fps** |
+| DEC VP8 (GPU-only / `+hwdownload`) | 1084.7 / 564.7 fps | 1553.2 / 1026.3 fps | **1589.3 / 1009.3 fps** |
+| DEC MPEG-2 (GPU-only / `+hwdownload`) | 966.8 / 499.9 fps | 1261.6 / 718.8 fps | **1184.0 / 714.4 fps** |
+| DEC MJPEG (GPU-only / `+hwdownload`) | 922.7 / 241.3 fps | 1161.6 / 960.3 fps | **1164.6 / 940.6 fps** |
+| ENC H.264 VDENC (`-qp 24 -bf 0`, `-low_power 1`) | 298.1 fps | 325.8 fps | **278–314 fps** (PL1/PL2) |
+| ENC HEVC VDENC (`-qp 26 -bf 0`, `-low_power 1`) | 359.8 fps | 407.6 fps | **410.9 fps** |
+| ENC VP9 VDENC (`-low_power 1`, HuC) | *(HuC off on stock)* | *(HuC off on stock)* | **185.6 fps** |
 
-**If the VM stops answering** (a hang, or a real suspend that never wakes), reset it through
-Proxmox. The token is in `~/.config/rust-intel-i915/pve.env` on the Mac (`PVE_HOST`, `PVE_VMID`,
-`PVE_TOKEN`); it can stop, start and reset the VM and nothing else. Do not log in to the host.
+*Benchmark honesty notes:*
+- On short 240-frame GPU-only runs (~200–300 ms), roughly half of the ~1.3–1.4× lead over `iHD` is faster process/library startup (1.4 MB Rust vs 42 MB C++ `iHD`); true steady-state GPU-only lead is ~1.15–1.25× (verified on `i915_rs` via 960f − 240f delta: 1130 fps AV1, 1995 fps VP9).
+- On `+hwdownload` (1.3–3.9×), the steady-state win is real: direct SIMD Y-tile → NV12 detile out of mapped GPU BOs.
+- Kernel-to-kernel (`i915_rs.ko` vs stock `i915` with the same `i915_rs` VA driver) is within ~1% across decode and HEVC encode.
 
-```sh
-set -a; . ~/.config/rust-intel-i915/pve.env; set +a
-curl -sk -X POST -H "Authorization: PVEAPIToken=$PVE_TOKEN" \
-  "https://$PVE_HOST:8006/api2/json/nodes/pve/qemu/$PVE_VMID/status/reset"
-```
+## 5. Known Notes & Remaining Optional Work
 
-After a reset it comes up on the stock kernel with the C i915 driver; boot `rust-pt` as above.
-
-**On the VM**
-
-| Path | What |
-|---|---|
-| `~/i915-rs` | The synced source tree and its `target/` |
-| `~/kernel/linux-7.3.6` | The kernel tree the driver and the tree patch are built in |
-| `~/modinst.sh` | Installs the freshly built module and rebinds; prints the render node |
-| `~/glmark.sh`, `~/vkshot.sh NAME ENV=..` | glmark2 and vkcube under a headless Weston (screenshots in `/tmp`) |
-| `~/clips`, `~/conformance`, `~/av1vec`, `~/vp9vec`, `~/hevcvec`, `~/hevc10` | Test and benchmark streams |
-| `~/enc`, `~/vp9`, `~/hevc` | Scratch from the capture work (inputs, reference streams) |
-| `~/players/fastiplayer` | The video player used for the playback CPU measurements |
-
-The reference Intel stack (C i915, iHD, Mesa) is installed too, which is what the comparisons and
-captures run against: `sudo tools/kernel-setup.sh 0000:01:00.0 --release` hands the GPU to i915.
-
-## 4. How to work on it
-
-Source lives on the Mac in this directory. Build and test happen on the VM.
-
-```sh
-# Sync and build (the crate is Linux-only; macOS diagnostics are noise)
-rsync -az --exclude target --exclude .git --exclude captures \
-  -e "ssh -i ~/.ssh/id_nopass -o IdentitiesOnly=yes" ./ jurre@192.168.1.100:i915-rs/
-ssh -i ~/.ssh/id_nopass -o IdentitiesOnly=yes jurre@192.168.1.100
-cd ~/i915-rs && ~/.cargo/bin/cargo build --release --all-targets --features replay
-~/.cargo/bin/cargo build --release -p i915-rs-va
-```
-
-`captures/` is excluded from the rsync; new test clips have to be copied both ways by hand.
-
-### Kernel driver
-
-```sh
-export PATH=$HOME/.cargo/bin:$PATH          # without this make picks a rustc that fails on "jump-tables"
-cp ~/i915-rs/kernel/i915_rs/*.rs ~/kernel/linux-7.3.6/drivers/gpu/drm/i915_rs/
-cd ~/kernel/linux-7.3.6 && make LLVM=1 -j3 M=drivers/gpu/drm/i915_rs modules
-~/modinst.sh                                # installs the module, rebinds, prints the render node
-```
-
-A module-only rebuild is enough unless `kernel/tree/`, `kernel/install.sh` or `kernel/i915_rs_drm.h`
-changed. Then: `sh kernel/install.sh ~/kernel/linux-7.3.6`, `make LLVM=1 -j3` (about 2 minutes),
-`sudo env PATH=$HOME/.cargo/bin:$PATH make LLVM=1 modules_install install`, `sudo grub-reboot rust-pt`, reboot.
-The VM currently runs kernel build #13.
-
-- `sudo tools/kernel-setup.sh 0000:01:00.0` binds the Rust driver; `--release` gives the GPU back to i915; `--node` prints the render node.
-- Boot the `rust-pt` GRUB entry (`iommu.passthrough=1`). The plain entry hits a QEMU vIOMMU fault on large or churning mappings that looks like GPU hangs.
-- After a rebind the node can be `renderD129`. `sudo systemctl restart sddm` and rebind to get `renderD128` back (some tools only probe that one).
-- After a Proxmox reset the VM boots the stock 6.12 kernel; `sudo grub-reboot rust-pt` and reboot again.
-
-### Checks
-
-| What | Command (on the VM, in `~/i915-rs`, `N` = render node) |
-|---|---|
-| All tests | `VDEC_DEVICE=$N cargo test --release --features replay --no-fail-fast` (65 pass) |
-| H.264 conformance | `VDEC_DEVICE=$N tools/conformance.sh target/release/examples/decode ~/conformance` |
-| AV1 vectors | `VDEC_DEVICE=$N tools/av1-vectors.sh target/release/examples/decode ~/av1vec` |
-| VP9 vectors | `VDEC_DEVICE=$N tools/vp9-vectors.sh target/release/examples/decode ~/vp9vec` |
-| HEVC conformance | `VDEC_DEVICE=$N tools/hevc-conformance.sh target/release/examples/decode ~/hevcvec` |
-| Any codec through VA | `tools/va-vectors.sh $N DIR [PATTERN [p010le]]` |
-| Encoders through VA | `tools/va-encode-check.sh $N ~/clips/p1080.mp4` |
-| Kernel ioctl fuzz | `python3 tools/ioctl-fuzz.py $N SECONDS [SEED]` |
-| Hang recovery | `python3 tools/hang.py $N` (fence signals after about 2.1 s) |
-| Priorities | `python3 tools/priority.py $N` |
-| HEVC parser fuzz | `python3 tools/hevc-fuzz.py target/release/examples/decode 400 STREAMS...` |
-| Idle power state | `python3 tools/c6.py $N 3` |
-| Benchmarks against i915 | `tools/compare.sh 0000:01:00.0 ~/clips`, `tools/precise.sh 0000:01:00.0 ~/clips` |
-| Suspend/resume | `echo devices \| sudo tee /sys/power/pm_test`, then `echo freeze \| sudo tee /sys/power/state` |
-
-Do not test a real suspend in the VM: `rtcwake -m freeze` hangs it even on the stock kernel with
-i915, and it then needs a Proxmox reset.
-
-### Learning a command layout
-
-Everything hardware-facing was derived the same way: run the reference driver (iHD) under the C
-i915 driver with `tools/ihd-dump` preloaded (`tools/capture.sh` shows how), dump its batches, and
-compare word for word with ours. `LIBVA_TRACE=/tmp/vatrace` shows the VA parameters ffmpeg passes.
-For the encoders, sweeps over quantiser and size showed which words vary; the scripts used are in
-`tools/capture-analysis/` as they were run (rough, with paths of the VM's `~/enc` in them): `an.py`
-and `full.py` parse a capture, `sweep.py` and `sweep_hevc.py` run the sweeps, `cmpenc.py` compares
-our traced commands with a capture.
-
-## 5. Verified state
-
-All on the Rust kernel driver, last full run on the final commit.
-
-**Decode, our parsers (`examples/decode`, `vdec`), against ffmpeg software decode**
-
-| Codec | Result |
-|---|---|
-| H.264 | 130 ok, 3 unsupported, 1 failed (unchanged for a long time) |
-| AV1 | 130 of 130 |
-| VP9 profile 0 | 215 of 215; 11 streams of other profiles refused |
-| HEVC Main and Main 10 | 174 of 186; 12 refused (range extensions, two with pictures taller than 8192) |
-
-**Decode through VA with ffmpeg:** H.264 and AV1 clips bit-exact; VP9 187 of 215 (the rest are
-frames under 16 pixels, which ffmpeg does not give to hardware); HEVC 8-bit 148 of 149 (the one,
-`CONFWIN_A`, matches what iHD gives through ffmpeg); HEVC 10-bit 11 of 11 compared in P010.
-
-**Encode through VA with ffmpeg, against the same run on iHD:** for both H.264 and HEVC, 42 of 49
-size and quantiser combinations give identical decoded pictures. The 7 that differ are the one
-size that is not whole blocks (418x254), where our edge padding differs.
-
-**Speed (decode with read-back unless noted)**
-
-| | fps |
-|---|---|
-| H.264 1080p / 4K | 705 / 229 |
-| AV1 1080p / 4K | 783 / 198 |
-| VP9 1080p / 4K | about 1480 / 342 |
-| HEVC 1080p / 4K / 4K 10-bit | 1200 / 314 / 139 |
-| H.264 encode 1080p / 4K (standalone) | about 200 / 50 |
-| H.264, HEVC encode 1080p through ffmpeg | about 120 / 125 |
-| glmark2 score | about 5800 (i915: about 5350) |
-
-Against the C i915 driver on the same VM and userspace, the Rust driver was level or ahead on every
-decode and render measurement at the last comparison (commit `292959b`).
-
-## 6. Things that are easy to get wrong
-
-- **Job completion on media engines is a flush with a post-sync store**, not a plain store. With a
-  plain store, waiters were told a picture was done before the pipeline had written it; HEVC output
-  was wrong in about 5 of 149 streams per run (`81e5b8f`).
-- **Stale interrupts must be cleared when interrupts are enabled**, or a rebind can leave the driver
-  with none and jobs complete only through 100 ms polling (`292959b`).
-- **Fences are per context and engine**, because priorities let an engine finish jobs out of
-  submission order. A fence's number carries the job number and the engine (`engine::job_of`).
-- **The hard interrupt handler signals fences; the thread does the bookkeeping.** A buffer whose
-  close is pending gives way at once to a buffer bound over it, because a client can learn a job is
-  done before the bookkeeping has (`98dabdd`).
-- **CPU reads of a buffer wait only for the batch that writes it**, not for later batches that read
-  it as a reference. Getting this wrong puts decode and read-back back in sequence (`bbeb99e`).
-- **VP9:** a frame loop filter level of zero switches the filter off whatever the per-segment levels
-  say; `show_existing_frame` does not change what the next frame relates to; the segment map is
-  cleared on intra and error-resilient frames.
-- **HEVC:** the slice state's collocated field is the picture's place among the eight references,
-  not its index in the list; a changed SPS starts a new sequence as ffmpeg takes it.
-- **Encoders:** slice headers go in byte-aligned and already escaped, with the skip count covering
-  the whole header. For H.264 the start code's first zero byte is inserted separately.
-- **The ioctl fuzzer must size its buffers for what it claims** (it once corrupted its own heap).
-- **The VM's CPU has no SHA extensions:** piping 4K output through `sha256sum` takes about 14 s per
-  300 frames. Use `md5sum` or compare files.
-
-## 7. Open items
-
-In the order I would take them.
-
-1. **Display (modesetting).** The kernel's Rust support has no KMS layer at all, so this starts with
-   writing those wrappers in the kernel tree (several hundred lines of unsafe glue). This is the
-   "stop and report" case; the user said to do HDMI later. Both HDMI outputs on the box read as
-   disconnected, so without a monitor a picture can only be checked by pipe CRC against i915.
-2. **Bare-metal bring-up on the Fujitsu.** Needed for a real suspend/resume test and for measuring
-   power in watts. Suspend/resume is implemented and passes the device-level test only.
-3. **Bitrate control for the encoders.** Needs GuC and HuC loaded, which is not started: it means
-   replicating GuC's boot data structure (ADS) exactly. The kernel has `firmware.rs`; firmware files
-   are in `/lib/firmware/i915` (`adlp_guc_70.bin`, `tgl_huc.bin`). The user was asked whether to do
-   this and has not answered.
-4. **Encoder gaps.** No B-frames, one reference, one slice, 8-bit only. HEVC has no standalone
-   header writer (VA only) and accepts only ffmpeg's block-size choices. Frame upload copies and
-   tiles on the CPU; a tiled write path like the read path's `scatter` would speed it up.
-5. **Decoder gaps.** HEVC pictures larger than 8192 and range-extension profiles are refused; VP9
-   profiles 1 to 3 are refused (this hardware does not decode them). The HEVC stream decoder has no
-   output back-pressure like the H.264 and AV1 ones (`MAX_READY`).
-6. **Kernel driver.** No preemption: a higher-priority job passes waiting jobs but not ones already
-   in an engine's ring (up to 16). A client with many descriptors can still delay others by hanging
-   three batches on each. Some allocations happen under the engine lock. The interrupt thread costs
-   2 to 3 ms/s during playback (i915 does the same work in softirq context).
-
-## 8. Where things are
-
-| Path | What |
-|---|---|
-| `kernel/i915_rs/engine.rs` | Engines, scheduling, interrupts, power, reset, suspend |
-| `kernel/i915_rs/file.rs` | The i915 ioctl interface |
-| `kernel/i915_rs/vm.rs`, `gem.rs` | Address spaces, buffers, memory budget |
-| `src/drm.rs`, `src/batch.rs` | Userspace side: buffers, pool, submission, pipelining |
-| `src/decoder.rs`, `src/av1dec.rs`, `src/vp9dec.rs`, `src/hevcstream.rs` | Stream decoders |
-| `src/hevcdec.rs` | HEVC hardware layer (stateless; used by the stream decoder and VA) |
-| `src/mfx.rs`, `src/avp.rs`, `src/hcp.rs` | Command builders: H.264, AV1, VP9 and HEVC |
-| `src/h264enc/`, `src/hevcenc.rs`, `src/hevcenc_tables.rs` | Encoders and their tuning tables |
-| `va/src/driver.rs`, `va/src/lib.rs` | VA driver state and C boundary |
-| `va/src/{av1,vp9,hevc,enc}.rs` | VA parameter structures, hand-written where the generated bindings lack them |
-
-Test data on the VM: `~/conformance` (H.264), `~/av1vec`, `~/vp9vec`, `~/hevcvec`, `~/hevc10`
-(links to the 10-bit HEVC streams), `~/clips` (benchmark clips). The VP9 and HEVC sets come from
-`rsync://fate-suite.ffmpeg.org/fate-suite/{vp9-test-vectors,hevc-conformance}/`.
-
-The agent memory directory (`~/.claude/projects/-Users-user-dev-rust-intel-i915/memory/`) holds the
-VM access details and the standing preferences.
+- **`BCS0` / `DRM_I915_QUERY_MEMORY_REGIONS`:** Reverted in `99be735` because the combined `372d0ba` commit caused plain `Xorg` to stall in post-batch `PIPE_CONTROL` on `AUX_CCS_E` surfaces (while `INTEL_DEBUG=noccs` worked). Neither Mesa `iris`, Vulkan `ANV`, nor `i915-rs` VA-API needs `BCS0` on Tiger Lake. With `#19`'s `rmmod` fix, `BCS0` and `DRM_I915_QUERY_MEMORY_REGIONS` can be bisected cleanly if `iHD` compatibility on `i915_rs.ko` is ever desired.
+- **Hardware watchdog coverage:** `RING_WATCHDOG_CONTROL = 1` now runs *after* the post-batch `PIPE_CONTROL` flush (`99be735`), preventing silent `drm_atomic_helper_wait_for_fences` deadlocks.
+- **Display DMC / Package C9–C10:** `DC_STATE_EN` is intentionally kept off (no DMC firmware loaded), so dual-monitor idle stops at Package C8 while GPU RC6 hits 99.7%.
+- **Chromium Wayland WebCodecs NV12 GMB:** Our `VaapiVideoEncodeAccelerator` H.264 High VBR path initializes cleanly to `kEncoding` in Brave, but Chromium's Wayland Ozone `gbm_pixmap_wayland.cc` currently rejects NV12 `Scanout|Texturing|CpuRead` GBM allocation upstream.
