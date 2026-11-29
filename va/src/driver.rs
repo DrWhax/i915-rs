@@ -194,10 +194,10 @@ pub struct Image {
     pub height: u32,
 }
 
-/// One slice parameter buffer with the data buffer that followed it.
+/// One slice parameter buffer with its associated slice data buffer.
 struct SliceBatch {
     parameters: Vec<u8>,
-    data: Option<Vec<u8>>,
+    data: Option<Rc<[u8]>>,
 }
 
 /// A video processing job: which surface to read, and how much of it.
@@ -312,6 +312,9 @@ struct Picture {
     huffman: Option<Vec<u8>>,
     probability: Option<Vec<u8>>,
     slices: Vec<SliceBatch>,
+    /// Slice data submitted ahead of one or more `VASliceParameterBufferType`
+    /// buffers (as Chromium's AV1 `VaapiVideoDecoder` does).
+    pending_slice_data: Option<Rc<[u8]>>,
     /// For encoding: the buffers of the picture in the order given, by kind.
     encode: bool,
     /// Coded picture dimensions announced by `vaCreateContext` or the sequence
@@ -610,13 +613,18 @@ impl Driver {
                     if picture.slices.len() >= MAX_SLICES {
                         return Err(ffi::VA_STATUS_ERROR_MAX_NUM_EXCEEDED);
                     }
-                    picture.slices.push(SliceBatch { parameters: bytes, data: None });
+                    let data = picture.pending_slice_data.clone();
+                    picture.slices.push(SliceBatch { parameters: bytes, data });
                 }
                 ffi::VABufferType_VASliceDataBufferType => {
-                    // Belongs to the slice parameters sent just before it.
-                    match picture.slices.last_mut() {
-                        Some(batch) if batch.data.is_none() => batch.data = Some(bytes),
-                        _ => return Err(ffi::VA_STATUS_ERROR_INVALID_BUFFER),
+                    let shared: Rc<[u8]> = Rc::from(bytes);
+                    // Classic VA-API order: `SliceData` follows `SliceParameter`.
+                    // Chromium AV1 order: `SliceData` precedes one or more `SliceParameter`s.
+                    if let Some(batch) = picture.slices.last_mut().filter(|b| b.data.is_none()) {
+                        batch.data = Some(shared);
+                        picture.pending_slice_data = None;
+                    } else {
+                        picture.pending_slice_data = Some(shared);
                     }
                 }
                 _ => return Err(ffi::VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE),
