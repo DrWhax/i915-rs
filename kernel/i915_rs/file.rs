@@ -195,11 +195,14 @@ fn class(number: u16) -> Result<Which> {
 }
 
 impl File {
-    /// Takes `bo` away from the GPU in this client's address space.
-    pub(crate) fn unbind(&self, bo: &Bo) {
-        if let Some(vm) = &self.state.lock().vm {
+    /// Takes `bo` away from the GPU in this client's address space, returning
+    /// the VM if one exists so the caller can trigger an idle TLB flush / reap.
+    pub(crate) fn unbind(&self, bo: &Bo) -> Option<Arc<Mutex<Vm>>> {
+        let vm = self.state.lock().vm.clone();
+        if let Some(ref vm) = vm {
             vm.lock().close(bo);
         }
+        vm
     }
 
     pub(crate) fn getparam(
@@ -335,6 +338,9 @@ impl File {
     ) -> Result<u32> {
         // Every kind of mapping asked for is served by the same cached one.
         let bo = Bo::lookup_handle(file, req.handle)?;
+        if bo.is_purged() {
+            return Err(EINVAL);
+        }
         req.offset = bo.create_mmap_offset()?;
         Ok(0)
     }
@@ -731,6 +737,9 @@ impl File {
             let mut vm = vm.lock();
             for (i, &(handle, address, _)) in wanted.iter().enumerate() {
                 let bo = Bo::lookup_handle(file, handle)?;
+                if bo.is_purged() {
+                    return Err(EINVAL);
+                }
                 if i == batch && bo.is_dumb() {
                     return Err(ENOENT);
                 }
@@ -875,14 +884,35 @@ impl File {
 
     pub(crate) fn madvise(
         _dev: &I915RsDevice<Registered>,
-        _reg: &RegData<'_>,
+        reg: &RegData<'_>,
         req: &mut uapi::drm_i915_gem_madvise,
         file: &DrmFile,
     ) -> Result<u32> {
-        // Buffers are never purged, whatever the client says it needs.
-        Bo::lookup_handle(file, req.handle)?;
-        req.retained = 1;
-        Ok(0)
+        let bo = Bo::lookup_handle(file, req.handle)?;
+        match req.madv {
+            uapi::I915_MADV_DONTNEED => {
+                let retained = bo.set_dontneed();
+                if retained && !bo.is_dumb() {
+                    if !fence::busy(&*bo) {
+                        if let Some(vm) = file.inner().unbind(&bo) {
+                            crate::engine::with_engine(&reg.engine, |e| e.reap_vm(&vm));
+                        }
+                    }
+                    reg.purge_pool.lock().push(bo);
+                }
+                req.retained = u32::from(retained);
+                Ok(0)
+            }
+            uapi::I915_MADV_WILLNEED => {
+                let retained = bo.set_willneed();
+                if retained {
+                    reg.purge_pool.lock().remove(&bo);
+                }
+                req.retained = u32::from(retained);
+                Ok(0)
+            }
+            _ => Err(EINVAL),
+        }
     }
 
     pub(crate) fn get_tiling(

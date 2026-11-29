@@ -1986,6 +1986,25 @@ impl<'bound> Engine<'bound> {
         true
     }
 
+    /// Releases retired buffers of `vm` right away if all engines are idle
+    /// (after invalidating GPU TLBs), or queues `vm` for the next idle reap.
+    pub(crate) fn reap_vm(&mut self, vm: &Arc<Mutex<Vm>>) {
+        if self.dead || self.asleep {
+            return;
+        }
+        if self.lanes.iter().all(|lane| lane.flying.is_empty()) {
+            let mut v = vm.lock();
+            if v.has_retired() && self.flush_used().is_ok() {
+                v.reap();
+            }
+            v.reaped();
+            drop(v);
+            self.rest();
+        } else if vm.lock().mark_reap() && self.reap.push_within_capacity(vm.clone()).is_err() {
+            vm.lock().reaped();
+        }
+    }
+
     /// Puts the jobs in flight back at the head of the queue, in order:
     /// the engine is about to forget them.
     fn recall(&mut self, lane: usize) {

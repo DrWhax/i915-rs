@@ -113,6 +113,9 @@ grep -q drm_show_fdinfo "$tree/rust/kernel/drm/gem/mod.rs" ||
 sed -i 's|^        gem_prime_import_sg_table: Some(bindings::drm_gem_shmem_prime_import_sg_table),|        gem_prime_import_sg_table: None,|; s|^        dumb_create: Some(bindings::drm_gem_shmem_dumb_create),|        dumb_create: None,|' "$tree/rust/kernel/drm/gem/shmem.rs"
 grep -q "dumb_create: Some\|import_sg_table: Some" "$tree/rust/kernel/drm/gem/shmem.rs" &&
   { echo "could not patch the kernel's Rust GEM support" >&2; exit 1; }
+# Make SGTableMap::drop() safe if the shrinker already purged and freed `shmem->sgt`.
+grep -q "sgt.is_null()" "$tree/rust/kernel/drm/gem/shmem.rs" ||
+  sed -i 's|unsafe { bindings::__drm_gem_shmem_free_sgt_locked(obj.as_raw_shmem()) };|unsafe { let s = obj.as_raw_shmem(); if !(*s).sgt.is_null() { bindings::__drm_gem_shmem_free_sgt_locked(s); } };|' "$tree/rust/kernel/drm/gem/shmem.rs"
 # Mappings of buffers get addresses at which huge pages can be mapped as
 # such, as every C driver's do (DEFINE_DRM_GEM_FOPS): without it each 4 KiB
 # of a buffer costs a page fault when it is first touched.

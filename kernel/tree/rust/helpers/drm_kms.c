@@ -14,6 +14,7 @@
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_modeset_helper_vtables.h>
@@ -24,6 +25,9 @@
 #include <drm/clients/drm_client_setup.h>
 #include <linux/backlight.h>
 #include <linux/device.h>
+#include <linux/dma-resv.h>
+#include <linux/pagemap.h>
+#include <linux/shmem_fs.h>
 #include <linux/shrinker.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
@@ -245,6 +249,106 @@ __rust_helper void rust_helper_drm_telemetry_unregister(void *handle)
 		return;
 	sysfs_remove_group(&g->kdev->kobj, &g->group);
 	kfree(g);
+}
+
+/*
+ * Memory-pressure shrinker and non-blocking GEM shmem purge helper.
+ */
+typedef unsigned long (*rust_shrinker_count_fn)(void *ctx);
+typedef unsigned long (*rust_shrinker_scan_fn)(void *ctx, unsigned long nr_to_scan);
+
+struct rust_shrinker_ctx {
+	struct shrinker *shrinker;
+	void *ctx;
+	rust_shrinker_count_fn count_fn;
+	rust_shrinker_scan_fn scan_fn;
+};
+
+static unsigned long rust_shrinker_count(struct shrinker *s,
+					 struct shrink_control *sc)
+{
+	struct rust_shrinker_ctx *rc = s->private_data;
+
+	return rc->count_fn(rc->ctx);
+}
+
+static unsigned long rust_shrinker_scan(struct shrinker *s,
+					struct shrink_control *sc)
+{
+	struct rust_shrinker_ctx *rc = s->private_data;
+
+	return rc->scan_fn(rc->ctx, sc->nr_to_scan);
+}
+
+__rust_helper void *rust_helper_drm_shrinker_register(void *ctx,
+						      rust_shrinker_count_fn count_fn,
+						      rust_shrinker_scan_fn scan_fn)
+{
+	struct rust_shrinker_ctx *rc;
+	struct shrinker *s;
+
+	if (!count_fn || !scan_fn)
+		return NULL;
+	rc = kzalloc(sizeof(*rc), GFP_KERNEL);
+	if (!rc)
+		return NULL;
+	s = shrinker_alloc(0, "drm-i915_rs");
+	if (!s) {
+		kfree(rc);
+		return NULL;
+	}
+	rc->shrinker = s;
+	rc->ctx = ctx;
+	rc->count_fn = count_fn;
+	rc->scan_fn = scan_fn;
+	s->count_objects = rust_shrinker_count;
+	s->scan_objects = rust_shrinker_scan;
+	s->private_data = rc;
+	shrinker_register(s);
+	return rc;
+}
+
+__rust_helper void rust_helper_drm_shrinker_unregister(void *handle)
+{
+	struct rust_shrinker_ctx *rc = handle;
+
+	if (!rc)
+		return;
+	shrinker_free(rc->shrinker);
+	kfree(rc);
+}
+
+__rust_helper unsigned long rust_helper_drm_gem_shmem_try_purge(struct drm_gem_object *obj)
+{
+	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
+	unsigned long pages = 0;
+
+	if (!obj || !dma_resv_trylock(obj->resv))
+		return 0;
+	if (!obj->dma_buf && !drm_gem_is_imported(obj) &&
+	    !refcount_read(&shmem->pages_pin_count) &&
+	    !refcount_read(&shmem->vmap_use_count) &&
+	    dma_resv_test_signaled(obj->resv, DMA_RESV_USAGE_BOOKKEEP)) {
+		if (shmem->sgt && shmem->pages &&
+		    refcount_read(&shmem->pages_use_count) == 1) {
+			shmem->madv = 1;
+			drm_gem_shmem_purge_locked(shmem);
+			pages = obj->size >> PAGE_SHIFT;
+		} else if (!shmem->sgt && !shmem->pages &&
+			   !refcount_read(&shmem->pages_use_count) &&
+			   obj->filp) {
+			shmem->madv = -1;
+			drm_vma_node_unmap(&obj->vma_node,
+					   obj->dev->anon_inode->i_mapping);
+			drm_gem_free_mmap_offset(obj);
+			shmem_truncate_range(file_inode(obj->filp), 0, (loff_t)-1);
+			invalidate_mapping_pages(file_inode(obj->filp)->i_mapping,
+						 0, (loff_t)-1);
+			pages = obj->size >> PAGE_SHIFT;
+		}
+	}
+	dma_resv_unlock(obj->resv);
+	return pages;
 }
 
 #endif /* CONFIG_DRM */

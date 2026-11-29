@@ -1680,3 +1680,52 @@ impl Drop for TelemetrySysfs {
         }
     }
 }
+
+/// RAII handle for a kernel MM shrinker registered by a DRM driver.
+pub struct Shrinker {
+    handle: *mut c_void,
+}
+
+// SAFETY: `shrinker_free` synchronously waits for all active reclaim callbacks
+// before returning on drop.
+unsafe impl Send for Shrinker {}
+// SAFETY: as above.
+unsafe impl Sync for Shrinker {}
+
+impl Shrinker {
+    /// Registers a kernel memory-pressure shrinker.
+    ///
+    /// # Safety
+    /// `ctx` must remain valid for all calls to `count_fn` and `scan_fn` until
+    /// this `Shrinker` is dropped.
+    pub unsafe fn register(
+        ctx: *mut c_void,
+        count_fn: unsafe extern "C" fn(*mut c_void) -> core::ffi::c_ulong,
+        scan_fn: unsafe extern "C" fn(*mut c_void, core::ffi::c_ulong) -> core::ffi::c_ulong,
+    ) -> Option<Self> {
+        // SAFETY: caller upholds `ctx` lifetime invariant.
+        let handle = unsafe { bindings::drm_shrinker_register(ctx, Some(count_fn), Some(scan_fn)) };
+        (!handle.is_null()).then_some(Self { handle })
+    }
+}
+
+impl Drop for Shrinker {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` was created by `drm_shrinker_register` and freed once.
+            unsafe { bindings::drm_shrinker_unregister(self.handle) };
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+/// Non-blocking attempt to purge an idle, unpinned, non-exported `drm_gem_shmem_object`.
+/// Returns the number of pages freed (0 if busy, pinned, exported, or already purged).
+///
+/// # Safety
+/// `obj` must point to a valid `struct drm_gem_object` backed by `drm_gem_shmem_object`
+/// that has no GPU page table mappings pointing to its pages.
+pub unsafe fn shmem_try_purge(obj: *mut bindings::drm_gem_object) -> usize {
+    // SAFETY: caller upholds validity and GPU-unmapped invariants.
+    unsafe { bindings::drm_gem_shmem_try_purge(obj) as usize }
+}

@@ -120,8 +120,30 @@ impl Table {
     }
 }
 
+/// Holds an `ARef<Bo>` while its pages are referenced by a PPGTT or awaiting
+/// TLB invalidation in `Vm::retired`, keeping `BoData::gpu_refs` > 0 so the
+/// memory-pressure shrinker never purges GPU-reachable pages.
+struct GpuPinned(ARef<Bo>);
+
+impl GpuPinned {
+    fn new(bo: ARef<Bo>) -> Self {
+        bo.inc_gpu_ref();
+        Self(bo)
+    }
+
+    fn size(&self) -> usize {
+        self.0.size()
+    }
+}
+
+impl Drop for GpuPinned {
+    fn drop(&mut self) {
+        self.0.dec_gpu_ref();
+    }
+}
+
 struct Binding {
-    bo: ARef<Bo>,
+    bo: GpuPinned,
     /// First address and number of pages, when bound.
     at: Option<(u64, u64)>,
 }
@@ -145,7 +167,7 @@ pub(crate) struct Vm {
     by_end: RBTree<u64, (u64, usize)>,
     count: usize,
     tables: usize,
-    retired: KVec<ARef<Bo>>,
+    retired: KVec<GpuPinned>,
     /// Jobs accepted for this address space, and how many of them are done.
     submitted: u64,
     completed: u64,
@@ -274,6 +296,9 @@ impl Vm {
         if address % PAGE as u64 != 0 || pages == 0 || end > VA_SIZE {
             return Err(EINVAL);
         }
+        if bo.is_purged() {
+            return Err(EINVAL);
+        }
         // The client uses the buffer (again, perhaps through another
         // handle): a pending close no longer applies.
         let this_key = key(bo);
@@ -297,7 +322,14 @@ impl Vm {
                 // Room to retire every buffer later without allocating.
                 self.retired.reserve(self.count + 1, GFP_KERNEL)?;
                 self.closing.reserve(self.count + 1, GFP_KERNEL)?;
-                self.bound.try_create_and_insert(this_key, Binding { bo: bo.clone(), at: None }, GFP_KERNEL)?;
+                self.bound
+                    .try_create_and_insert(this_key, Binding { bo: GpuPinned::new(bo.clone()), at: None }, GFP_KERNEL)?;
+                // Re-check after incrementing `gpu_refs` so a concurrent shrinker
+                // cannot have transitioned `bo` to PURGING/PURGED in between.
+                if bo.is_purged() {
+                    self.bound.remove(&this_key);
+                    return Err(EINVAL);
+                }
                 self.count += 1;
             }
         }
@@ -484,6 +516,14 @@ impl Vm {
     pub(crate) fn wants_reap(&mut self) -> bool {
         let crowded = self.retired.len() >= 64 || self.retired_pages >= (64 << 20) / PAGE;
         let ask = crowded && !self.listed;
+        self.listed |= ask;
+        ask
+    }
+
+    /// True, once, if this address space has any retired buffers waiting for TLB
+    /// invalidation and is not already queued on the engine's reap list.
+    pub(crate) fn mark_reap(&mut self) -> bool {
+        let ask = !self.retired.is_empty() && !self.listed;
         self.listed |= ask;
         ask
     }

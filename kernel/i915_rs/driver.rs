@@ -36,7 +36,10 @@ use crate::{
     display::DisplayBridge,
     engine::Engine,
     file::File,
-    gem::Bo,
+    gem::{
+        Bo,
+        PurgePool, //
+    },
     regs::BAR_SIZE, //
 };
 
@@ -49,6 +52,8 @@ pub(crate) type I915RsDevice<Ctx = drm::Normal> = drm::Device<I915RsDrmDriver, C
 pub(crate) struct RegData<'drm> {
     pub(crate) pdev: &'drm pci::Device<Bound>,
     pub(crate) engine: Arc<Mutex<Engine<'drm>>>,
+    /// Pool of `MADV_DONTNEED` buffers eligible for memory-pressure reclaim.
+    pub(crate) purge_pool: Arc<Mutex<PurgePool>>,
     /// The GPU's subslices and the execution units in each, as bit masks.
     pub(crate) topology: (u8, u16),
 }
@@ -114,8 +119,9 @@ impl irq::ThreadedHandler for Interrupt<'_> {
 }
 
 pub(crate) struct I915RsData<'bound> {
-    // Dropped first: removes sysfs attributes and drains active readers before
-    // unregistering DRM or dropping `engine`.
+    // Dropped first: unregisters shrinker & sysfs and drains active callbacks
+    // before unregistering DRM or dropping `purge_pool` / `engine`.
+    _shrinker: Option<kms::Shrinker>,
     _telemetry: Option<kms::TelemetrySysfs>,
     // Next: unregisters the DRM device and waits for running ioctls.
     _reg: drm::Registration<'bound, I915RsDrmDriver>,
@@ -123,6 +129,7 @@ pub(crate) struct I915RsData<'bound> {
     _irq: Pin<KBox<irq::ThreadedRegistration<'bound, Interrupt<'bound>>>>,
     _vectors: KBox<pci::IrqVectorRegistration<'bound>>,
     kms: Option<Arc<DualPipeKms<DisplayBridge>>>,
+    purge_pool: Arc<Mutex<PurgePool>>,
     engine: Arc<Mutex<Engine<'bound>>>,
 }
 
@@ -198,8 +205,10 @@ impl pci::Driver for I915RsPciDriver {
             None
         };
         let drm_raw = drm.as_raw();
+        let purge_pool = Arc::pin_init(new_mutex!(PurgePool::new()), GFP_KERNEL)?;
         let for_ioctls = engine.clone();
-        let reg_data = pin_init!(RegData { pdev, engine: for_ioctls, topology });
+        let pool_for_ioctls = purge_pool.clone();
+        let reg_data = pin_init!(RegData { pdev, engine: for_ioctls, purge_pool: pool_for_ioctls, topology });
         // SAFETY: the registration is stored in the driver's device data,
         // which the driver core drops when the device is unbound; it is
         // never leaked, so the registration data cannot outlive `'bound`.
@@ -221,6 +230,15 @@ impl pci::Driver for I915RsPciDriver {
                 core::ptr::from_ref(&*engine).cast_mut().cast(),
                 I915RsDrmDriver::telemetry_read,
                 Some(I915RsDrmDriver::telemetry_write),
+            )
+        };
+        // SAFETY: `purge_pool` is heap-allocated in `Arc` and declared after `_shrinker`
+        // in `I915RsData`, so `shrinker_free` drains all reclaim callbacks before drop.
+        let shrinker = unsafe {
+            kms::Shrinker::register(
+                core::ptr::from_ref(&*purge_pool).cast_mut().cast(),
+                I915RsDrmDriver::shrinker_count,
+                I915RsDrmDriver::shrinker_scan,
             )
         };
 
@@ -267,10 +285,20 @@ impl pci::Driver for I915RsPciDriver {
             dev_info!(pdev, "eDP-1 + HDMI-A-1 + DP-1/DP-2 (USB-C) KMS display, audio, and backlight ready\n");
         }
         dev_info!(pdev, "render, video and enhancement engines ready\n");
-        Ok(I915RsData { _telemetry: telemetry, _reg: reg, _irq: irq, _vectors: vectors, kms, engine })
+        Ok(I915RsData {
+            _shrinker: shrinker,
+            _telemetry: telemetry,
+            _reg: reg,
+            _irq: irq,
+            _vectors: vectors,
+            kms,
+            purge_pool,
+            engine,
+        })
     }
 
     fn unbind<'bound>(_pdev: &'bound pci::Device<Core<'_>>, this: Pin<&Self::Data<'bound>>) {
+        this.purge_pool.lock().clear();
         if let Some(kms) = &this.kms {
             kms.shutdown();
             kms.callbacks().detach();
@@ -355,6 +383,21 @@ impl I915RsDrmDriver {
             Ok(()) => 0,
             Err(e) => e.to_errno(),
         }
+    }
+
+    unsafe extern "C" fn shrinker_count(ctx: *mut core::ffi::c_void) -> core::ffi::c_ulong {
+        // SAFETY: `ctx` is `&Mutex<PurgePool>` whose `Arc` outlives `Shrinker`.
+        let pool = unsafe { &*ctx.cast::<Mutex<PurgePool>>() };
+        PurgePool::count(pool)
+    }
+
+    unsafe extern "C" fn shrinker_scan(
+        ctx: *mut core::ffi::c_void,
+        nr_to_scan: core::ffi::c_ulong,
+    ) -> core::ffi::c_ulong {
+        // SAFETY: `ctx` is `&Mutex<PurgePool>` whose `Arc` outlives `Shrinker`.
+        let pool = unsafe { &*ctx.cast::<Mutex<PurgePool>>() };
+        PurgePool::scan(pool, nr_to_scan)
     }
 }
 
