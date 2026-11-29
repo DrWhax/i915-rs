@@ -363,7 +363,7 @@ impl I915RsDrmDriver {
         unsafe {
             kms::show_memory_stats(printer, raw_file);
             let file = drm::File::<File>::from_raw(raw_file);
-            let [render, video, enhance] = file.inner().busy_ns();
+            let [video, enhance, render] = file.inner().busy_ns();
             kms::fdinfo_print_engine(printer, c"render", render);
             kms::fdinfo_print_engine(printer, c"video", video);
             kms::fdinfo_print_engine(printer, c"video-enhance", enhance);

@@ -108,7 +108,7 @@ struct State {
 pub(crate) struct File {
     /// Process (TGID) that opened this file, for cross-FD fairness and quotas.
     tgid: i32,
-    /// Cumulative GPU busy time in nanoseconds per engine (0=RCS0, 1=VCS0, 2=VECS0)
+    /// Cumulative GPU busy time in nanoseconds per engine (`Which`: 0=VCS0, 1=VECS0, 2=RCS0)
     /// for DRM `fdinfo` (`nvtop` / `btop`).
     busy_ns: Arc<[Atomic<i64>; 3]>,
     #[pin]

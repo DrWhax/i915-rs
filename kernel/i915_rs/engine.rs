@@ -2464,9 +2464,9 @@ impl<'bound> Engine<'bound> {
             // 8: rc6_residency_ms
             8 => self.c6_residency().map(u64::from).unwrap_or(0),
             // 9..=11: gt_busy_{render,video,enhance}_ns
-            9 => self.engine_busy_ns[0],
-            10 => self.engine_busy_ns[1],
-            11 => self.engine_busy_ns[2],
+            9 => self.engine_busy_ns[Which::Render as usize],
+            10 => self.engine_busy_ns[Which::Video as usize],
+            11 => self.engine_busy_ns[Which::Enhance as usize],
             _ => 0,
         }
     }
