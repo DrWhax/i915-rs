@@ -974,10 +974,10 @@ impl DisplayInner {
             self.psr_supported,
             self.psr_enabled,
         );
-        // Enable PCH HPD (DDI B / TC) and DE HPD (TC1/TC2) detection, then gate
-        // unused display power wells (PG2..PG5 / AUX) and arm DC5/DC6 if eligible.
+        // Enable PCH HPD (DDI B / TC) and DE HPD (TC1/TC2) detection.
+        // Keep `DC_STATE_EN = 0` during probe (matching Linux i915's `POWER_DOMAIN_INIT`
+        // wakeref) so early KMS/fbdev/Plymouth bringup never races with DC6 entry.
         self.enable_hpd_irqs();
-        self.sync_power_wells_and_dc();
     }
 
     /// Programs Tiger Lake `MBUS_ABOX_CTL(0..2)` credits, `DBUF_CTL_S0/S1` tracker
@@ -1158,10 +1158,13 @@ impl DisplayInner {
     }
 
     /// Synchronously disables DC5/DC6/DC9 states before touching display power
-    /// wells, AUX, GMBUS, CDCLK, or modeset registers.
+    /// wells, AUX, GMBUS, CDCLK, or modeset registers, and restores display core
+    /// arbiter/HPD registers if the hardware had entered DC5/DC6.
     fn disable_dc_states(&self) {
         if (self.rd(DC_STATE_EN) & DC_STATE_MASK_TGL) != 0 {
             self.write_dc_state(DC_STATE_DISABLE);
+            self.init_gen12_mbus_and_ipc();
+            self.enable_hpd_irqs();
         }
     }
 
@@ -1254,11 +1257,15 @@ impl DisplayInner {
 
         self.sync_tc_cold();
 
-        // Enable DC5/DC6 only when DMC firmware is loaded and PG3/PG4/PG5 are
-        // confirmed OFF in hardware (`assert_can_enable_dc5` invariant on Gen12).
+        // Enable DC5/DC6 only when DMC firmware is loaded, PG3/PG4/PG5 and AUX are
+        // confirmed OFF in hardware (`assert_can_enable_dc5` invariant on Gen12), AND
+        // either all pipes are off (DPMS blank / S0ix) or Pipe A is in PSR.
+        // While Pipe A is actively scanning without PSR, hardware stays in DC0 anyway,
+        // so keeping `DC_STATE_EN = 0` avoids any unnecessary DMC transitions mid-scanout.
         let high_pg_off = (self.rd(PWR_WELL_CTL2) & (PW3_STATE | PW4_STATE | PW5_STATE)) == 0;
         let aux_off = (self.rd(ICL_PWR_WELL_CTL_AUX2) & 0x0155) == 0;
-        if self.dmc_loaded && !need_pw3 && high_pg_off && aux_off {
+        let dc_eligible = !pipe_b && !pipe_c && !pipe_d && (!pipe_a || self.psr_active);
+        if self.dmc_loaded && dc_eligible && !need_pw3 && high_pg_off && aux_off {
             // Match `assert_can_enable_dc6`: UTIL_PIN must not be in PWM mode.
             let util_pwm = (self.rd(UTIL_PIN_CTL) & ((1 << 31) | (0xf << 24))) == (1 << 31);
             let target = if util_pwm { DC_STATE_EN_UPTO_DC5 } else { DC_STATE_EN_UPTO_DC6 };
@@ -2754,6 +2761,7 @@ impl DisplayInner {
 
     /// Pipe 0: Brings up Pipe A + DDI A + eDP-1 (boot-mode inherit or cold bringup).
     fn enable_edp_pipe_a(&mut self, mode: &ModeTiming) {
+        self.disable_dc_states();
         self.pipes[0].mode = *mode;
         if (self.rd(TRANS_CONF_A) & (1 << 31)) != 0
             && (self.rd(DDI_BUF_CTL_A) & (1 << 31)) != 0
@@ -3491,6 +3499,7 @@ impl DisplayInner {
     }
 
     fn program_plane(&mut self, pipe: usize, lp: &LastPlane) -> Result {
+        self.disable_dc_states();
         let slot_idx = self.pipes[pipe].next_slot & 1;
         let ggtt = SCANOUT_SLOTS[pipe][slot_idx];
         let (main_base, aux_base) = self.map_ggtt_slot_pair(
@@ -4132,7 +4141,9 @@ impl DisplayCallbacks for DisplayBridge {
             Some(d) if pipe == 1 => d.hdmi_b_connected(),
             Some(d) if pipe == 2 || pipe == 3 => {
                 let conn = d.tc_port_connected(pipe - 2);
-                d.sync_tc_cold();
+                if !conn {
+                    d.sync_tc_cold();
+                }
                 conn
             }
             _ => false,
@@ -4150,7 +4161,11 @@ impl DisplayCallbacks for DisplayBridge {
             2 | 3 => d.read_edid_tc_dp(pipe - 2, out),
             _ => 0,
         };
-        d.sync_power_wells_and_dc();
+        // Only gate power wells / arm DC states once at least one pipe has been
+        // configured (avoiding DC6 cycles during early KMS/fbdev probe).
+        if d.pipes.iter().any(|p| p.enabled) {
+            d.sync_power_wells_and_dc();
+        }
         n
     }
 
