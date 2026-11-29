@@ -21,7 +21,7 @@ mod vp9;
 mod driver;
 mod mem;
 
-use driver::{encodes, entrypoint_of, Driver, Outcome, Pipeline, ENCODE, MAX_SIZE, PROCESSING, PROFILES};
+use driver::{encode_entrypoint_of, entrypoint_of, Driver, Outcome, Pipeline, MAX_SIZE, PROCESSING, PROFILES};
 use ffi::*;
 use std::ffi::{c_int, c_uint, c_void};
 use std::sync::Mutex;
@@ -179,10 +179,10 @@ unsafe extern "C" fn query_config_entrypoints(
                 return Err(VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
             }
             put(list, entrypoint_of(profile))?;
-            let can_encode = encodes(profile)
-                && (profile != VAProfile_VAProfileVP9Profile0 || driver.huc_ready());
-            if can_encode {
-                put(list.add(1), ENCODE)?;
+            let encode_ep = encode_entrypoint_of(profile)
+                .filter(|_| profile != VAProfile_VAProfileVP9Profile0 || driver.huc_ready());
+            if let Some(ep) = encode_ep {
+                put(list.add(1), ep)?;
                 return put(count, 2);
             }
             put(count, 1)
@@ -198,6 +198,18 @@ fn encode_attribute(profile: VAProfile, kind: VAConfigAttribType, huc: bool) -> 
     let hevc = profile == VAProfile_VAProfileHEVCMain || profile == VAProfile_VAProfileHEVCMain10;
     let hevc10 = profile == VAProfile_VAProfileHEVCMain10;
     let vp9 = profile == VAProfile_VAProfileVP9Profile0;
+    let jpeg = profile == VAProfile_VAProfileJPEGBaseline;
+    if jpeg {
+        return match kind {
+            VAConfigAttribType_VAConfigAttribRTFormat => VA_RT_FORMAT_YUV420,
+            // Baseline interleaved: max 3 components, 1 scan, 2 Huffman tables, 3 quant tables.
+            VAConfigAttribType_VAConfigAttribEncJPEG => (3 << 4) | (1 << 7) | (2 << 11) | (3 << 14),
+            VAConfigAttribType_VAConfigAttribEncPackedHeaders => VA_ENC_PACKED_HEADER_RAW_DATA,
+            VAConfigAttribType_VAConfigAttribEncQualityRange => 100,
+            VAConfigAttribType_VAConfigAttribRateControl => VA_RC_NONE | VA_RC_CQP,
+            _ => VA_ATTRIB_NOT_SUPPORTED,
+        };
+    }
     match kind {
         // HEVC VDEnc supports up to 3 L0 + 3 L1 references (true bi-directional
         // B-frames and GPB), and is coded with the tools and block sizes iHD
@@ -260,9 +272,10 @@ unsafe extern "C" fn get_config_attributes(
                 return Ok(());
             }
             let huc = driver.huc_ready();
+            let is_encode = encode_entrypoint_of(profile) == Some(entrypoint);
             for i in 0..count.clamp(0, 1 << 10) as usize {
                 let entry = list.add(i);
-                (*entry).value = if entrypoint == ENCODE && encodes(profile) {
+                (*entry).value = if is_encode {
                     encode_attribute(profile, (*entry).type_, huc)
                 } else {
                     attribute(profile, (*entry).type_)
@@ -285,7 +298,7 @@ unsafe extern "C" fn create_config(
     unsafe {
         let wanted = take(attributes.cast_const(), count.max(0) as usize);
         with(ctx, |driver| {
-            let encode = entrypoint == ENCODE && encodes(profile);
+            let encode = encode_entrypoint_of(profile) == Some(entrypoint);
             let supported_rc = encode_attribute(profile, VAConfigAttribType_VAConfigAttribRateControl, driver.huc_ready());
             let mut rc_mode = VA_RC_CQP;
             for a in &wanted {

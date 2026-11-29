@@ -7,7 +7,8 @@
 //! Tiger Lake hardware captures.
 
 use crate::batch::Batch;
-use crate::drm::{Bo, Context, Device};
+use crate::brc;
+use crate::drm::{Bo, Context, Device, Map, Waiter};
 use crate::error::{Error, Result};
 use crate::mfx;
 use crate::surface::Nv12Layout;
@@ -275,6 +276,374 @@ pub fn decode_jpeg(
     mfx::flush(&mut b, 0);
     mfx::flush(&mut b, mfx::FLUSH_VIDEO_PIPELINE_CACHE_INVALIDATE);
     b.submit(dev, ctx)
+}
+
+// ============================================================================
+// JPEG Baseline Hardware Encode (Gen12 MFX)
+// ============================================================================
+
+/// Standard ITU-T T.81 Table K.1 luminance quantization table (zigzag order).
+pub const JPEG_DEFAULT_LUM_QUANT_ZZ: [u8; 64] = [
+    16, 11, 12, 14, 12, 10, 16, 14, 13, 14, 18, 17, 16, 19, 24, 40,
+    26, 24, 22, 22, 24, 49, 35, 37, 29, 40, 58, 51, 61, 60, 57, 51,
+    56, 55, 64, 72, 92, 78, 64, 68, 87, 69, 55, 56, 80, 109, 81, 87,
+    95, 98, 103, 104, 103, 62, 77, 113, 121, 112, 100, 120, 92, 101, 103, 99,
+];
+
+/// Standard ITU-T T.81 Table K.2 chrominance quantization table (zigzag order).
+pub const JPEG_DEFAULT_CHROMA_QUANT_ZZ: [u8; 64] = [
+    17, 18, 18, 24, 21, 24, 47, 26, 26, 47, 99, 66, 56, 66, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+];
+
+pub struct JpegEncodeParams {
+    pub width: u32,
+    pub height: u32,
+    /// Quality 1..=100; 50 (or 0) leaves provided quant tables unscaled.
+    pub quality: u8,
+    pub restart_interval: u16,
+    /// Luma and chroma quantization tables in zigzag order.
+    pub lum_quant_zz: [u8; 64],
+    pub chroma_quant_zz: [u8; 64],
+    /// Quantization table selector per component (0 = luma, 1 = chroma).
+    pub quant_sel: [u8; 3],
+    pub huff_tables: [JpegHuffTable; 2],
+    pub dc_table_sel: [u8; 3],
+    pub ac_table_sel: [u8; 3],
+    /// Optional packed full JPEG header (SOI..SOS) supplied by the caller.
+    pub packed_header: Option<Vec<u8>>,
+}
+
+pub struct PendingJpeg {
+    output: Bo,
+    status: Bo,
+}
+
+impl PendingJpeg {
+    pub fn waiter(&self) -> Option<Waiter> {
+        self.status.waiter()
+    }
+
+    pub fn finish_with<T>(self, f: impl FnOnce(&Map, usize) -> Result<T>) -> Result<T> {
+        let ok = self.status.wait(5_000_000_000)?;
+        if !ok {
+            return Err(Error::Invalid("JPEG encode timed out"));
+        }
+        let mut bytes = [0u8; 4];
+        self.status.map()?.read(0, &mut bytes)?;
+        let count = (u32::from_le_bytes(bytes) as usize).min(self.output.size() as usize);
+        let map = self.output.map()?;
+        f(&map, count)
+    }
+}
+
+fn scale_jpeg_quant(zz: &[u8; 64], quality: u8) -> [u8; 64] {
+    if quality == 0 || quality == 50 {
+        return *zz;
+    }
+    let q = (quality as u32).clamp(1, 100);
+    let scale = if q < 50 { 5000 / q } else { 200 - 2 * q };
+    let mut out = [1u8; 64];
+    for (o, &v) in out.iter_mut().zip(zz) {
+        *o = ((v as u32 * scale + 50) / 100).clamp(1, 255) as u8;
+    }
+    out
+}
+
+fn reciprocal_scaling(q: u8) -> u16 {
+    let q = q.max(1) as u32;
+    if q == 1 {
+        0xffff
+    } else {
+        ((1u32 << 16) / q).min(0xffff) as u16
+    }
+}
+
+/// Converts ITU-T T.81 `(bits[16], values)` into Gen12 `MFC_JPEG_HUFF_TABLE_STATE`
+/// indexed `(code_len, code_word)` arrays.
+fn build_huff_codes<const N: usize>(bits: &[u8; 16], values: &[u8; N], is_ac: bool) -> ([u8; N], [u16; N]) {
+    let mut huff_size = [0u8; 257];
+    let mut k = 0usize;
+    for (i, &count) in bits.iter().enumerate() {
+        for _ in 0..count {
+            if k < N {
+                huff_size[k] = (i + 1) as u8;
+                k += 1;
+            }
+        }
+    }
+    let last_k = k;
+    huff_size[last_k] = 0;
+
+    let mut huff_code = [0u16; 257];
+    let mut idx = 0usize;
+    let mut si = huff_size[0];
+    let mut code = 0u32;
+    while idx < last_k && huff_size[idx] != 0 {
+        while idx < last_k && huff_size[idx] == si {
+            huff_code[idx] = if code >= 0xffff { 0 } else { code as u16 };
+            code += 1;
+            idx += 1;
+        }
+        code <<= 1;
+        si = si.saturating_add(1);
+    }
+
+    let mut out_len = [0u8; N];
+    let mut out_code = [0u16; N];
+    for j in 0..last_k {
+        let v = values[j];
+        let mapped = if is_ac {
+            let hi = ((v >> 4) & 0x0f) as usize;
+            let lo = (v & 0x0f) as usize;
+            if v < 0xf0 { hi * 10 + lo } else { hi * 10 + lo + 1 }
+        } else {
+            v as usize
+        };
+        if mapped < N {
+            out_len[mapped] = huff_size[j];
+            out_code[mapped] = huff_code[j];
+        }
+    }
+    (out_len, out_code)
+}
+
+/// Synthesizes a standard baseline 4:2:0 JPEG header (SOI + DQT + SOF0 + DHT + SOS)
+/// when the caller does not provide packed headers.
+fn build_default_jpeg_header(
+    width: u32,
+    height: u32,
+    lum_zz: &[u8; 64],
+    chroma_zz: &[u8; 64],
+    huff: &[JpegHuffTable; 2],
+    dc_sel: [u8; 3],
+    ac_sel: [u8; 3],
+    restart_interval: u16,
+) -> Vec<u8> {
+    let mut hdr = Vec::with_capacity(640);
+    hdr.extend_from_slice(&[0xff, 0xd8]);
+    for (id, q) in [(0u8, lum_zz), (1u8, chroma_zz)] {
+        hdr.extend_from_slice(&[0xff, 0xdb, 0x00, 67, id]);
+        hdr.extend_from_slice(q);
+    }
+    hdr.extend_from_slice(&[
+        0xff, 0xc0, 0x00, 17, 8,
+        (height >> 8) as u8, height as u8,
+        (width >> 8) as u8, width as u8,
+        3,
+        1, 0x22, 0,
+        2, 0x11, 1,
+        3, 0x11, 1,
+    ]);
+    for (id, ht) in huff.iter().enumerate() {
+        let dc_n: usize = ht.dc_bits.iter().map(|&b| b as usize).sum::<usize>().min(12);
+        let len = (19 + dc_n) as u16;
+        hdr.extend_from_slice(&[0xff, 0xc4, (len >> 8) as u8, len as u8, id as u8]);
+        hdr.extend_from_slice(&ht.dc_bits);
+        hdr.extend_from_slice(&ht.dc_values[..dc_n]);
+
+        let ac_n: usize = ht.ac_bits.iter().map(|&b| b as usize).sum::<usize>().min(162);
+        let len = (19 + ac_n) as u16;
+        hdr.extend_from_slice(&[0xff, 0xc4, (len >> 8) as u8, len as u8, 0x10 | (id as u8)]);
+        hdr.extend_from_slice(&ht.ac_bits);
+        hdr.extend_from_slice(&ht.ac_values[..ac_n]);
+    }
+    if restart_interval > 0 {
+        hdr.extend_from_slice(&[0xff, 0xdd, 0x00, 0x04, (restart_interval >> 8) as u8, restart_interval as u8]);
+    }
+    hdr.extend_from_slice(&[
+        0xff, 0xda, 0x00, 12, 3,
+        1, ((dc_sel[0] & 1) << 4) | (ac_sel[0] & 1),
+        2, ((dc_sel[1] & 1) << 4) | (ac_sel[1] & 1),
+        3, ((dc_sel[2] & 1) << 4) | (ac_sel[2] & 1),
+        0x00, 0x3f, 0x00,
+    ]);
+    hdr
+}
+
+fn pak_insert_object(b: &mut Batch, data: &[u8], last: bool) {
+    let bits = data.len() * 8;
+    if bits == 0 {
+        return;
+    }
+    let words = bits.div_ceil(32);
+    let in_last = bits - (words - 1) * 32;
+    let flags = 1u32 | if last { (1 << 1) | (1 << 2) } else { 0 } | ((in_last as u32) << 8);
+    b.emit(&[header(0x7048_0000, words as u32 + 2), flags]);
+    for chunk in data.chunks(4) {
+        let mut word = [0u8; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        b.emit(&[u32::from_le_bytes(word)]);
+    }
+}
+
+/// Submits an asynchronous baseline 4:2:0 JPEG encode on Gen12 MFX from a
+/// Y-tiled NV12 `source` surface.
+pub fn encode_jpeg_submit(
+    dev: &Device,
+    ctx: &Context,
+    p: &JpegEncodeParams,
+    source: &Bo,
+    layout: &Nv12Layout,
+) -> Result<PendingJpeg> {
+    if p.width == 0 || p.height == 0 || p.width > 4096 || p.height > 4096 {
+        return Err(Error::Unsupported("JPEG encode dimensions"));
+    }
+    if source.size() < layout.size() {
+        return Err(Error::Invalid("JPEG encode source buffer too small"));
+    }
+
+    let out_size = ((p.width as u64 * p.height as u64 * 2).max(256 * 1024)).next_multiple_of(4096);
+    let output = dev.create_bo(out_size)?;
+    let status = dev.create_bo(4096)?;
+    status.map()?.write(0, &[0u8; 64])?;
+
+    let lum_zz = scale_jpeg_quant(&p.lum_quant_zz, p.quality);
+    let chroma_zz = scale_jpeg_quant(&p.chroma_quant_zz, p.quality);
+    let q_tables = [&lum_zz, &chroma_zz];
+
+    let huff_src = if p.huff_tables.iter().any(|ht| ht.load) {
+        let mut t = p.huff_tables;
+        if !t[0].load {
+            t[0] = JPEG_DEFAULT_HUFF_TABLES[0];
+        }
+        if !t[1].load {
+            t[1] = t[0];
+        }
+        t
+    } else {
+        JPEG_DEFAULT_HUFF_TABLES
+    };
+
+    let header_bytes = match &p.packed_header {
+        Some(h) if !h.is_empty() => h.clone(),
+        _ => build_default_jpeg_header(
+            p.width,
+            p.height,
+            &lum_zz,
+            &chroma_zz,
+            &huff_src,
+            p.dc_table_sel,
+            p.ac_table_sel,
+            p.restart_interval,
+        ),
+    };
+
+    let mut b = Batch::new();
+    mfx::force_wakeup(&mut b);
+    mfx::flush(&mut b, mfx::FLUSH_VIDEO_PIPELINE_CACHE_INVALIDATE);
+
+    // MFX_PIPE_MODE_SELECT: StandardSelect = 3 (JPEG), CodecSelect = 1 (Encode).
+    b.emit(&[MFX_WAIT, header(0x7000_0000, 5), 3 | (1 << 4), 0, 0, 0, MFX_WAIT]);
+
+    // MFX_SURFACE_STATE: ID 4 = source surface, Y-tiled NV12.
+    let dims = ((layout.height - 1) << 18) | ((layout.width - 1) << 4);
+    let pitch_bits = ((layout.pitch - 1) << 3) | 3;
+    b.emit(&[
+        header(0x7001_0000, 6),
+        4,
+        dims,
+        0x4800_0000 | pitch_bits,
+        layout.aligned_height,
+        layout.aligned_height,
+    ]);
+
+    // MFX_PIPE_BUF_ADDR_STATE: DW7..9 = raw source picture.
+    let mut buf_addr = [0u32; 68];
+    buf_addr[0] = header(0x7002_0000, 68);
+    let [lo, hi] = b.addr(source, 0, false)?;
+    buf_addr[7..10].copy_from_slice(&[lo, hi, ATTR_DEFAULT]);
+    b.emit(&buf_addr);
+
+    // MFX_IND_OBJ_BASE_ADDR_STATE: DW21..25 = PAK output bitstream buffer + bound.
+    let mut ind = [0u32; 26];
+    ind[0] = header(0x7003_0000, 26);
+    let [olo, ohi] = b.addr(&output, 0, true)?;
+    let [blo, bhi] = b.bound(&output, output.size())?;
+    ind[21..26].copy_from_slice(&[olo, ohi, ATTR_REFERENCE, blo, bhi]);
+    b.emit(&ind);
+
+    // MFX_JPEG_PIC_STATE (Encoder): NV12 -> YUV420 (2x2 Y, 1x1 Cb/Cr).
+    let last_h = if p.width % 2 == 0 { p.width % 16 } else { ((p.width % 16) + 1) % 16 };
+    let last_v = if p.height % 2 == 0 { p.height % 16 } else { ((p.height % 16) + 1) % 16 };
+    let w_blks_m1 = (p.width.div_ceil(16) * 2) - 1;
+    let h_blks_m1 = (p.height.div_ceil(16) * 2) - 1;
+    b.emit(&[
+        header(0x7700_0000, 3),
+        1 | (1 << 8) | ((last_v & 0x1f) << 21) | ((last_h & 0x1f) << 26),
+        (w_blks_m1 & 0x1fff) | ((h_blks_m1 & 0x1fff) << 16),
+    ]);
+
+    // MFX_FQM_STATE for Y (0), Cb (1), Cr (2): column-major 16-bit reciprocals.
+    for comp in 0..3usize {
+        let sel = (p.quant_sel[comp] as usize).min(1);
+        let raster = zigzag_to_raster(q_tables[sel]);
+        let mut w = [0u32; 34];
+        w[0] = header(0x7008_0000, 34);
+        w[1] = comp as u32;
+        let mut j = 0usize;
+        for k in 0..8 {
+            let mut l = k;
+            while l < 64 {
+                let lo = reciprocal_scaling(raster[l]) as u32;
+                let hi = reciprocal_scaling(raster[l + 8]) as u32;
+                w[2 + j] = lo | (hi << 16);
+                j += 1;
+                l += 16;
+            }
+        }
+        b.emit(&w);
+    }
+
+    // MFC_JPEG_HUFF_TABLE_STATE (176 dwords) for table 0 (luma) and table 1 (chroma).
+    for (id, ht) in huff_src.iter().enumerate() {
+        let (dc_len, dc_code) = build_huff_codes(&ht.dc_bits, &ht.dc_values, false);
+        let (ac_len, ac_code) = build_huff_codes(&ht.ac_bits, &ht.ac_values, true);
+        let mut w = [0u32; 176];
+        w[0] = header(0x7743_0000, 176);
+        w[1] = id as u32;
+        for j in 0..12 {
+            w[2 + j] = (dc_len[j] as u32) | ((dc_code[j] as u32) << 8);
+        }
+        for j in 0..162 {
+            w[14 + j] = (ac_len[j] as u32) | ((ac_code[j] as u32) << 8);
+        }
+        b.emit(&w);
+    }
+
+    // MFC_JPEG_SCAN_OBJECT (3 dwords).
+    let mcu_count = p.width.div_ceil(16) * p.height.div_ceil(16);
+    let dc_mask = (p.dc_table_sel[0] as u32 & 1)
+        | ((p.dc_table_sel[1] as u32 & 1) << 1)
+        | ((p.dc_table_sel[2] as u32 & 1) << 2);
+    let ac_mask = (p.ac_table_sel[0] as u32 & 1)
+        | ((p.ac_table_sel[1] as u32 & 1) << 1)
+        | ((p.ac_table_sel[2] as u32 & 1) << 2);
+    b.emit(&[
+        header(0x7749_0000, 3),
+        mcu_count & 0x03ff_ffff,
+        (p.restart_interval as u32)
+            | (1 << 16) // IsLastScan
+            | (1 << 17) // HeadPresentFlag
+            | (dc_mask << 18)
+            | (ac_mask << 22),
+    ]);
+
+    // MFX_PAK_INSERT_OBJECT: emit full header in <=1020-byte chunks.
+    let chunks: Vec<&[u8]> = header_bytes.chunks(1020).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        pak_insert_object(&mut b, chunk, i + 1 == chunks.len());
+    }
+
+    // Flush MFX pipeline and record encoded bitstream byte count from MFC_BITSTREAM_BYTECOUNT_FRAME (0x8a0).
+    b.emit(&[header(0x7780_0000, 2), 0x0002_000a]);
+    mfx::flush(&mut b, mfx::FLUSH_VIDEO_PIPELINE_CACHE_INVALIDATE);
+    brc::emit_store_reg(&mut b, 0x8a0, &status, 0)?;
+
+    b.submit(dev, ctx)?;
+    Ok(PendingJpeg { output, status })
 }
 
 // ============================================================================

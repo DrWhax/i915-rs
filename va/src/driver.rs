@@ -29,15 +29,19 @@ pub fn entrypoint_of(profile: ffi::VAProfile) -> ffi::VAEntrypoint {
     }
 }
 
-/// The entry point for encoding (on the fixed-function encoder), for the
-/// profiles that have one.
-pub const ENCODE: ffi::VAEntrypoint = ffi::VAEntrypoint_VAEntrypointEncSliceLP;
-
-pub fn encodes(profile: ffi::VAProfile) -> bool {
-    profile == ffi::VAProfile_VAProfileH264High
+/// The entry point for encoding, for the profiles that have one.
+pub fn encode_entrypoint_of(profile: ffi::VAProfile) -> Option<ffi::VAEntrypoint> {
+    if profile == ffi::VAProfile_VAProfileH264High
         || profile == ffi::VAProfile_VAProfileHEVCMain
         || profile == ffi::VAProfile_VAProfileHEVCMain10
         || profile == ffi::VAProfile_VAProfileVP9Profile0
+    {
+        Some(ffi::VAEntrypoint_VAEntrypointEncSliceLP)
+    } else if profile == ffi::VAProfile_VAProfileJPEGBaseline {
+        Some(ffi::VAEntrypoint_VAEntrypointEncPicture)
+    } else {
+        None
+    }
 }
 
 /// A VA status code other than success.
@@ -98,6 +102,7 @@ enum Encoded {
     H264(i915_rs::h264enc::Pending),
     Hevc(i915_rs::hevcenc::Pending),
     Vp9(i915_rs::vp9enc::Pending),
+    Jpeg(i915_rs::legacy::PendingJpeg),
 }
 
 impl Encoded {
@@ -106,6 +111,7 @@ impl Encoded {
             Encoded::H264(p) => p.waiter(),
             Encoded::Hevc(p) => p.waiter(),
             Encoded::Vp9(p) => p.waiter(),
+            Encoded::Jpeg(p) => p.waiter(),
         }
     }
 }
@@ -423,7 +429,7 @@ impl Driver {
         if !PROFILES.contains(&profile) {
             return Err(ffi::VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
         }
-        let encode = entrypoint == ENCODE && encodes(profile);
+        let encode = encode_entrypoint_of(profile) == Some(entrypoint);
         if entrypoint != entrypoint_of(profile) && !encode {
             return Err(ffi::VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT);
         }
@@ -658,6 +664,8 @@ impl Driver {
                 slot.rc = picture.rc;
             }
             r
+        } else if picture.encode && picture.profile == ffi::VAProfile_VAProfileJPEGBaseline {
+            self.encode_jpeg(target, &picture)
         } else if picture.encode {
             let r = self.encode_h264(target, &mut picture);
             if let Some(slot) = self.contexts.get_mut(&context) {
@@ -1061,7 +1069,139 @@ impl Driver {
                 let encoder = self.vp9_encoder.as_ref().ok_or(i915_rs::Error::Invalid("no encoder"))?;
                 encoder.finish_with(job, write)
             }
+            Encoded::Jpeg(job) => job.finish_with(write),
         }
+    }
+
+    /// Encodes the picture in surface `source` as a baseline 4:2:0 JPEG frame
+    /// on Gen12 MFX, submitting asynchronously into the coded buffer it names.
+    fn encode_jpeg(&mut self, source: u32, picture: &Picture) -> i915_rs::Result<()> {
+        use crate::enc;
+        use i915_rs::legacy::{
+            encode_jpeg_submit, JpegEncodeParams, JpegHuffTable, JPEG_DEFAULT_CHROMA_QUANT_ZZ,
+            JPEG_DEFAULT_LUM_QUANT_ZZ,
+        };
+        use i915_rs::Error::Invalid;
+        let bad = |_| Invalid("JPEG encode parameter buffer too small");
+        let mut pic: Option<crate::legacy::JpegEncPictureParameters> = None;
+        let mut slice: Option<crate::legacy::JpegEncSliceParameters> = None;
+        let mut qmat: Option<crate::legacy::JpegQMatrix> = None;
+        let mut huff: Option<crate::legacy::JpegHuffmanTable> = None;
+        let mut packed_param: Option<enc::PackedHeader> = None;
+        let mut packed_header = Vec::new();
+        for (kind, bytes) in &picture.given {
+            match *kind {
+                ffi::VABufferType_VAEncPictureParameterBufferType => {
+                    pic = Some(read(bytes).map_err(bad)?);
+                }
+                ffi::VABufferType_VAEncSliceParameterBufferType => {
+                    slice = Some(read(bytes).map_err(bad)?);
+                }
+                ffi::VABufferType_VAQMatrixBufferType => {
+                    qmat = Some(read(bytes).map_err(bad)?);
+                }
+                ffi::VABufferType_VAHuffmanTableBufferType => {
+                    huff = Some(read(bytes).map_err(bad)?);
+                }
+                ffi::VABufferType_VAEncPackedHeaderParameterBufferType => {
+                    packed_param = Some(enc::packed_header(bytes)?);
+                }
+                ffi::VABufferType_VAEncPackedHeaderDataBufferType => {
+                    let len = if let Some(pp) = packed_param.take() {
+                        pp.bits.div_ceil(8).min(bytes.len())
+                    } else {
+                        bytes.len()
+                    };
+                    packed_header.extend_from_slice(&bytes[..len]);
+                }
+                _ => {}
+            }
+        }
+        let p = pic.ok_or(Invalid("no JPEG encode picture parameters"))?;
+        if !self.buffers.get(&p.coded_buf).is_some_and(|b| b.kind == ffi::VABufferType_VAEncCodedBufferType) {
+            return Err(Invalid("no JPEG coded buffer"));
+        }
+        while let Some(i) = self.pending_encodes.iter().position(|j| j.coded_buffer == p.coded_buf) {
+            let earlier = self.pending_encodes.remove(i);
+            self.finish_encode(earlier)?;
+        }
+        let (width, height) = if p.picture_width > 0 && p.picture_height > 0 {
+            (p.picture_width as u32, p.picture_height as u32)
+        } else {
+            let t = self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?;
+            picture.encode_size.unwrap_or((t.width, t.height))
+        };
+        let (source_bo, source_layout) =
+            Self::encode_source(self.surfaces.get(&source).ok_or(Invalid("unknown source surface"))?, 8)?;
+
+        let lum_quant_zz = qmat
+            .filter(|q| q.load_lum_quantiser_matrix != 0)
+            .map(|q| q.lum_quantiser_matrix)
+            .unwrap_or(JPEG_DEFAULT_LUM_QUANT_ZZ);
+        let chroma_quant_zz = qmat
+            .filter(|q| q.load_chroma_quantiser_matrix != 0)
+            .map(|q| q.chroma_quantiser_matrix)
+            .unwrap_or(JPEG_DEFAULT_CHROMA_QUANT_ZZ);
+        let mut huff_tables = [JpegHuffTable {
+            load: false,
+            dc_bits: [0; 16],
+            dc_values: [0; 12],
+            ac_bits: [0; 16],
+            ac_values: [0; 162],
+        }; 2];
+        if let Some(h) = huff {
+            for i in 0..2 {
+                huff_tables[i] = JpegHuffTable {
+                    load: h.load_huffman_table[i] != 0,
+                    dc_bits: h.huffman_table[i].num_dc_codes,
+                    dc_values: h.huffman_table[i].dc_values,
+                    ac_bits: h.huffman_table[i].num_ac_codes,
+                    ac_values: h.huffman_table[i].ac_values,
+                };
+            }
+        }
+        let (restart_interval, dc_table_sel, ac_table_sel) = if let Some(s) = slice {
+            (
+                s.restart_interval,
+                [
+                    s.components[0].dc_table_selector,
+                    s.components[1].dc_table_selector,
+                    s.components[2].dc_table_selector,
+                ],
+                [
+                    s.components[0].ac_table_selector,
+                    s.components[1].ac_table_selector,
+                    s.components[2].ac_table_selector,
+                ],
+            )
+        } else {
+            (0, [0, 1, 1], [0, 1, 1])
+        };
+        let params = JpegEncodeParams {
+            width,
+            height,
+            quality: p.quality,
+            restart_interval,
+            lum_quant_zz,
+            chroma_quant_zz,
+            quant_sel: [
+                p.quantiser_table_selector[0],
+                p.quantiser_table_selector[1],
+                p.quantiser_table_selector[2],
+            ],
+            huff_tables,
+            dc_table_sel,
+            ac_table_sel,
+            packed_header: (!packed_header.is_empty()).then_some(packed_header),
+        };
+        let pending = encode_jpeg_submit(&self.dev, &self.ctx, &params, source_bo, &source_layout)?;
+        self.pending_encodes.push(PendingEncode {
+            source,
+            reconstructed: p.reconstructed_picture,
+            coded_buffer: p.coded_buf,
+            job: Encoded::Jpeg(pending),
+        });
+        Ok(())
     }
 
     /// Encodes the picture in surface `source`, with the headers packed by the

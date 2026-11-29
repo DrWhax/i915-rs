@@ -98,6 +98,58 @@ const _: () = assert!(std::mem::size_of::<JpegIqMatrix>() == 276);
 const _: () = assert!(std::mem::size_of::<JpegHuffmanTable>() == 436);
 const _: () = assert!(std::mem::size_of::<JpegSliceParameters>() == 56);
 
+// ============================================================================
+// JPEG Baseline Encode VA-API structs (`va/va_enc_jpeg.h`)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JpegEncPictureParameters {
+    pub reconstructed_picture: ffi::VASurfaceID,
+    pub picture_width: u16,
+    pub picture_height: u16,
+    pub coded_buf: ffi::VABufferID,
+    pub pic_flags: u32,
+    pub sample_bit_depth: u8,
+    pub num_scan: u8,
+    pub num_components: u16,
+    pub component_id: [u8; 4],
+    pub quantiser_table_selector: [u8; 4],
+    pub quality: u8,
+    pub _pad: [u8; 3],
+    pub va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JpegEncSliceParameters {
+    pub restart_interval: u16,
+    pub num_components: u16,
+    pub components: [JpegSliceComp; 4],
+    pub va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JpegQMatrix {
+    pub load_lum_quantiser_matrix: i32,
+    pub load_chroma_quantiser_matrix: i32,
+    pub lum_quantiser_matrix: [u8; 64],
+    pub chroma_quantiser_matrix: [u8; 64],
+    pub va_reserved: [u32; 4],
+}
+
+// SAFETY: plain integer/array repr(C) structs matching libva ABI.
+unsafe impl Plain for JpegEncPictureParameters {}
+// SAFETY: as above.
+unsafe impl Plain for JpegEncSliceParameters {}
+// SAFETY: as above.
+unsafe impl Plain for JpegQMatrix {}
+
+const _: () = assert!(std::mem::size_of::<JpegEncPictureParameters>() == 48);
+const _: () = assert!(std::mem::size_of::<JpegEncSliceParameters>() == 32);
+const _: () = assert!(std::mem::size_of::<JpegQMatrix>() == 152);
+
 pub fn jpeg_params(
     p: &JpegPictureParameters,
     iq: Option<&JpegIqMatrix>,
