@@ -108,11 +108,25 @@ struct State {
 pub(crate) struct File {
     /// Process (TGID) that opened this file, for cross-FD fairness and quotas.
     tgid: i32,
+    /// Cumulative GPU busy time in nanoseconds per engine (0=RCS0, 1=VCS0, 2=VECS0)
+    /// for DRM `fdinfo` (`nvtop` / `btop`).
+    busy_ns: Arc<[Atomic<i64>; 3]>,
     #[pin]
     state: Mutex<State>,
 }
 
 pub(crate) type DrmFile = drm::File<File>;
+
+impl File {
+    /// Cumulative GPU busy nanoseconds per engine (0=render, 1=video, 2=video-enhance).
+    pub(crate) fn busy_ns(&self) -> [u64; 3] {
+        [
+            self.busy_ns[0].load(Relaxed).max(0) as u64,
+            self.busy_ns[1].load(Relaxed).max(0) as u64,
+            self.busy_ns[2].load(Relaxed).max(0) as u64,
+        ]
+    }
+}
 
 impl drm::file::DriverFile for File {
     type Driver = I915RsDrmDriver;
@@ -122,9 +136,11 @@ impl drm::file::DriverFile for File {
         let mut contexts = RBTree::new();
         // Context 0 exists from the start.
         contexts.try_create_and_insert(0, Context::new(), GFP_KERNEL)?;
+        let busy_ns = Arc::new([Atomic::new(0), Atomic::new(0), Atomic::new(0)], GFP_KERNEL)?;
         KBox::try_pin_init(
             try_pin_init!(Self {
                 tgid,
+                busy_ns,
                 state <- new_mutex!(State { vm: None, contexts, count: 1, next_context: 1 }),
             }),
             GFP_KERNEL,
@@ -771,6 +787,7 @@ impl File {
                     tgid: this.tgid,
                     depth: 0,
                     signalled: false,
+                    client_busy: this.busy_ns.clone(),
                 },
             );
             announced.map(|()| 0)

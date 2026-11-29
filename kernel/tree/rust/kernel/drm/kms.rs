@@ -1622,3 +1622,61 @@ where
         Ok(0)
     })
 }
+
+/// Prints a single `drm-engine-<name>:\t<ns> ns\n` line into `printer` during `show_fdinfo`.
+///
+/// # Safety
+/// `printer` must be a valid `struct drm_printer *` passed to `drm_driver::show_fdinfo`.
+pub unsafe fn fdinfo_print_engine(printer: *mut bindings::drm_printer, name: &CStr, ns: u64) {
+    // SAFETY: `printer` is valid per caller contract; `name` is a NUL-terminated C string.
+    unsafe { bindings::drm_fdinfo_print_engine(printer, name.as_char_ptr(), ns) };
+}
+
+/// Prints standard DRM GEM shmem memory usage statistics into `printer` during `show_fdinfo`.
+///
+/// # Safety
+/// `printer` and `file` must be valid pointers passed to `drm_driver::show_fdinfo`.
+pub unsafe fn show_memory_stats(printer: *mut bindings::drm_printer, file: *mut bindings::drm_file) {
+    // SAFETY: `printer` and `file` are valid per caller contract.
+    unsafe { bindings::drm_show_memory_stats(printer, file) };
+}
+
+/// RAII handle for standard Intel `gt_*_freq_mhz` / `rc6_residency_ms` / `gt_busy_*_ns`
+/// sysfs telemetry attributes attached to `/sys/class/drm/cardN/`.
+pub struct TelemetrySysfs {
+    handle: *mut c_void,
+}
+
+// SAFETY: the sysfs attribute group handle is only unregistered once on drop,
+// and `sysfs_remove_group` synchronously drains all active sysfs callbacks.
+unsafe impl Send for TelemetrySysfs {}
+// SAFETY: as above.
+unsafe impl Sync for TelemetrySysfs {}
+
+impl TelemetrySysfs {
+    /// Registers the telemetry sysfs attribute group on `drm->primary->kdev`.
+    ///
+    /// # Safety
+    /// - `drm` must be a registered `struct drm_device *` that outlives the returned `TelemetrySysfs`.
+    /// - `ctx` must remain valid for all calls to `read_fn` and `write_fn` until this `TelemetrySysfs` is dropped.
+    pub unsafe fn register(
+        drm: *mut bindings::drm_device,
+        ctx: *mut c_void,
+        read_fn: unsafe extern "C" fn(*mut c_void, u32) -> u64,
+        write_fn: Option<unsafe extern "C" fn(*mut c_void, u32, u64) -> c_int>,
+    ) -> Option<Self> {
+        // SAFETY: caller upholds lifetime invariants for `drm` and `ctx`.
+        let handle = unsafe { bindings::drm_telemetry_register(drm, ctx, Some(read_fn), write_fn) };
+        (!handle.is_null()).then_some(Self { handle })
+    }
+}
+
+impl Drop for TelemetrySysfs {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` was allocated by `drm_telemetry_register` and is freed once.
+            unsafe { bindings::drm_telemetry_unregister(self.handle) };
+            self.handle = ptr::null_mut();
+        }
+    }
+}

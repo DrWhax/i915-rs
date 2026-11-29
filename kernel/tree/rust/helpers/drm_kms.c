@@ -18,10 +18,15 @@
 #include <drm/drm_modes.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_plane.h>
+#include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 #include <drm/clients/drm_client_setup.h>
 #include <linux/backlight.h>
+#include <linux/device.h>
+#include <linux/shrinker.h>
+#include <linux/slab.h>
+#include <linux/sysfs.h>
 
 #ifdef CONFIG_DRM
 
@@ -105,6 +110,141 @@ __rust_helper int rust_helper_drmm_add_action_or_reset(struct drm_device *dev,
 __rust_helper void rust_helper_drm_client_dev_unregister(struct drm_device *dev)
 {
 	drm_client_dev_unregister(dev);
+}
+
+__rust_helper void rust_helper_drm_fdinfo_print_engine(struct drm_printer *p,
+						       const char *name,
+						       u64 ns)
+{
+	drm_printf(p, "drm-engine-%s:\t%llu ns\n", name, (unsigned long long)ns);
+}
+
+__rust_helper void rust_helper_drm_show_memory_stats(struct drm_printer *p,
+						     struct drm_file *file)
+{
+	drm_show_memory_stats(p, file);
+}
+
+/*
+ * Standard Intel i915-compatible sysfs GPU telemetry attributes attached to
+ * `/sys/class/drm/cardN/` (gt_*_freq_mhz, rc6_residency_ms, gt_busy_*_ns).
+ */
+typedef u64 (*rust_telemetry_read_fn)(void *ctx, u32 attr_id);
+typedef int (*rust_telemetry_write_fn)(void *ctx, u32 attr_id, u64 value);
+
+#define RUST_TELEMETRY_NUM_ATTRS 12
+
+struct rust_telemetry_group;
+
+struct rust_telemetry_attr {
+	struct device_attribute dev_attr;
+	struct rust_telemetry_group *owner;
+	u32 id;
+};
+
+struct rust_telemetry_group {
+	struct device *kdev;
+	void *ctx;
+	rust_telemetry_read_fn read_fn;
+	rust_telemetry_write_fn write_fn;
+	struct rust_telemetry_attr attrs[RUST_TELEMETRY_NUM_ATTRS];
+	struct attribute *attr_ptrs[RUST_TELEMETRY_NUM_ATTRS + 1];
+	struct attribute_group group;
+};
+
+static ssize_t rust_telemetry_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct rust_telemetry_attr *ra =
+		container_of(attr, struct rust_telemetry_attr, dev_attr);
+	u64 val = ra->owner->read_fn(ra->owner->ctx, ra->id);
+
+	return sysfs_emit(buf, "%llu\n", (unsigned long long)val);
+}
+
+static ssize_t rust_telemetry_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct rust_telemetry_attr *ra =
+		container_of(attr, struct rust_telemetry_attr, dev_attr);
+	u64 val = 0;
+	int ret;
+
+	if (!ra->owner->write_fn)
+		return -EACCES;
+	ret = kstrtou64(buf, 0, &val);
+	if (ret)
+		return ret;
+	ret = ra->owner->write_fn(ra->owner->ctx, ra->id, val);
+	return ret < 0 ? ret : (ssize_t)count;
+}
+
+__rust_helper void *rust_helper_drm_telemetry_register(struct drm_device *drm,
+						       void *ctx,
+						       rust_telemetry_read_fn read_fn,
+						       rust_telemetry_write_fn write_fn)
+{
+	static const char *const names[RUST_TELEMETRY_NUM_ATTRS] = {
+		"gt_cur_freq_mhz",
+		"gt_act_freq_mhz",
+		"gt_min_freq_mhz",
+		"gt_max_freq_mhz",
+		"gt_boost_freq_mhz",
+		"gt_RP0_freq_mhz",
+		"gt_RP1_freq_mhz",
+		"gt_RPn_freq_mhz",
+		"rc6_residency_ms",
+		"gt_busy_render_ns",
+		"gt_busy_video_ns",
+		"gt_busy_enhance_ns",
+	};
+	static const umode_t modes[RUST_TELEMETRY_NUM_ATTRS] = {
+		0444, 0444, 0644, 0644, 0444, 0444,
+		0444, 0444, 0444, 0444, 0444, 0444,
+	};
+	struct rust_telemetry_group *g;
+	struct device *kdev;
+	int i, ret;
+
+	if (!drm || !drm->primary || !drm->primary->kdev || !read_fn)
+		return NULL;
+	kdev = drm->primary->kdev;
+	g = kzalloc(sizeof(*g), GFP_KERNEL);
+	if (!g)
+		return NULL;
+	g->kdev = kdev;
+	g->ctx = ctx;
+	g->read_fn = read_fn;
+	g->write_fn = write_fn;
+	for (i = 0; i < RUST_TELEMETRY_NUM_ATTRS; i++) {
+		sysfs_attr_init(&g->attrs[i].dev_attr.attr);
+		g->attrs[i].dev_attr.attr.name = names[i];
+		g->attrs[i].dev_attr.attr.mode = modes[i];
+		g->attrs[i].dev_attr.show = rust_telemetry_show;
+		g->attrs[i].dev_attr.store = (modes[i] & 0222) ? rust_telemetry_store : NULL;
+		g->attrs[i].owner = g;
+		g->attrs[i].id = i;
+		g->attr_ptrs[i] = &g->attrs[i].dev_attr.attr;
+	}
+	g->attr_ptrs[RUST_TELEMETRY_NUM_ATTRS] = NULL;
+	g->group.attrs = g->attr_ptrs;
+	ret = sysfs_create_group(&kdev->kobj, &g->group);
+	if (ret) {
+		kfree(g);
+		return NULL;
+	}
+	return g;
+}
+
+__rust_helper void rust_helper_drm_telemetry_unregister(void *handle)
+{
+	struct rust_telemetry_group *g = handle;
+
+	if (!g)
+		return;
+	sysfs_remove_group(&g->kdev->kobj, &g->group);
+	kfree(g);
 }
 
 #endif /* CONFIG_DRM */

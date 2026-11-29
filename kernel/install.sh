@@ -69,6 +69,8 @@ grep -q linux/aperture.h "$tree/rust/bindings/bindings_helper.h" ||
   sed -i 's|^#include <linux/backlight.h>|#include <linux/aperture.h>\n&|' "$tree/rust/bindings/bindings_helper.h"
 grep -q drm/intel/i915_component.h "$tree/rust/bindings/bindings_helper.h" ||
   sed -i 's|^#include <linux/backlight.h>|#include <linux/component.h>\n#include <drm/intel/i915_component.h>\n&|' "$tree/rust/bindings/bindings_helper.h"
+grep -q drm/drm_print.h "$tree/rust/bindings/bindings_helper.h" ||
+  sed -i 's|^#include <drm/drm_plane.h>|#include <drm/drm_print.h>\n#include <linux/shrinker.h>\n&|' "$tree/rust/bindings/bindings_helper.h"
 # Allow Intel HD-Audio / SOF (`snd-hda-core`) to bind our pure-Rust `i915_rs`
 # driver's `I915_COMPONENT_AUDIO` component alongside `i915` and `xe`.
 if [ -f "$tree/sound/hda/core/i915.c" ] && ! grep -q '"i915_rs"' "$tree/sound/hda/core/i915.c"; then
@@ -98,6 +100,12 @@ grep -q FEAT_MODESET "$tree/rust/kernel/drm/driver.rs" || {
   sed -i 's|^        dumb_map_offset: T::Object::ALLOC_OPS.dumb_map_offset,|        dumb_map_offset: if T::DUMB_CREATE.is_some() { Some(bindings::drm_gem_dumb_map_offset) } else { T::Object::ALLOC_OPS.dumb_map_offset },|' "$tree/rust/kernel/drm/device.rs"
   sed -i 's|^        fbdev_probe: None,|        fbdev_probe: if T::FEAT_FBDEV { Some(bindings::drm_fbdev_shmem_driver_fbdev_probe) } else { None },|' "$tree/rust/kernel/drm/device.rs"
 }
+grep -q SHOW_FDINFO "$tree/rust/kernel/drm/driver.rs" || {
+  sed -i 's|^    const DUMB_CREATE:.*|&\n\n    /// Optional DRM fdinfo callback for per-client engine and memory telemetry.\n    const SHOW_FDINFO: Option<unsafe extern "C" fn(*mut bindings::drm_printer, *mut bindings::drm_file)> = None;|' "$tree/rust/kernel/drm/driver.rs"
+  sed -i 's|^        show_fdinfo: None,|        show_fdinfo: T::SHOW_FDINFO,|' "$tree/rust/kernel/drm/device.rs"
+}
+grep -q drm_show_fdinfo "$tree/rust/kernel/drm/gem/mod.rs" ||
+  sed -i 's|^    fops.mmap = Some(bindings::drm_gem_mmap);|&\n    #[cfg(CONFIG_PROC_FS)]\n    {\n        fops.show_fdinfo = Some(bindings::drm_show_fdinfo);\n    }|' "$tree/rust/kernel/drm/gem/mod.rs"
 # The DRM core must not put objects into handle tables that the Rust side
 # did not make: handle lookup assumes the driver's own object type. Dumb
 # buffers and imports of other devices' buffers are made by C helpers as

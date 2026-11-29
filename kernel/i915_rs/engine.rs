@@ -273,6 +273,8 @@ pub(crate) struct Job {
     /// Set once the fence has been signalled (by the interrupt handler,
     /// ahead of the rest of the job's completion).
     pub(crate) signalled: bool,
+    /// Per-client cumulative busy-time counters (`[RCS0, VCS0, VECS0]`, ns) for DRM `fdinfo`.
+    pub(crate) client_busy: Arc<[Atomic<i64>; 3]>,
 }
 
 /// A job the hardware has been given.
@@ -282,6 +284,8 @@ struct Flight {
     seqno: u32,
     /// Whether the interrupt handler was told to signal the job's fence.
     announced: bool,
+    /// Monotonic timestamp when this job began executing at the head of Port 0.
+    started: Instant<Monotonic>,
 }
 
 /// Second context preloaded into ELSP Port 1 behind the context running on Port 0,
@@ -655,6 +659,8 @@ struct Rps {
     min: u32,
     eff: u32,
     max: u32,
+    soft_min: u32,
+    soft_max: u32,
     target: u32,
     requested: u32,
     window_start: Instant<Monotonic>,
@@ -664,12 +670,22 @@ struct Rps {
 }
 
 impl Rps {
+    fn to_mhz(units: u32) -> u64 {
+        ((units as u64) * 50 + 1) / 3
+    }
+
+    fn from_mhz(mhz: u64) -> u32 {
+        ((mhz.saturating_mul(3) + 25) / 50) as u32
+    }
+
     fn new() -> Self {
         let now = Instant::now();
         Self {
             min: 18,
             eff: 36,
             max: 72,
+            soft_min: 18,
+            soft_max: 72,
             target: 36,
             requested: 0,
             window_start: now,
@@ -688,6 +704,8 @@ impl Rps {
         self.min = min;
         self.eff = eff;
         self.max = max;
+        self.soft_min = min;
+        self.soft_max = max;
         self.target = eff;
         self.requested = 0;
         self.window_start = now;
@@ -697,9 +715,10 @@ impl Rps {
     }
 
     fn apply(&mut self, bar: &Bar0<'_>, freq: u32) {
-        if self.requested != freq {
-            if bar.try_write32(freq << 23, RPNSWREQ).is_ok() {
-                self.requested = freq;
+        let clamped = freq.clamp(self.soft_min, self.soft_max);
+        if self.requested != clamped {
+            if bar.try_write32(clamped << 23, RPNSWREQ).is_ok() {
+                self.requested = clamped;
             }
         }
     }
@@ -709,7 +728,7 @@ impl Rps {
         let now = Instant::now();
         if self.active_since.is_none() {
             if self.idle_since.elapsed().as_nanos() >= RPS_IDLE_RESET_NS {
-                self.target = self.eff;
+                self.target = self.eff.clamp(self.soft_min, self.soft_max);
                 self.window_start = now;
                 self.busy_ns = 0;
             }
@@ -717,7 +736,7 @@ impl Rps {
         }
         // Pipelined / queued work immediately boosts to max turbo.
         if depth >= 2 {
-            self.target = self.max;
+            self.target = self.soft_max;
         }
         self.apply(bar, self.target);
     }
@@ -740,11 +759,11 @@ impl Rps {
     fn on_idle(&mut self, bar: &Bar0<'_>) {
         let now = Instant::now();
         let Some(since) = self.active_since.take() else {
-            // Woken only for a register read (e.g. `frequency()`): park at RPn
+            // Woken only for a register read (e.g. `frequency()`): park at soft_min
             // if the GT has been idle past the reset horizon.
             if self.idle_since.elapsed().as_nanos() >= RPS_IDLE_RESET_NS {
-                self.target = self.min;
-                self.apply(bar, self.min);
+                self.target = self.soft_min;
+                self.apply(bar, self.soft_min);
             }
             return;
         };
@@ -760,18 +779,18 @@ impl Rps {
     /// Immediately requests max turbo frequency when a client blocks waiting
     /// on an active GPU job (matching Linux i915 `intel_rps_boost`).
     fn boost(&mut self, bar: &Bar0<'_>) {
-        self.target = self.max;
-        self.apply(bar, self.max);
+        self.target = self.soft_max;
+        self.apply(bar, self.soft_max);
     }
 
     fn evaluate(&mut self, window_ns: i64, now: Instant<Monotonic>) {
         let util = (self.busy_ns.saturating_mul(100) / window_ns.max(1)).clamp(0, 100);
         if util >= 35 {
-            self.target = self.max;
+            self.target = self.soft_max;
         } else if util >= 15 {
-            self.target = (self.target + 12).min(self.max);
+            self.target = (self.target + 12).min(self.soft_max);
         } else if util < 10 {
-            self.target = self.target.saturating_sub(3).max(self.min);
+            self.target = self.target.saturating_sub(3).max(self.soft_min);
         }
         self.window_start = now;
         self.busy_ns = 0;
@@ -811,6 +830,8 @@ pub(crate) struct Engine<'bound> {
     uc: Option<Uc>,
     /// Dynamic GPU frequency scaling state.
     rps: Rps,
+    /// Cumulative busy time in nanoseconds per engine (`[RCS0, VCS0, VECS0]`).
+    engine_busy_ns: [u64; 3],
     signals: Arc<Signals<'bound>>,
 }
 
@@ -891,6 +912,7 @@ impl<'bound> Engine<'bound> {
             units: 0,
             uc,
             rps: Rps::new(),
+            engine_busy_ns: [0; 3],
         };
         engine.start()?;
         engine.rest();
@@ -1468,7 +1490,12 @@ impl<'bound> Engine<'bound> {
             return match self.follow(lane, &job) {
                 Ok(seqno) => {
                     let announced = self.signals.expect(lane, seqno, &job.fence);
-                    if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight { job, seqno, announced }) {
+                    if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight {
+                        job,
+                        seqno,
+                        announced,
+                        started: Instant::now(),
+                    }) {
                         core::mem::forget(refused);
                     }
                     true
@@ -1541,7 +1568,12 @@ impl<'bound> Engine<'bound> {
                 self.lanes[lane].last_vm = Some((vm_key, vm_gen));
                 self.park_slot(lane, slot1, Some(job.image.clone()));
                 let announced = self.signals.expect(lane, seqno, &job.fence);
-                if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight { job, seqno, announced }) {
+                if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight {
+                    job,
+                    seqno,
+                    announced,
+                    started: Instant::now(),
+                }) {
                     core::mem::forget(refused);
                 }
                 Ok(())
@@ -1603,7 +1635,12 @@ impl<'bound> Engine<'bound> {
                 self.lanes[lane].last_vm = Some((vm_key, vm_gen));
                 self.park_slot(lane, slot, Some(job.image.clone()));
                 let announced = self.signals.expect(lane, seqno, &job.fence);
-                if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight { job, seqno, announced }) {
+                if let Err(refused) = self.lanes[lane].flying.push_within_capacity(Flight {
+                    job,
+                    seqno,
+                    announced,
+                    started: Instant::now(),
+                }) {
                     core::mem::forget(refused);
                 }
             }
@@ -1679,7 +1716,10 @@ impl<'bound> Engine<'bound> {
     fn complete(&mut self, lane: usize, error: Option<Error>) {
         let Ok(flight) = self.lanes[lane].flying.remove(0) else { return };
         PENDING_TOTAL.fetch_add(-1, Relaxed);
+        let elapsed = flight.started.elapsed().as_nanos().max(0);
         let mut job = flight.job;
+        job.client_busy[lane].fetch_add(elapsed, Relaxed);
+        self.engine_busy_ns[lane] = self.engine_busy_ns[lane].saturating_add(elapsed as u64);
         job.signalled |= flight.announced && !self.signals.forget(lane, flight.seqno);
         let ended = self.lanes[lane].flying.is_empty();
         if error.is_some() {
@@ -1694,6 +1734,10 @@ impl<'bound> Engine<'bound> {
             self.lanes[lane].tail = 0;
             self.lanes[lane].port1 = None;
         } else {
+            let now = Instant::now();
+            if let Some(next) = self.lanes[lane].flying.first_mut() {
+                next.started = now;
+            }
             if let Some(p1) = self.lanes[lane].port1 {
                 if p1.start_idx <= 1 {
                     // Port 0 drained; hardware has switched directly to Port 1.
@@ -1705,7 +1749,7 @@ impl<'bound> Engine<'bound> {
                     self.lanes[lane].port1 = Some(Port1 { start_idx: p1.start_idx - 1, ..p1 });
                 }
             }
-            self.lanes[lane].started = Instant::now();
+            self.lanes[lane].started = now;
             self.rps.on_tick(&self.bar);
         }
         // Buffers the client closed while the job was pending go now, and
@@ -2242,6 +2286,79 @@ impl<'bound> Engine<'bound> {
     pub(crate) fn c6_residency(&self) -> Result<u32> {
         // The counter ticks every 1.28 us.
         Ok((self.rd(C6_RESIDENCY)? as u64 * 128 / 100_000) as u32)
+    }
+
+    /// Reads one sysfs telemetry attribute (matching `drm_kms.c` IDs 0..=11).
+    pub(crate) fn telemetry_read(&mut self, attr_id: u32) -> u64 {
+        match attr_id {
+            // 0: gt_cur_freq_mhz (requested)
+            0 => Rps::to_mhz(self.rps.requested.max(self.rps.soft_min)),
+            // 1: gt_act_freq_mhz (live actual; avoid forcewaking when deeply idle in RC6)
+            1 => {
+                if !self.woken && self.lanes.iter().all(|l| l.flying.is_empty()) {
+                    let raw = self.rd(RPSTAT).unwrap_or(0) >> 23;
+                    if raw > 0 {
+                        Rps::to_mhz(raw)
+                    } else {
+                        Rps::to_mhz(self.rps.soft_min)
+                    }
+                } else {
+                    self.frequency().map(u64::from).unwrap_or_else(|_| Rps::to_mhz(self.rps.soft_min))
+                }
+            }
+            // 2: gt_min_freq_mhz
+            2 => Rps::to_mhz(self.rps.soft_min),
+            // 3: gt_max_freq_mhz
+            3 => Rps::to_mhz(self.rps.soft_max),
+            // 4: gt_boost_freq_mhz
+            4 => Rps::to_mhz(self.rps.soft_max),
+            // 5: gt_RP0_freq_mhz
+            5 => Rps::to_mhz(self.rps.max),
+            // 6: gt_RP1_freq_mhz
+            6 => Rps::to_mhz(self.rps.eff),
+            // 7: gt_RPn_freq_mhz
+            7 => Rps::to_mhz(self.rps.min),
+            // 8: rc6_residency_ms
+            8 => self.c6_residency().map(u64::from).unwrap_or(0),
+            // 9..=11: gt_busy_{render,video,enhance}_ns
+            9 => self.engine_busy_ns[0],
+            10 => self.engine_busy_ns[1],
+            11 => self.engine_busy_ns[2],
+            _ => 0,
+        }
+    }
+
+    /// Writes a writable sysfs telemetry attribute (`2 = gt_min_freq_mhz`, `3 = gt_max_freq_mhz`).
+    pub(crate) fn telemetry_write(&mut self, attr_id: u32, mhz: u64) -> Result {
+        if self.dead {
+            return Err(ENODEV);
+        }
+        let units = Rps::from_mhz(mhz);
+        match attr_id {
+            2 => {
+                if units < self.rps.min || units > self.rps.soft_max {
+                    return Err(EINVAL);
+                }
+                self.rps.soft_min = units;
+                self.rps.target = self.rps.target.max(units);
+                if self.woken {
+                    self.rps.apply(&self.bar, self.rps.target);
+                }
+                Ok(())
+            }
+            3 => {
+                if units < self.rps.soft_min || units > self.rps.max {
+                    return Err(EINVAL);
+                }
+                self.rps.soft_max = units;
+                self.rps.target = self.rps.target.min(units);
+                if self.woken {
+                    self.rps.apply(&self.bar, self.rps.target);
+                }
+                Ok(())
+            }
+            _ => Err(EINVAL),
+        }
     }
 
     /// The GPU's subslices and the execution units in each, as bit masks.

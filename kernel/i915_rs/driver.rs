@@ -114,7 +114,10 @@ impl irq::ThreadedHandler for Interrupt<'_> {
 }
 
 pub(crate) struct I915RsData<'bound> {
-    // Dropped first: unregisters the DRM device and waits for running ioctls.
+    // Dropped first: removes sysfs attributes and drains active readers before
+    // unregistering DRM or dropping `engine`.
+    _telemetry: Option<kms::TelemetrySysfs>,
+    // Next: unregisters the DRM device and waits for running ioctls.
     _reg: drm::Registration<'bound, I915RsDrmDriver>,
     // Then the interrupt handler, before the vectors it was registered on.
     _irq: Pin<KBox<irq::ThreadedRegistration<'bound, Interrupt<'bound>>>>,
@@ -194,6 +197,7 @@ impl pci::Driver for I915RsPciDriver {
         } else {
             None
         };
+        let drm_raw = drm.as_raw();
         let for_ioctls = engine.clone();
         let reg_data = pin_init!(RegData { pdev, engine: for_ioctls, topology });
         // SAFETY: the registration is stored in the driver's device data,
@@ -207,6 +211,17 @@ impl pci::Driver for I915RsPciDriver {
                 }
                 return Err(e);
             }
+        };
+        // SAFETY: `drm_raw` is registered via `reg`, and `engine` is heap-allocated
+        // in `Arc` and declared after `_telemetry` (and `_reg`) in `I915RsData`, so
+        // `_telemetry` is dropped and drains all sysfs readers before either goes away.
+        let telemetry = unsafe {
+            kms::TelemetrySysfs::register(
+                drm_raw,
+                core::ptr::from_ref(&*engine).cast_mut().cast(),
+                I915RsDrmDriver::telemetry_read,
+                Some(I915RsDrmDriver::telemetry_write),
+            )
         };
 
         let vectors = match pdev.alloc_irq_vectors(1, 1, pci::IrqTypes::default().with(pci::IrqType::Msi)) {
@@ -252,7 +267,7 @@ impl pci::Driver for I915RsPciDriver {
             dev_info!(pdev, "eDP-1 + HDMI-A-1 + DP-1/DP-2 (USB-C) KMS display, audio, and backlight ready\n");
         }
         dev_info!(pdev, "render, video and enhancement engines ready\n");
-        Ok(I915RsData { _reg: reg, _irq: irq, _vectors: vectors, kms, engine })
+        Ok(I915RsData { _telemetry: telemetry, _reg: reg, _irq: irq, _vectors: vectors, kms, engine })
     }
 
     fn unbind<'bound>(_pdev: &'bound pci::Device<Core<'_>>, this: Pin<&Self::Data<'bound>>) {
@@ -309,6 +324,38 @@ impl I915RsDrmDriver {
             })
         }
     }
+
+    /// DRM `fdinfo` hook exposing per-client memory usage and per-engine busy time
+    /// (`drm-engine-render`, `drm-engine-video`, `drm-engine-video-enhance`) for `nvtop`/`btop`.
+    unsafe extern "C" fn show_fdinfo(
+        printer: *mut bindings::drm_printer,
+        raw_file: *mut bindings::drm_file,
+    ) {
+        // SAFETY: DRM guarantees `printer` and `raw_file` are valid for an open `File`.
+        unsafe {
+            kms::show_memory_stats(printer, raw_file);
+            let file = drm::File::<File>::from_raw(raw_file);
+            let [render, video, enhance] = file.inner().busy_ns();
+            kms::fdinfo_print_engine(printer, c"render", render);
+            kms::fdinfo_print_engine(printer, c"video", video);
+            kms::fdinfo_print_engine(printer, c"video-enhance", enhance);
+        }
+    }
+
+    unsafe extern "C" fn telemetry_read(ctx: *mut core::ffi::c_void, attr_id: u32) -> u64 {
+        // SAFETY: `ctx` is `&Mutex<Engine>` whose `Arc` outlives `TelemetrySysfs`.
+        let mutex = unsafe { &*ctx.cast::<Mutex<Engine<'static>>>() };
+        mutex.lock().telemetry_read(attr_id)
+    }
+
+    unsafe extern "C" fn telemetry_write(ctx: *mut core::ffi::c_void, attr_id: u32, value: u64) -> core::ffi::c_int {
+        // SAFETY: `ctx` is `&Mutex<Engine>` whose `Arc` outlives `TelemetrySysfs`.
+        let mutex = unsafe { &*ctx.cast::<Mutex<Engine<'static>>>() };
+        match mutex.lock().telemetry_write(attr_id, value) {
+            Ok(()) => 0,
+            Err(e) => e.to_errno(),
+        }
+    }
 }
 
 #[vtable]
@@ -333,6 +380,9 @@ impl drm::Driver for I915RsDrmDriver {
             *mut bindings::drm_mode_create_dumb,
         ) -> core::ffi::c_int,
     > = Some(Self::dumb_create);
+    const SHOW_FDINFO: Option<
+        unsafe extern "C" fn(*mut bindings::drm_printer, *mut bindings::drm_file),
+    > = Some(Self::show_fdinfo);
 
     // One entry per i915 ioctl number (see i915_rs_drm.h).
     kernel::declare_drm_ioctls! {
